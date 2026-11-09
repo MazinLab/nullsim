@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
-from dataclasses import replace
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 import numpy as np
@@ -33,6 +33,7 @@ from nullsim.physics.spectroscopy import (
     per_bin_snr,
 )
 from nullsim.pipeline import BaseStage, SimulationState, register_stage
+from nullsim.stages._static_field import power_normalized_factors
 from nullsim.stages.background.nayra_sky import _diffuse_port_routing
 from nullsim.stages._utils import (
     mode_origin_positions_m,
@@ -235,9 +236,7 @@ class SpectroCharacterization(BaseStage):
             center_wavelength_m=wl_design_m,
         )
         design_index = int(np.argmin(np.abs(wavelengths_m - wl_design_m)))
-        static_factor = _static_factor_per_wavelength(
-            sensitivity, params.n_modes, wavelengths_m.size,
-        )
+        arms = _static_arm_factors(sensitivity, base_amplitudes, wavelengths_m.size)
 
         separation_rad = _require_scene_float(
             state.scene.planet_separation_mas,
@@ -258,7 +257,7 @@ class SpectroCharacterization(BaseStage):
             separation_rad=separation_rad,
             position_angle_rad=position_angle_rad,
         )
-        planet_field = _with_static_factor(planet_field, static_factor, design_index)
+        planet_field = _with_static_factor(planet_field, arms, design_index)
 
         detected_stellar_rate_by_wavelength_hz = _detected_stellar_rate_by_wavelength_hz(
             state=state,
@@ -316,7 +315,7 @@ class SpectroCharacterization(BaseStage):
             n_azimuths=params.disk_n_azimuths,
             kernel_order=params.disk_kernel_order,
         )
-        stellar_stack = _with_static_factor(stellar_stack, static_factor, design_index)
+        stellar_stack = _with_static_factor(stellar_stack, arms, design_index)
         selection_stellar_fields_per_wl = [
             _with_static_factor(
                 disk_sample_stellar_stack(
@@ -329,7 +328,7 @@ class SpectroCharacterization(BaseStage):
                     n_azimuths=params.disk_n_azimuths,
                     kernel_order=params.disk_kernel_order,
                 ),
-                static_factor,
+                arms,
                 wl_index,
             )
             for wl_index, wavelength_m in enumerate(wavelengths_m)
@@ -345,7 +344,7 @@ class SpectroCharacterization(BaseStage):
                     separation_rad=separation_rad,
                     position_angle_rad=position_angle_rad,
                 ),
-                static_factor,
+                arms,
                 wl_index,
             )
             for wl_index, wavelength_m in enumerate(wavelengths_m)
@@ -399,7 +398,7 @@ class SpectroCharacterization(BaseStage):
                         n_azimuths=params.disk_n_azimuths,
                         kernel_order=params.disk_kernel_order,
                     ),
-                    static_factor,
+                    arms,
                     int(wl_index),
                 )
                 for wl_index, wavelength_m in zip(
@@ -417,7 +416,7 @@ class SpectroCharacterization(BaseStage):
                         separation_rad=separation_rad,
                         position_angle_rad=position_angle_rad,
                     ),
-                    static_factor,
+                    arms,
                     int(wl_index),
                 )
                 for wl_index, wavelength_m in zip(
@@ -461,7 +460,11 @@ class SpectroCharacterization(BaseStage):
             backend=params.backend,
             compile_objective=params.compile_objective,
             tracker_piston_basis=tracker_basis.chip_basis if tracker_active else None,
-            tracker_field=stellar_stack[0] if tracker_active else None,
+            tracker_field=(
+                _tracker_field(base_amplitudes, arms, design_index)
+                if tracker_active
+                else None
+            ),
             tracker_wavelength_m=wl_design_m if tracker_active else None,
             tracker_observability_weight=params.tracker_observability_weight,
             tracker_observability_min_singular_per_nm=(
@@ -490,107 +493,120 @@ class SpectroCharacterization(BaseStage):
             wavelengths_m=wavelengths_m,
             wl_design_m=wl_design_m,
         )
-        # The evaluators below rebuild fields from base_amplitudes, so they
-        # get the static factors folded into the chip columns instead.
-        u_eval = _stack_with_static_factor(u_stack, static_factor)
-
-        if params.broadband_n_wavelengths > 1:
-            disk_leak, disk_leak_per_wl = spectro_disk_leak_from_stack(
-                u_stack=u_eval[:, :, broadband_indices],
-                positions_m=positions_m,
-                base_amplitudes=base_amplitudes,
-                spectro_port_indices=spectro_idx,
-                wavelengths_m=broadband_wavelengths_m,
-                sub_diameters_m=sub_diameters_m,
-                stellar_radius_mas=(
-                    float(state.scene.star_angular_diameter_mas or 0.0) / 2.0
-                ),
-                n_radial=params.disk_integral_n_radial,
-                n_pa=params.disk_integral_n_pa,
-            )
-        else:
-            disk_leak = spectro_disk_leak(
-                unitary=u_eval[:, :, design_index],
-                positions_m=positions_m,
-                base_amplitudes=base_amplitudes,
-                spectro_port_indices=spectro_idx,
-                wavelength_m=wl_design_m,
-                sub_diameters_m=sub_diameters_m,
-                stellar_radius_mas=(
-                    float(state.scene.star_angular_diameter_mas or 0.0) / 2.0
-                ),
-                n_radial=params.disk_integral_n_radial,
-                n_pa=params.disk_integral_n_pa,
-            )
-            disk_leak_per_wl = np.array([disk_leak], dtype=np.float64)
-
         planet_contrast = _require_scene_float(
             state.scene.planet_contrast,
             "scene.planet_contrast",
         )
+        stellar_radius_mas = float(state.scene.star_angular_diameter_mas or 0.0) / 2.0
+        piston_opd_covariance_m2 = _mc_piston_opd_covariance_m2(sensitivity, params.n_modes)
 
-        realized_spectro_floor, realized_spectro_floor_model, spectro_leak_rms = (
-            _realized_spectro_floor_for_stack(
-                sensitivity=sensitivity,
+        def evaluate(u_eval: NDArray[np.complex128]) -> dict[str, Any]:
+            """Leak metrics of one chip arm. The evaluators rebuild fields from
+            base_amplitudes, so the arm's static factors come folded into
+            ``u_eval``."""
+
+            if params.broadband_n_wavelengths > 1:
+                disk_leak, disk_leak_per_wl = spectro_disk_leak_from_stack(
+                    u_stack=u_eval[:, :, broadband_indices],
+                    positions_m=positions_m,
+                    base_amplitudes=base_amplitudes,
+                    spectro_port_indices=spectro_idx,
+                    wavelengths_m=broadband_wavelengths_m,
+                    sub_diameters_m=sub_diameters_m,
+                    stellar_radius_mas=stellar_radius_mas,
+                    n_radial=params.disk_integral_n_radial,
+                    n_pa=params.disk_integral_n_pa,
+                )
+            else:
+                disk_leak = spectro_disk_leak(
+                    unitary=u_eval[:, :, design_index],
+                    positions_m=positions_m,
+                    base_amplitudes=base_amplitudes,
+                    spectro_port_indices=spectro_idx,
+                    wavelength_m=wl_design_m,
+                    sub_diameters_m=sub_diameters_m,
+                    stellar_radius_mas=stellar_radius_mas,
+                    n_radial=params.disk_integral_n_radial,
+                    n_pa=params.disk_integral_n_pa,
+                )
+                disk_leak_per_wl = np.array([disk_leak], dtype=np.float64)
+            band_disk_leak, band_disk_leak_per_wl = spectro_disk_leak_from_stack(
                 u_stack=u_eval,
+                positions_m=positions_m,
                 base_amplitudes=base_amplitudes,
-                spectro_idx=spectro_idx,
+                spectro_port_indices=spectro_idx,
                 wavelengths_m=wavelengths_m,
-                stellar_rate_weights=detected_stellar_rate_by_wavelength_hz,
-                n_dark_ports=params.n_dark_ports,
-                n_spectro_ports=params.n_spectro_ports,
+                sub_diameters_m=sub_diameters_m,
+                stellar_radius_mas=stellar_radius_mas,
+                n_radial=params.disk_integral_n_radial,
+                n_pa=params.disk_integral_n_pa,
             )
+            on_axis_field = base_amplitudes.astype(np.complex128)
+            on_axis_total = float(np.sum(np.abs(on_axis_field) ** 2))
+            if on_axis_total > 0.0:
+                on_axis_output = u_eval[:, :, design_index] @ on_axis_field
+                on_axis_null = float(
+                    np.sum(np.abs(on_axis_output[spectro_idx]) ** 2)
+                ) / on_axis_total
+            else:
+                on_axis_null = 0.0
+            return {
+                "disk_leak": disk_leak,
+                "disk_leak_per_wl": disk_leak_per_wl,
+                "realized_floor": _realized_spectro_floor_for_stack(
+                    sensitivity=sensitivity,
+                    u_stack=u_eval,
+                    base_amplitudes=base_amplitudes,
+                    spectro_idx=spectro_idx,
+                    wavelengths_m=wavelengths_m,
+                    stellar_rate_weights=detected_stellar_rate_by_wavelength_hz,
+                    n_dark_ports=params.n_dark_ports,
+                    n_spectro_ports=params.n_spectro_ports,
+                ),
+                "band_disk_leak": band_disk_leak,
+                "band_disk_leak_per_wl": band_disk_leak_per_wl,
+                "on_axis_null": on_axis_null,
+                "static_leak_fraction": _static_spectro_leak_fraction(
+                    on_axis_null=on_axis_null,
+                    disk_leak=disk_leak,
+                    stellar_angular_diameter_mas=state.scene.star_angular_diameter_mas,
+                ),
+                "band_metrics": _band_evaluated_spectro_metrics(
+                    u_stack=u_eval,
+                    wavelengths_m=wavelengths_m,
+                    detected_stellar_rate_by_wavelength_hz=(
+                        detected_stellar_rate_by_wavelength_hz
+                    ),
+                    positions_m=positions_m,
+                    coupling_per_sub=coupling_per_sub,
+                    sub_areas_m2=sub_areas_m2,
+                    sub_diameters_m=sub_diameters_m,
+                    base_amplitudes=base_amplitudes,
+                    spectro_idx=spectro_idx,
+                    separation_rad=separation_rad,
+                    position_angle_rad=position_angle_rad,
+                    planet_contrast=planet_contrast,
+                    disk_leak_per_wavelength=band_disk_leak_per_wl,
+                    stellar_angular_diameter_mas=state.scene.star_angular_diameter_mas,
+                    piston_opd_covariance_m2=piston_opd_covariance_m2,
+                    fiber_phase_noise_rms_rad=float(
+                        _optional_float(sensitivity.get("fiber_phase_noise_rms_rad"))
+                        or 0.0
+                    ),
+                ),
+            }
+
+        metrics = _arm_combined(evaluate, u_stack, arms)
+        disk_leak = metrics["disk_leak"]
+        disk_leak_per_wl = metrics["disk_leak_per_wl"]
+        realized_spectro_floor, realized_spectro_floor_model, spectro_leak_rms = (
+            metrics["realized_floor"]
         )
-        band_disk_leak, band_disk_leak_per_wl = spectro_disk_leak_from_stack(
-            u_stack=u_eval,
-            positions_m=positions_m,
-            base_amplitudes=base_amplitudes,
-            spectro_port_indices=spectro_idx,
-            wavelengths_m=wavelengths_m,
-            sub_diameters_m=sub_diameters_m,
-            stellar_radius_mas=(
-                float(state.scene.star_angular_diameter_mas or 0.0) / 2.0
-            ),
-            n_radial=params.disk_integral_n_radial,
-            n_pa=params.disk_integral_n_pa,
-        )
-        unitary_at_design = u_stack[:, :, design_index]
-        on_axis_field = stellar_stack[0]
-        on_axis_total = float(np.sum(np.abs(on_axis_field) ** 2))
-        if on_axis_total > 0.0:
-            on_axis_output = unitary_at_design @ on_axis_field
-            on_axis_null = float(
-                np.sum(np.abs(on_axis_output[spectro_idx]) ** 2)
-            ) / on_axis_total
-        else:
-            on_axis_null = 0.0
-        static_leak_fraction = _static_spectro_leak_fraction(
-            on_axis_null=on_axis_null,
-            disk_leak=disk_leak,
-            stellar_angular_diameter_mas=state.scene.star_angular_diameter_mas,
-        )
-        band_metrics = _band_evaluated_spectro_metrics(
-            u_stack=u_eval,
-            wavelengths_m=wavelengths_m,
-            detected_stellar_rate_by_wavelength_hz=detected_stellar_rate_by_wavelength_hz,
-            positions_m=positions_m,
-            coupling_per_sub=coupling_per_sub,
-            sub_areas_m2=sub_areas_m2,
-            sub_diameters_m=sub_diameters_m,
-            base_amplitudes=base_amplitudes,
-            spectro_idx=spectro_idx,
-            separation_rad=separation_rad,
-            position_angle_rad=position_angle_rad,
-            planet_contrast=planet_contrast,
-            disk_leak_per_wavelength=band_disk_leak_per_wl,
-            stellar_angular_diameter_mas=state.scene.star_angular_diameter_mas,
-            piston_opd_covariance_m2=_mc_piston_opd_covariance_m2(
-                sensitivity, params.n_modes,
-            ),
-            fiber_phase_noise_rms_rad=float(
-                _optional_float(sensitivity.get("fiber_phase_noise_rms_rad")) or 0.0
-            ),
-        )
+        band_disk_leak = metrics["band_disk_leak"]
+        band_disk_leak_per_wl = metrics["band_disk_leak_per_wl"]
+        on_axis_null = metrics["on_axis_null"]
+        static_leak_fraction = metrics["static_leak_fraction"]
+        band_metrics = metrics["band_metrics"]
         static_leak_fraction_for_rates = float(
             band_metrics["static_leak_fraction"]
         )
@@ -1058,22 +1074,34 @@ def _result_u_stack_or_build(
     )
 
 
-def _static_factor_per_wavelength(
-    sensitivity: Mapping[str, Any],
-    n_modes: int,
-    n_wl: int,
-) -> NDArray[np.complex128] | None:
-    """Static fiber factors sensitivity applied, arm-averaged to ``(n_wl, n_modes)``.
+@dataclass(frozen=True)
+class _ArmFactors:
+    """Per-arm static fiber factors, power-normalized per bin, with arm weights."""
 
-    The retuned chip is modeled on one scalar field. The arms share the
-    fiber GVD phase, the dominant factor, so their flux-weighted mean is
-    exact for it; per-arm PM-fiber amplitude differences are averaged.
+    factors: NDArray[np.complex128]  # (n_arms, n_wl, n_modes)
+    weights: NDArray[np.float64]  # (n_arms,), summing to one
+
+
+def _static_arm_factors(
+    sensitivity: Mapping[str, Any],
+    base_amplitudes: NDArray[np.float64],
+    n_wl: int,
+) -> _ArmFactors | None:
+    """The static fiber factors sensitivity applied, one set per chip arm.
+
+    Each arm's factors are divided, per bin, by their power-weighted RMS
+    over ``base_amplitudes``, so a factor rescales no power: the detected
+    stellar rate already carries the field-applied fiber transmission, and
+    sensitivity likewise normalizes each arm by its transported stellar
+    power. The arms are separate chips whose powers add, so every leak is
+    evaluated per arm and combined with the arm weights.
     """
 
     raw = sensitivity.get("static_field_factors")
     if raw is None:
         return None
     factors = np.asarray(raw, dtype=np.complex128)
+    n_modes = int(base_amplitudes.size)
     if factors.ndim != 3 or factors.shape[1:] != (n_wl, n_modes):
         raise ValueError(
             "characterization: sensitivity static_field_factors has shape "
@@ -1083,26 +1111,83 @@ def _static_factor_per_wavelength(
         sensitivity.get("unitary_arm_weights", np.full(factors.shape[0], 1.0)),
         dtype=np.float64,
     )
-    return np.tensordot(weights / np.sum(weights), factors, axes=1)
+    return _ArmFactors(
+        factors=power_normalized_factors(factors, base_amplitudes),
+        weights=weights / np.sum(weights),
+    )
 
 
 def _with_static_factor(
     field: NDArray[np.complex128],
-    static_factor: NDArray[np.complex128] | None,
+    arms: _ArmFactors | None,
     wl_index: int,
 ) -> NDArray[np.complex128]:
-    """Multiply per-mode field rows (last axis) by one bin's static factor."""
+    """Optimizer rows for one bin: the field rows of every arm, stacked.
 
-    return field if static_factor is None else field * static_factor[wl_index]
+    Arm ``a`` contributes ``sqrt(w_a) f_a * rows``. The optimizer's leak is
+    summed row power over summed input power, and each arm's rows carry the
+    same power, so that leak is the arm-weighted sum of per-arm leaks.
+    """
+
+    if arms is None:
+        return field
+    rows = np.atleast_2d(field)
+    return np.concatenate([
+        math.sqrt(float(weight)) * rows * arm_factor[wl_index]
+        for weight, arm_factor in zip(arms.weights, arms.factors, strict=True)
+    ])
 
 
-def _stack_with_static_factor(
-    u_stack: NDArray[np.complex128],
-    static_factor: NDArray[np.complex128] | None,
+def _tracker_field(
+    base_amplitudes: NDArray[np.float64],
+    arms: _ArmFactors | None,
+    design_index: int,
 ) -> NDArray[np.complex128]:
-    """Fold per-mode static factors into the chip columns: ``U(l) diag(f(l))``."""
+    """On-axis field for the tracker terms: the first arm's, at full power."""
 
-    return u_stack if static_factor is None else u_stack * static_factor.T[np.newaxis]
+    field = base_amplitudes.astype(np.complex128)
+    return field if arms is None else field * arms.factors[0, design_index]
+
+
+def _arm_combined(
+    evaluate: Callable[[NDArray[np.complex128]], Any],
+    u_stack: NDArray[np.complex128],
+    arms: _ArmFactors | None,
+) -> Any:
+    """Evaluate on each arm's ``U(l) diag(f_a(l))`` and weight the results.
+
+    Results are power fractions, rates, or (for the realized-floor RMS) a
+    leak RMS; the arms share the piston draws, so their leak fluctuations
+    are combined as fully correlated, ``sum_a w_a rms_a``.
+    """
+
+    if arms is None:
+        return evaluate(u_stack)
+    results = [
+        evaluate(u_stack * arm_factor.T[np.newaxis])
+        for arm_factor in arms.factors
+    ]
+    return _weighted_combine(results, arms.weights)
+
+
+def _weighted_combine(results: list[Any], weights: NDArray[np.float64]) -> Any:
+    first = results[0]
+    if isinstance(first, dict):
+        return {
+            key: _weighted_combine([result[key] for result in results], weights)
+            for key in first
+        }
+    if isinstance(first, tuple):
+        return tuple(
+            _weighted_combine(list(parts), weights) for parts in zip(*results, strict=True)
+        )
+    if first is None or isinstance(first, str):
+        return first
+    combined = sum(
+        float(weight) * np.asarray(result, dtype=np.float64)
+        for weight, result in zip(weights, results, strict=True)
+    )
+    return float(combined) if np.ndim(combined) == 0 else combined
 
 
 def _wavelength_indices(

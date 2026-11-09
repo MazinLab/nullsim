@@ -1236,3 +1236,69 @@ def test_spectro_evaluates_retuned_chip_on_static_factor_field(tmp_path: Path) -
         payload["spectro_on_axis_null_depth_per_wavelength"], expected, rtol=1e-9,
     )
     assert np.ptp(expected) > 1e-3
+
+
+def test_uniform_fiber_transmission_rescales_no_characterization_power(
+    tmp_path: Path,
+) -> None:
+    """A uniform |f| = c is already in the detected rate (c^2, once): fractions
+    and rates must match the factor-free run in both characterization stages."""
+
+    factors = np.full((1, 3, 2), 0.7, dtype=np.complex128)
+    plain = _state()
+    scaled = _with_sensitivity(plain, static_field_factors=factors)
+    curve_params = {
+        "n_modes": 2, "n_bright_ports": 1, "n_dark_ports": 0, "n_spectro_ports": 1,
+        "null_floor": 1.0, "n_anchors": 2, "separation_min_mas": 5.0,
+        "separation_max_mas": 10.0, "n_restarts": 1, "max_iter": 80, "seed": 0,
+        "backend": "scipy", "broadband_n_wavelengths": 2,
+    }
+
+    def spectro(state: SimulationState) -> dict:
+        return _spectro_stage(tmp_path).apply(state).results.components[
+            "characterization.spectro"
+        ]
+
+    def curve(state: SimulationState) -> dict:
+        stage = CharacterizationDetectionCurve(params=curve_params, context=_context(tmp_path))
+        return stage.apply(state).results.components["characterization.detection_curve"]
+
+    spectro_keys = (
+        "spectro_band_on_axis_null_depth", "spectro_throughput",
+        "planet_signal_rate_hz", "leakage_rate_hz",
+    )
+    curve_keys = ("spectro_on_axis_null_per_anchor_wavelength", "contrast_5sigma")
+    for run, keys in ((spectro, spectro_keys), (curve, curve_keys)):
+        reference, with_factor = run(plain), run(scaled)
+        for key in keys:
+            np.testing.assert_allclose(with_factor[key], reference[key], rtol=1e-9)
+
+
+def test_spectro_combines_arm_leaks_instead_of_averaging_arm_fields(
+    tmp_path: Path,
+) -> None:
+    """Arms [1, 0.8] and [0.8, 1] average to a balanced field a difference port
+    nulls; each physical arm still leaks, and the arms' powers add."""
+
+    factors = np.ones((2, 3, 2), dtype=np.complex128)
+    factors[0, :, 1] = 0.8
+    factors[1, :, 0] = 0.8
+    state = _with_sensitivity(
+        _state(), static_field_factors=factors, unitary_arm_weights=np.array([0.5, 0.5]),
+    )
+
+    payload = _spectro_stage(tmp_path).apply(state).results.components[
+        "characterization.spectro"
+    ]
+
+    u_stack = payload["optimal_u_stack"]
+    expected = np.zeros(3)
+    for arm in factors:
+        field = arm.T / np.sqrt(np.mean(np.abs(arm) ** 2, axis=1))  # power-normalized
+        out = np.einsum("pmw,mw->pw", u_stack, field)
+        expected += 0.5 * np.abs(out[1]) ** 2 / np.sum(np.abs(field) ** 2, axis=0)
+    np.testing.assert_allclose(
+        payload["spectro_on_axis_null_depth_per_wavelength"], expected, rtol=1e-9,
+    )
+    # No shared chip nulls both arms: (1 - 0.8)^2 / (2 (1 + 0.8^2)) = 0.0122 each.
+    assert np.all(expected > 0.01)

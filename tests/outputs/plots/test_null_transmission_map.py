@@ -93,8 +93,9 @@ def test_chip_field_inputs_fold_static_field_factor_into_stack() -> None:
     """Review 2026-11-07 F5: a static phase phi on one input leaks sin^2(phi/2)."""
 
     phi = np.array([0.1, 0.2, 0.3])
-    factor = np.ones((2, 3, 1), dtype=np.complex128)
-    factor[1, :, 0] = np.exp(1j * phi)
+    # A uniform 0.7 transmission is power-normalized away, leaving the phase.
+    factor = np.full((2, 3, 1), 0.7, dtype=np.complex128)
+    factor[1, :, 0] *= np.exp(1j * phi)
     state = _state()
     state = replace(
         state,

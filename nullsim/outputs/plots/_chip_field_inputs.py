@@ -19,7 +19,10 @@ from nullsim.stages._mode_splitter import (
     component_mode_areas_m2,
     component_mode_diameters_m,
 )
-from nullsim.stages._static_field import chip_static_field_factors
+from nullsim.stages._static_field import (
+    chip_static_field_factors,
+    power_normalized_factors,
+)
 
 
 @dataclass(frozen=True)
@@ -334,6 +337,9 @@ def effective_unitary_stack(
     The upstream static fiber factors are folded into the input columns,
     ``U(l) diag(f(l))``, so geometry fields see the chip as the physical
     field does, in the same phase frame as ``sensitivity.detection_curve``.
+    Each arm's factors are power-normalized over the stellar field, as
+    sensitivity normalizes by the transported stellar power, so a uniform
+    fiber transmission does not rescale the plotted fractions.
     """
 
     deployment_mode = str(chip_payload.get("deployment_mode", "shared"))
@@ -345,6 +351,8 @@ def effective_unitary_stack(
             n_chip_modes=u_stack.shape[1],
             design_index=None,
         )
+        if factors is not None:
+            factors = _normalized(state, factors)
         stack = u_stack if factors is None else u_stack * factors[0].T[np.newaxis]
         return (
             stack.astype(np.complex128, copy=True),
@@ -365,6 +373,7 @@ def effective_unitary_stack(
         ),
     )
     if factors is not None:
+        factors = _normalized(state, factors)
         stacks = stacks * np.transpose(factors, (0, 2, 1))[:, np.newaxis]
     weights = unitary_arm_weights(state, stacks.shape[0])
     unitary_stack = np.stack(
@@ -376,6 +385,17 @@ def effective_unitary_stack(
     )
     dark = np.arange(unitary_stack.shape[0], dtype=np.intp)
     return unitary_stack, dark, weights
+
+
+def _normalized(
+    state: SimulationState,
+    factors: NDArray[np.complex128],
+) -> NDArray[np.complex128]:
+    n_modes = factors.shape[2]
+    sensitivity = maybe_find_component(state, "sensitivity.detection_curve")
+    return power_normalized_factors(
+        factors, np.abs(stellar_amplitudes(state, n_modes, sensitivity)),
+    )
 
 
 def unitary_matrices_for_imaging(

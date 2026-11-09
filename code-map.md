@@ -221,9 +221,14 @@ Contract notes (subtleties that are easy to get wrong):
   design bin, so the chip is tuned against the fiber dispersion.
   Sensitivity applies them in the chip arms' phase frame (absolute for a
   shared chip, design-bin-relative under a per-arm trim) and publishes
-  them as `static_field_factors`, which the characterization stages
-  arm-average and fold into the retuned stack as `U(l) diag(f(l))`. The
-  chip-field plot helpers fold them into the effective stack the same way.
+  them as `static_field_factors`. The characterization stages stack one
+  set of optimizer rows per chip arm (weighted by `sqrt(w_a)`), evaluate
+  every leak per arm on `U(l) diag(f_a(l))`, and weight the per-arm
+  results. Fields rebuilt from coupling and area power-normalize each
+  arm's factors per bin (`power_normalized_factors`), as sensitivity
+  normalizes by transported stellar power, because the detected rates
+  already carry the fiber transmission. The chip-field plot helpers fold
+  the normalized factors into the effective stack the same way.
 - `performance.standard` recomputes leakage from the sensitivity-published
   effective null (the published leakage-rate keys are debug-report inputs)
   and applies `nsc_systematic_reduction` only to the null-instability

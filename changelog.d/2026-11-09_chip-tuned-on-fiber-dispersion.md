@@ -11,8 +11,14 @@
 - `characterization.spectro` and `characterization.detection_curve`
   retune and evaluate the spectro chip on the same physical field:
   sensitivity publishes the factors it applied as `static_field_factors`,
-  and the characterization stages multiply their stellar and planet rows
-  by the arm-averaged factor and fold it into the evaluated stack.
+  and the characterization stages optimize on one set of stellar and
+  planet rows per polarization arm and evaluate every reported leak (disk
+  leaks, band metrics, the realized-floor Monte Carlo) per arm on
+  `U(l) diag(f_a(l))`, weighting the per-arm results. Each arm's factors
+  are power-normalized per bin, so the fiber transmission the detected
+  rates already carry is not applied twice. Averaging the arm fields
+  instead would let separate chips interfere: arms [1, 0.8] and [0.8, 1]
+  average to a field a difference port nulls, while each arm leaks.
 - `null_transmission_map` and `imaging_reconstruction` fold the factors
   into the effective chip stack, in sensitivity's phase frame.
 - The optimizer's finite-disk rows split each sample into the even and

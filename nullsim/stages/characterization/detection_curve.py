@@ -57,8 +57,9 @@ from nullsim.stages.characterization.spectro import (
     _servo_bw_hz,
     _spectro_null_instability,
     _spectro_sky_rate_hz,
-    _stack_with_static_factor,
-    _static_factor_per_wavelength,
+    _arm_combined,
+    _static_arm_factors,
+    _tracker_field,
     _wavelength_indices,
     _with_static_factor,
 )
@@ -249,9 +250,7 @@ class CharacterizationDetectionCurve(BaseStage):
             if params.broadband_n_wavelengths > 1
             else np.array([design_index])
         )
-        static_factor = _static_factor_per_wavelength(
-            sensitivity, params.n_modes, wavelengths_m.size,
-        )
+        arms = _static_arm_factors(sensitivity, base_amplitudes, wavelengths_m.size)
 
         sep_min, sep_max = self._resolve_sep_bounds(sensitivity, params)
         separations_mas = np.geomspace(sep_min, sep_max, params.n_anchors)
@@ -274,7 +273,7 @@ class CharacterizationDetectionCurve(BaseStage):
                     n_azimuths=params.disk_n_azimuths,
                     kernel_order=params.disk_kernel_order,
                 ),
-                static_factor,
+                arms,
                 wl_index,
             )
 
@@ -376,7 +375,7 @@ class CharacterizationDetectionCurve(BaseStage):
                         separation_rad=separation_rad,
                         position_angle_rad=position_angle_rad,
                     ),
-                    static_factor,
+                    arms,
                     wl_index,
                 )
 
@@ -478,7 +477,11 @@ class CharacterizationDetectionCurve(BaseStage):
                 tracker_piston_basis=(
                     tracker_basis.chip_basis if tracker_active else None
                 ),
-                tracker_field=stellar_stack[0] if tracker_active else None,
+                tracker_field=(
+                    _tracker_field(base_amplitudes, arms, design_index)
+                    if tracker_active
+                    else None
+                ),
                 tracker_wavelength_m=wl_design_m if tracker_active else None,
                 tracker_observability_weight=params.tracker_observability_weight,
                 tracker_observability_min_singular_per_nm=(
@@ -506,53 +509,66 @@ class CharacterizationDetectionCurve(BaseStage):
                 wavelengths_m=wavelengths_m,
                 wl_design_m=wl_design_m,
             )
-            # The evaluators rebuild fields from base_amplitudes, so they get
-            # the static factors folded into the chip columns instead.
-            u_eval = _stack_with_static_factor(u_stack, static_factor)
-            _band_disk_leak, band_disk_leak_per_wl = spectro_disk_leak_from_stack(
-                u_stack=u_eval,
-                positions_m=positions_m,
-                base_amplitudes=base_amplitudes,
-                spectro_port_indices=spectro_idx,
-                wavelengths_m=wavelengths_m,
-                sub_diameters_m=sub_diameters_m,
-                stellar_radius_mas=(
-                    float(state.scene.star_angular_diameter_mas or 0.0) / 2.0
-                ),
-                n_radial=params.disk_integral_n_radial,
-                n_pa=params.disk_integral_n_pa,
-            )
-            band_metrics = _band_evaluated_spectro_metrics(
-                u_stack=u_eval,
-                wavelengths_m=wavelengths_m,
-                detected_stellar_rate_by_wavelength_hz=(
-                    detected_stellar_rate_by_wavelength_hz
-                ),
-                positions_m=positions_m,
-                coupling_per_sub=coupling_per_sub,
-                sub_areas_m2=sub_areas_m2,
-                sub_diameters_m=sub_diameters_m,
-                base_amplitudes=base_amplitudes,
-                spectro_idx=spectro_idx,
-                separation_rad=separation_rad,
-                position_angle_rad=position_angle_rad,
-                planet_contrast=1.0,
-                disk_leak_per_wavelength=band_disk_leak_per_wl,
-                stellar_angular_diameter_mas=state.scene.star_angular_diameter_mas,
-                piston_opd_covariance_m2=piston_opd_covariance_m2,
-                fiber_phase_noise_rms_rad=fiber_phase_noise_rms_rad,
-            )
-            realized_spectro_floor, realized_spectro_floor_model, leak_rms = (
-                _realized_spectro_floor_for_stack(
-                    sensitivity=sensitivity,
+            def evaluate(
+                u_eval: np.ndarray, separation_rad: float = separation_rad,
+            ) -> dict[str, Any]:
+                """Leak metrics of one chip arm, its static factors folded into
+                ``u_eval`` because the evaluators rebuild base_amplitudes fields."""
+
+                _band_disk_leak, band_disk_leak_per_wl = spectro_disk_leak_from_stack(
                     u_stack=u_eval,
+                    positions_m=positions_m,
                     base_amplitudes=base_amplitudes,
-                    spectro_idx=spectro_idx,
+                    spectro_port_indices=spectro_idx,
                     wavelengths_m=wavelengths_m,
-                    stellar_rate_weights=detected_stellar_rate_by_wavelength_hz,
-                    n_dark_ports=params.n_dark_ports,
-                    n_spectro_ports=params.n_spectro_ports,
+                    sub_diameters_m=sub_diameters_m,
+                    stellar_radius_mas=(
+                        float(state.scene.star_angular_diameter_mas or 0.0) / 2.0
+                    ),
+                    n_radial=params.disk_integral_n_radial,
+                    n_pa=params.disk_integral_n_pa,
                 )
+                return {
+                    "band_disk_leak_per_wl": band_disk_leak_per_wl,
+                    "band_metrics": _band_evaluated_spectro_metrics(
+                        u_stack=u_eval,
+                        wavelengths_m=wavelengths_m,
+                        detected_stellar_rate_by_wavelength_hz=(
+                            detected_stellar_rate_by_wavelength_hz
+                        ),
+                        positions_m=positions_m,
+                        coupling_per_sub=coupling_per_sub,
+                        sub_areas_m2=sub_areas_m2,
+                        sub_diameters_m=sub_diameters_m,
+                        base_amplitudes=base_amplitudes,
+                        spectro_idx=spectro_idx,
+                        separation_rad=separation_rad,
+                        position_angle_rad=position_angle_rad,
+                        planet_contrast=1.0,
+                        disk_leak_per_wavelength=band_disk_leak_per_wl,
+                        stellar_angular_diameter_mas=(
+                            state.scene.star_angular_diameter_mas
+                        ),
+                        piston_opd_covariance_m2=piston_opd_covariance_m2,
+                        fiber_phase_noise_rms_rad=fiber_phase_noise_rms_rad,
+                    ),
+                    "realized_floor": _realized_spectro_floor_for_stack(
+                        sensitivity=sensitivity,
+                        u_stack=u_eval,
+                        base_amplitudes=base_amplitudes,
+                        spectro_idx=spectro_idx,
+                        wavelengths_m=wavelengths_m,
+                        stellar_rate_weights=detected_stellar_rate_by_wavelength_hz,
+                        n_dark_ports=params.n_dark_ports,
+                        n_spectro_ports=params.n_spectro_ports,
+                    ),
+                }
+
+            metrics = _arm_combined(evaluate, u_stack, arms)
+            band_disk_leak_per_wl = metrics["band_disk_leak_per_wl"]
+            band_metrics = metrics["band_metrics"]
+            realized_spectro_floor, realized_spectro_floor_model, leak_rms = (
+                metrics["realized_floor"]
             )
             on_axis_null = float(band_metrics["on_axis_null_depth"])
             static_leak_fraction = float(band_metrics["static_leak_fraction"])

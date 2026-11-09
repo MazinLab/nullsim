@@ -101,3 +101,22 @@ def chip_static_field_factors(
         mode_group_indices=None if split is None else split[0],
         design_index=design_index,
     )
+
+
+def power_normalized_factors(
+    factors: NDArray[np.complex128],
+    base_amplitudes: NDArray[np.floating],
+) -> NDArray[np.complex128]:
+    """Divide each arm's ``(n_arms, n_wl, n_modes)`` factors, per bin, by their RMS.
+
+    The RMS is weighted by the base field power, ``sum_m |b_m f_m|^2 / sum_m
+    |b_m|^2``, so the factored field carries the base field's power. Fields
+    rebuilt from coupling and area use this when their normalization or the
+    rates they multiply already include the fiber transmission; a uniform
+    amplitude factor then drops out and only relative amplitudes and phases
+    remain.
+    """
+
+    power = np.abs(np.asarray(base_amplitudes)) ** 2
+    mean_square = np.einsum("awm,m->aw", np.abs(factors) ** 2, power) / np.sum(power)
+    return factors / np.sqrt(mean_square)[:, :, np.newaxis]
