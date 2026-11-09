@@ -236,6 +236,20 @@ def test_drift_time_solve_approaches_frozen_limit() -> None:
     assert slow == pytest.approx(frozen, rel=1.0e-5)
 
 
+def test_drift_time_solve_survives_rounding_at_negligible_drift() -> None:
+    # Review of dc20fd1: both bracket ends had the same residual sign after
+    # rounding and brentq raised.
+    t = integration_time_for_snr_with_drift(
+        target_snr=5.0,
+        signal_rate_hz=0.01,
+        white_variance_rate_hz=1.0,
+        static_amplitude_hz=0.0,
+        drift_amplitude_hz=9.9e-10,
+        correlation_time_s=600.0,
+    )
+    assert t == pytest.approx(250000.0, rel=1.0e-9)
+
+
 def test_drift_time_solve_returns_inf_at_static_ceiling() -> None:
     t = integration_time_for_snr_with_drift(
         target_snr=5.0,

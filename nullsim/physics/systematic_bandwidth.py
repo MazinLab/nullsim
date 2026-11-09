@@ -215,4 +215,11 @@ def integration_time_for_snr_with_drift(
 
     t_low = white_variance_rate_hz / headroom
     t_high = (white_variance_rate_hz + 2.0 * correlation_time_s * drift_sq) / headroom
+    # Analytically excess(t_low) >= 0 >= excess(t_high). Rounding can flip a
+    # sign only when the root lies within rounding of that end (a negligible
+    # drift), so that end is the answer.
+    if excess(t_low) <= 0.0:
+        return t_low
+    if excess(t_high) >= 0.0:
+        return t_high
     return float(brentq(excess, t_low, t_high, xtol=1.0e-15 * t_low, rtol=1.0e-13))
