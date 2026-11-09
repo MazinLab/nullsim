@@ -364,6 +364,50 @@ def test_subaperture_strehl_removes_only_the_booked_piston(tmp_path: Path) -> No
     assert result.state.wavefront.strehl_ratio == pytest.approx((expected,))
 
 
+def test_static_wfe_lowers_strehl_and_coupling_but_not_piston(tmp_path: Path) -> None:
+    """Static WFE adds (2 pi w / lambda)^2 to the Strehl variance at every
+    wavelength (Marechal), so full-pupil and subaperture Strehl, and hence
+    SMF coupling, drop by exp(-that); the piston budget is untouched."""
+
+    _register_stage_modules()
+    grid_um = (1.1, 1.25, 1.65)
+
+    def run_with(static_nm: float) -> RunResult:
+        config = _pyramid_config(
+            tmp_path,
+            ao_overrides={"static_wfe_nm_rms": static_nm},
+            include_injection=True,
+        )
+        config["grid"] = {"wavelength_grid_um": grid_um}
+        return run(config)
+
+    clean, static = run_with(0.0), run_with(130.0)
+    ao_clean = clean.state.wavefront.components["ao_residual"]
+    ao_static = static.state.wavefront.components["ao_residual"]
+    added_rad2 = [(2.0 * math.pi * 130.0e-3 / wl) ** 2 for wl in grid_um]
+
+    assert ao_clean["residual_phase_variance_rad2"]["static"] == (0.0, 0.0, 0.0)
+    assert ao_static["static_wfe_nm_rms"] == 130.0
+    assert ao_static["residual_phase_variance_rad2"]["static"] == pytest.approx(added_rad2)
+    for key in ("strehl_ratio", "subaperture_strehl_ratio"):
+        assert ao_static[key] == pytest.approx(
+            [s * math.exp(-a) for s, a in zip(ao_clean[key], added_rad2)], rel=1e-12
+        )
+    coupling = [
+        run.state.wavefront.components["injection_ideal"]["coupling_efficiency"]
+        for run in (clean, static)
+    ]
+    assert coupling[1] == pytest.approx(
+        [c * math.exp(-a) for c, a in zip(coupling[0], added_rad2)], rel=1e-12
+    )
+    assert ao_static["piston_opd_nm"] == ao_clean["piston_opd_nm"]
+    for name in ("ao_temporal", "ao_fitting", "ao_wfs_noise"):
+        assert (
+            static.state.opd_budget.components[name]
+            == clean.state.opd_budget.components[name]
+        )
+
+
 def test_temporal_piston_fraction_matches_weber_schafheitlin_closed_form() -> None:
     """For k_c d >> 1 the k^(-2/3) piston integral on [0, k_c] tends to
     4 (pi d)^(-1/3) int_0^inf x^(-8/3) J1(x)^2 dx, and the Weber-Schafheitlin

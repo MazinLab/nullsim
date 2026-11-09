@@ -4,7 +4,8 @@ This SPEC §15.3 stage wraps the KILO adaptive-optics residual model into the
 nullsim pipeline state. The implemented terms are exactly the KILO phase
 residual terms in ``kilo/atmosphere.py``: ``ao_residual_variance`` and
 ``ao_piston_phase_components`` combine fitting, temporal-lag, and pyramid-WFS
-photon noise only. The pyramid-WFS photon budget comes from KILO ``pwfs.py``
+photon noise. An optional static term (``static_wfe_nm_rms``) adds
+quasi-static error the AO does not correct to the Strehl variance only. The pyramid-WFS photon budget comes from KILO ``pwfs.py``
 (ported from NAYRA ``wfs.py``): an R-band Vega-zero-point photon rate,
 Beer-Lambert atmospheric throughput, central obstruction, pyramid modulation
 sensitivity, detector excess noise, and readout floor.
@@ -67,6 +68,7 @@ class _ResidualArrays:
     fitting_rad2: np.ndarray
     temporal_rad2: np.ndarray
     wfs_noise_rad2: np.ndarray
+    static_rad2: np.ndarray
     total_rad2: np.ndarray
     strehl_ratio: np.ndarray
     residual_opd_m: np.ndarray
@@ -159,6 +161,13 @@ class PyramidWFS(BaseStage):
         # default assumes the full budget always reaches the detector
         # regardless of the aberration being measured.
         wfs_delivered_flux_fraction: float = Field(default=1.0, gt=0.0, le=1.0)
+        # Quasi-static wavefront error the AO does not correct (segment
+        # figure and phasing, non-common-path aberrations, aliasing), as the
+        # piston-removed RMS over the coupled subaperture. It adds to the
+        # variance that sets Strehl and SMF coupling but not to the piston
+        # budget: a static aberration is a fixed coupling loss and a fixed
+        # phase that chip calibration absorbs.
+        static_wfe_nm_rms: float = Field(default=0.0, ge=0.0)
 
     def apply(self, state: SimulationState) -> SimulationState:
         params = self.params_model
@@ -587,13 +596,17 @@ def _ao_residual_arrays(
         guide_star_R_mag=guide_star_R_mag,
         airmass=airmass,
     )
-    total_rad2 = fitting_rad2 + temporal_rad2 + wfs_noise_rad2
+    static_rad2 = np.square(
+        2.0 * math.pi * params.static_wfe_nm_rms / _M_TO_NM / wavelength_grid_m
+    )
+    total_rad2 = fitting_rad2 + temporal_rad2 + wfs_noise_rad2 + static_rad2
     residual_opd_m = _phase_variance_to_opd_m(total_rad2, wavelength_grid_m)
     strehl_ratio = np.asarray(kolmogorov.strehl_marechal(residual_opd_m, wavelength_grid_m))
     return _ResidualArrays(
         fitting_rad2=fitting_rad2,
         temporal_rad2=temporal_rad2,
         wfs_noise_rad2=wfs_noise_rad2,
+        static_rad2=static_rad2,
         total_rad2=total_rad2,
         strehl_ratio=strehl_ratio,
         residual_opd_m=residual_opd_m,
@@ -1005,8 +1018,10 @@ def _wavefront_component(
             "fitting": _float_scalar_or_tuple(residuals.fitting_rad2),
             "temporal": _float_scalar_or_tuple(residuals.temporal_rad2),
             "wfs_noise": _float_scalar_or_tuple(residuals.wfs_noise_rad2),
+            "static": _float_scalar_or_tuple(residuals.static_rad2),
             "total": _float_scalar_or_tuple(residuals.total_rad2),
         },
+        "static_wfe_nm_rms": params.static_wfe_nm_rms,
         "residual_opd_nm": _float_scalar_or_tuple(residuals.residual_opd_m * _M_TO_NM),
         "piston_phase_variance_rad2": {
             "temporal": _float_scalar_or_tuple(piston.temporal_rad2),
