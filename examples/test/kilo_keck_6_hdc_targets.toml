@@ -1,0 +1,50 @@
+# KILO characterization mode with matched-filter cross correlation, one target
+# at a time: the base config for scripts/kilo_hdc_drift.py.
+#
+# The script writes one child config per headline target (HD 219134 b and c,
+# GJ 338 B b, Wolf 1061 c) that extends this file and sets [scene.star] and
+# [scene.planet] from the packaged catalog. It then reads the leakage drift
+# comparison off the finished state, so this file carries no sweep: a sweep
+# cell reseeds every upstream stage and would mix run to run scatter into a
+# comparison that only the last stages should see.
+#
+# Changes against kilo_keck_6.toml:
+#   - no J sweep (sweep = []);
+#   - the spectro port is dispersed by the AWG the instrument specifies,
+#     R = 1e4, instead of MKID-native, because characterization.hdc_ccf
+#     refuses MKID payloads. The retune objective does not read the
+#     spectrograph choice, so the broadband spectro SNR is the same quantity
+#     the submitted paper quoted;
+#   - characterization_curve removed: one known target needs no contrast curve,
+#     and it is the expensive stage;
+#   - characterization.hdc_ccf appended, integrated over the same 4 h.
+
+extends = "../kilo_keck_6.toml"
+
+sweep = []
+
+[run]
+name = "kilo_keck_6_hdc_targets"
+description = "KILO characterization mode cross correlation for the four headline targets."
+
+[[pipeline.stages]]
+id = "characterization"
+spectrograph = "awg"
+awg_resolving_power = 10000.0
+
+[[pipeline.stages]]
+id = "characterization_curve"
+remove = true
+
+[[pipeline.stages]]
+id = "hdc"
+type = "characterization.hdc_ccf"
+planet_template = "earth"
+telluric_template = "maunakea"
+integration_time_s = 14400.0
+
+[output]
+dir = "results/{run.name}/{timestamp}"
+paper = false
+plots = []
+tables = []

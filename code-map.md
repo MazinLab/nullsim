@@ -413,6 +413,12 @@ Regression and smoke-test configs under `examples/test/`:
   (eps = 1e-3) on `performance.standard`, `performance.hdc` over seven
   separation anchors, and the `detection_space` overlay. `ccf_contrast_gain`
   5.007 with the knobs, 0.163 without.
+- `kilo_keck_6_hdc_targets.toml` — base config for
+  `scripts/kilo_hdc_drift.py`: kilo_keck_6 without the J sweep or the
+  characterization curve, AWG spectro port at R = 1e4, and
+  `characterization.hdc_ccf` over 4 h. The script writes one child config per
+  headline target and compares broadband and cross correlation SNR under
+  leakage drift.
 - `kilo_vs_hwo_study.toml` — cross-config comparison study.
 - `kilo_keck_quadrature_mesh.toml` — KILO Keck with a 48-mode
   duplicated-input Clements mesh and cophasing diagnostics.

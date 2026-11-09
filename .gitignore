@@ -100,3 +100,5 @@ examples/test/*
 !examples/test/hdc_ccf_systematics.toml
 # Loaded by tests/examples/test_hdc_detection_smoke.py.
 !examples/test/hdc_detection_smoke.toml
+# Base config for scripts/kilo_hdc_drift.py (KILO paper HDC drift figure).
+!examples/test/kilo_keck_6_hdc_targets.toml
