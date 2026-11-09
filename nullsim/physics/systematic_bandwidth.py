@@ -56,8 +56,10 @@ def effective_systematic_bandwidth_hz(
     amplitude_leakage_variance: float,
     f_piston_hz: float,
     f_amp_hz: float,
+    fiber_leakage_variance: float = 0.0,
+    f_fiber_hz: float = 0.0,
 ) -> float:
-    """Harmonic blend of the two servo bandwidths, weighted by leakage variance.
+    """Harmonic blend of the servo bandwidths, weighted by leakage variance.
 
     Each process averages independently over an integration of length
     ``t`` with ``N_i = 2 f_i t`` independent samples. Setting the summed
@@ -68,7 +70,10 @@ def effective_systematic_bandwidth_hz(
         w_i = V_i / (V_phi + V_I).
 
     The result collapses to ``f_piston`` when piston dominates the leakage
-    variance and to ``f_amp`` when scintillation does.
+    variance and to ``f_amp`` when scintillation does. An optional third
+    process, the per-mode fiber OPD drift residual tracked at its own
+    bandwidth ``f_fiber``, enters the same way:
+    ``1 / f_eff = sum_i w_i / f_i`` over all three.
 
     Parameters
     ----------
@@ -83,6 +88,12 @@ def effective_systematic_bandwidth_hz(
     f_amp_hz
         Amplitude servo bandwidth (or the scintillation correlation
         bandwidth for an open-loop amplitude term).
+    fiber_leakage_variance
+        Variance of the band leakage with only the per-mode fiber drift
+        residual as the perturbation, same units (0 disables the leg).
+    f_fiber_hz
+        Bandwidth of the per-mode fiber residual; must be positive when
+        ``fiber_leakage_variance`` is.
 
     Returns
     -------
@@ -94,15 +105,23 @@ def effective_systematic_bandwidth_hz(
 
     v_phi = float(piston_leakage_variance)
     v_I = float(amplitude_leakage_variance)
-    if v_phi < 0.0 or v_I < 0.0:
+    v_f = float(fiber_leakage_variance)
+    if not (v_phi >= 0.0 and v_I >= 0.0 and v_f >= 0.0):
         raise ValueError(
             "leakage variances must be non-negative, got "
-            f"{v_phi} (piston) and {v_I} (amplitude)."
+            f"{v_phi} (piston), {v_I} (amplitude), and {v_f} (fiber)."
         )
+    if v_f > 0.0 and not (math.isfinite(f_fiber_hz) and f_fiber_hz > 0.0):
+        raise ValueError(f"f_fiber_hz must be positive with a fiber leg, got {f_fiber_hz}.")
     v_total = v_phi + v_I
     if v_total <= 0.0 or f_piston_hz <= 0.0 or f_amp_hz <= 0.0:
         return float(max(f_piston_hz, f_amp_hz, 1.0))
-    inv_f_eff = (v_phi / f_piston_hz + v_I / f_amp_hz) / v_total
+    if v_f == 0.0:
+        inv_f_eff = (v_phi / f_piston_hz + v_I / f_amp_hz) / v_total
+        return float(1.0 / inv_f_eff)
+    inv_f_eff = (v_phi / f_piston_hz + v_I / f_amp_hz + v_f / f_fiber_hz) / (
+        v_total + v_f
+    )
     return float(1.0 / inv_f_eff)
 
 

@@ -2460,6 +2460,26 @@ def _ft_published_f_3db_hz(state: SimulationState) -> float | None:
     return None
 
 
+def _ft_fiber_per_mode_leg(state: SimulationState) -> tuple[float, float] | None:
+    """Return ``(rms_m, bandwidth_hz)`` of the FT per-mode fiber drift residual.
+
+    ``fringe_tracking.closed_loop`` books the tracked per-fiber OPD drift into
+    its per-mode IID residual but tracks it with its own photon-limited loop,
+    whose bandwidth differs from the common loop's ``f_3db_hz``. ``None`` when
+    the newest FT component carries no fiber term.
+    """
+
+    for name, payload in reversed(tuple(state.results.components.items())):
+        if not name.startswith("fringe_tracking.") or not isinstance(payload, dict):
+            continue
+        rms_nm = payload.get("fiber_per_mode_residual_nm")
+        bandwidth_hz = payload.get("fiber_per_mode_bandwidth_hz")
+        if rms_nm is None or bandwidth_hz is None or float(rms_nm) <= 0.0:
+            return None
+        return float(rms_nm) * 1.0e-9, float(bandwidth_hz)
+    return None
+
+
 def _resolve_effective_bandwidth_hz(
     *,
     params: Any,
@@ -2467,6 +2487,8 @@ def _resolve_effective_bandwidth_hz(
     amplitude_leakage_variance: float,
     resolved_amp_servo_bandwidth_hz: float | None = None,
     resolved_f_piston_hz: float | None = None,
+    fiber_leakage_variance: float = 0.0,
+    f_fiber_hz: float = 0.0,
 ) -> float | None:
     """Resolve the f_eff propagated to ``StandardPerformance``.
 
@@ -2513,6 +2535,8 @@ def _resolve_effective_bandwidth_hz(
         amplitude_leakage_variance=amplitude_leakage_variance,
         f_piston_hz=f_piston_hz,
         f_amp_hz=f_amp_hz,
+        fiber_leakage_variance=fiber_leakage_variance,
+        f_fiber_hz=f_fiber_hz,
     )
 
 
@@ -3994,14 +4018,37 @@ class DetectionCurve(BaseStage):
         #   (3) None (performance stage uses its own default).
         piston_leakage_variance = 0.0
         amplitude_leakage_variance = 0.0
+        fiber_leakage_variance = 0.0
+        fiber_leg = _ft_fiber_per_mode_leg(state)
         if (
             run_realized_mc
             and params.effective_systematic_bandwidth_hz_override is None
             and params.auto_amplitude_servo_residual
         ):
-            piston_arms, piston_only = run_mc(
-                scintillation_index_per_sub=0.0, fiber_phase_noise_rms_rad=0.0,
-            )
+            if fiber_leg is not None and piston_covariance_m2 is not None:
+                # The per-mode fiber drift residual sits on the covariance
+                # diagonal but decorrelates at the fiber loop's bandwidth, so
+                # it gets its own leg: piston without it, and it alone.
+                fiber_cov_m2 = (fiber_leg[0] * float(params.ao_piston_scale)) ** 2 * np.eye(
+                    piston_covariance_m2.shape[0]
+                )
+                fiber_arms, fiber_only = run_mc(
+                    scintillation_index_per_sub=0.0,
+                    fiber_phase_noise_rms_rad=0.0,
+                    ao_piston_opd_covariance_m2=fiber_cov_m2,
+                )
+                fiber_leakage_variance = float(fiber_only.null_fluctuation_rms) ** 2 + (
+                    arm_bias_cross(fiber_arms) if bias_active else 0.0
+                )
+                piston_arms, piston_only = run_mc(
+                    scintillation_index_per_sub=0.0,
+                    fiber_phase_noise_rms_rad=0.0,
+                    ao_piston_opd_covariance_m2=piston_covariance_m2 - fiber_cov_m2,
+                )
+            else:
+                piston_arms, piston_only = run_mc(
+                    scintillation_index_per_sub=0.0, fiber_phase_noise_rms_rad=0.0,
+                )
             amplitude_arms, amplitude_only = run_mc(
                 ao_piston_opd_rms_per_sub_m=0.0,
                 ao_piston_opd_covariance_m2=None,
@@ -4031,6 +4078,8 @@ class DetectionCurve(BaseStage):
             amplitude_leakage_variance=amplitude_leakage_variance,
             resolved_amp_servo_bandwidth_hz=resolved_amp_bw_hz,
             resolved_f_piston_hz=resolved_f_piston_hz,
+            fiber_leakage_variance=fiber_leakage_variance,
+            f_fiber_hz=fiber_leg[1] if fiber_leg is not None else 0.0,
         )
         effective_bandwidth_diagnostics = _effective_bandwidth_diagnostics(
             params=params,
@@ -4043,6 +4092,17 @@ class DetectionCurve(BaseStage):
             effective_bandwidth_hz=effective_bandwidth_hz,
             resolved_f_piston_hz=resolved_f_piston_hz,
         )
+        if fiber_leakage_variance > 0.0:
+            effective_bandwidth_diagnostics.update(
+                {
+                    "fiber_leakage_variance": fiber_leakage_variance,
+                    "f_fiber_hz": fiber_leg[1],
+                    "fiber_leg_model": (
+                        "per-mode FT fiber drift residual split off the piston "
+                        "covariance diagonal; third leg of the harmonic blend"
+                    ),
+                }
+            )
 
         # Publish the realized leakage rate (effective null x total stellar
         # rate, the normalization performance.standard uses) alongside the

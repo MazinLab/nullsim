@@ -26,6 +26,7 @@ from nullsim.stages.sensitivity import DetectionCurve
 from nullsim.stages.sensitivity.detection_curve import (
     _angular_jitter_convolve_profile,
     _combine_realized_null_results,
+    _ft_fiber_per_mode_leg,
     _ft_published_f_3db_hz,
     _resolve_amp_servo_photon_rate_hz,
     _per_azimuth_stellar_fields,
@@ -2991,3 +2992,23 @@ def test_static_field_factors_map_pre_split_modes_and_reject_mismatch() -> None:
     np.testing.assert_allclose(factors[1, 0], [1.0, 1j, 1.0, 1j])
     with pytest.raises(ValueError, match="mode_splitter"):
         _static_field_factors(mode_group_indices=None, **kwargs)
+
+
+def test_ft_fiber_leg_reads_newest_fringe_tracking_fiber_term() -> None:
+    """The per-mode fiber residual and its own loop bandwidth reach the f_eff
+    blend; without a fiber term there is no third leg."""
+
+    state = SimulationState.empty({"wavelength_grid_um": (1.25,)})
+    off = replace(state, results=Results(components={
+        "fringe_tracking.closed_loop": {"f_3db_hz": 2313.0},
+    }))
+    on = replace(state, results=Results(components={
+        "fringe_tracking.closed_loop": {
+            "f_3db_hz": 2313.0,
+            "fiber_per_mode_residual_nm": 1.73,
+            "fiber_per_mode_bandwidth_hz": 174.0,
+        },
+    }))
+
+    assert _ft_fiber_per_mode_leg(off) is None
+    assert _ft_fiber_per_mode_leg(on) == pytest.approx((1.73e-9, 174.0))

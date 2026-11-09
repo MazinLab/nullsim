@@ -1659,7 +1659,13 @@ def test_closed_loop_counts_logical_bright_ports_for_dual_pol_arms(
 
 
 def _fiber_drift_payload(
-    tmp_path: Path, *, n_apertures: int, **overrides: object
+    tmp_path: Path,
+    *,
+    n_apertures: int,
+    n_subapertures: int | None = 6,
+    geometry_components: dict[str, object] | None = None,
+    dual_pol: bool = False,
+    **overrides: object,
 ) -> dict[str, object]:
     """Photon-Kalman KILO-like state: 6 subapertures (fibers) per telescope."""
 
@@ -1677,15 +1683,33 @@ def _fiber_drift_payload(
         fitting_nm=1.0,
         wfs_noise_nm=1.0,
     )
-    ao = dict(state.wavefront.components["ao_residual"], n_subapertures_per_aperture=6)
+    ao = dict(
+        state.wavefront.components["ao_residual"],
+        n_subapertures_per_aperture=n_subapertures,
+    )
     state = replace(
         state,
-        geometry=replace(state.geometry, n_apertures=n_apertures),
+        geometry=replace(
+            state.geometry,
+            n_apertures=n_apertures,
+            components=dict(geometry_components or {}),
+        ),
         wavefront=replace(
             state.wavefront,
             components={**state.wavefront.components, "ao_residual": ao},
         ),
     )
+    if dual_pol:
+        # Same physical photons, published as two PBS-arm channels per port.
+        rates = np.repeat(state.photon_rates.rates_hz / 2.0, 2, axis=0)
+        labels = tuple(
+            f"{label}_{arm}" for label in state.photon_rates.port_labels for arm in "AB"
+        )
+        state = replace(
+            state,
+            photon_rates=replace(state.photon_rates, port_labels=labels, rates_hz=rates),
+            results=state.results.add_component("detector.mkid", {"n_pol_arms": 2}),
+        )
     params = {
         "control_model": "photon_kalman",
         "n_modes": 24,
@@ -1754,3 +1778,53 @@ def test_closed_loop_fiber_drift_single_telescope_has_no_differential_term(
     assert on["fiber_inter_telescope_differential_rms_nm"] == 0.0
     assert on["residual_common_differential_nm"] == off["residual_common_differential_nm"]
     assert on["residual_iid_per_mode_nm"] > off["residual_iid_per_mode_nm"]
+
+
+def test_closed_loop_fiber_drift_raises_when_fiber_count_unknown(tmp_path: Path) -> None:
+    """Without a published fiber count the split would be a guess: raise."""
+
+    with pytest.raises(ValueError, match="fiber count per telescope"):
+        _fiber_drift_payload(
+            tmp_path, n_apertures=2, n_subapertures=None, fiber_opd_rms_nm=50.0
+        )
+    # Off needs no count.
+    _fiber_drift_payload(tmp_path, n_apertures=2, n_subapertures=None)
+
+
+def test_closed_loop_fiber_count_from_mode_splitter_geometry(tmp_path: Path) -> None:
+    """The splitter's pre-split n_input_modes gives the physical fibers."""
+
+    payload = _fiber_drift_payload(
+        tmp_path,
+        n_apertures=2,
+        n_subapertures=None,
+        geometry_components={
+            "quadrature_split": {"n_input_modes": 12, "n_output_modes": 24, "copies": 2}
+        },
+        fiber_opd_rms_nm=50.0,
+    )
+
+    assert payload["fibers_per_telescope"] == 6
+    assert payload["fiber_inter_telescope_differential_rms_nm"] == pytest.approx(
+        50.0 * math.sqrt(2 / 6)
+    )
+
+
+def test_closed_loop_fiber_drift_uses_one_pol_arm_photon_budget(tmp_path: Path) -> None:
+    """Each arm's fiber is tracked with that arm's photons only, so with no dark
+    counts its CRLB is sqrt(n_arms) times the pooled one; the common loop keeps
+    the pooled budget."""
+
+    scalar = _fiber_drift_payload(tmp_path, n_apertures=2, fiber_opd_rms_nm=50.0)
+    dual = _fiber_drift_payload(
+        tmp_path, n_apertures=2, dual_pol=True, fiber_opd_rms_nm=50.0
+    )
+
+    assert scalar["fiber_photon_budget"] == "all_bright_ports"
+    assert scalar["fiber_crlb_m_sqrt_s"] == pytest.approx(scalar["crlb_m_sqrt_s"])
+    assert dual["crlb_m_sqrt_s"] == pytest.approx(scalar["crlb_m_sqrt_s"])
+    assert dual["fiber_photon_budget"] == "per_pol_arm (1 of 2 pooled arms)"
+    assert dual["fiber_crlb_m_sqrt_s"] == pytest.approx(
+        math.sqrt(2.0) * dual["crlb_m_sqrt_s"], rel=1e-12
+    )
+    assert dual["fiber_per_mode_residual_nm"] > scalar["fiber_per_mode_residual_nm"]

@@ -56,6 +56,33 @@ def test_blend_formula_matches_harmonic_weighting() -> None:
     assert f_eff == pytest.approx(1.0 / (0.75 / 100.0 + 0.25 / 5000.0), rel=1e-12)
 
 
+def test_fiber_leg_enters_harmonic_blend_at_its_own_bandwidth() -> None:
+    """The per-mode fiber residual is a third leg: 1/f_eff = sum_i w_i / f_i.
+
+    Bandwidths are the reviewer's kilo_keck_6 case: common loop 2313 Hz,
+    fiber loop 174 Hz. A zero fiber variance reproduces the two-leg blend.
+    """
+
+    two_leg = dict(
+        piston_leakage_variance=1.0e-13,
+        amplitude_leakage_variance=1.0e-13,
+        f_piston_hz=2313.0,
+        f_amp_hz=5000.0,
+    )
+    f_eff = effective_systematic_bandwidth_hz(
+        **two_leg, fiber_leakage_variance=2.0e-13, f_fiber_hz=174.0
+    )
+
+    assert f_eff == pytest.approx(
+        1.0 / ((1.0 / 2313.0 + 1.0 / 5000.0 + 2.0 / 174.0) / 4.0), rel=1e-12
+    )
+    assert effective_systematic_bandwidth_hz(
+        **two_leg, fiber_leakage_variance=0.0
+    ) == effective_systematic_bandwidth_hz(**two_leg)
+    with pytest.raises(ValueError, match="f_fiber_hz"):
+        effective_systematic_bandwidth_hz(**two_leg, fiber_leakage_variance=1e-13)
+
+
 def test_zero_variance_falls_back_to_max_bandwidth() -> None:
     f_eff = effective_systematic_bandwidth_hz(
         piston_leakage_variance=0.0,

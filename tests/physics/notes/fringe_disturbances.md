@@ -201,8 +201,12 @@ piston and does not affect the null. A single telescope has no differential
 term. Treating the intra part as IID drops its `-sigma_f^2/N` within-telescope
 correlation, a small effect on the null for N = 6.
 
-**Per-mode tracking.** The per-mode loop shares the bright-port measurement, so
-its fiber residual uses the same boxcar-plus-predict model and CRLB `c`:
+**Per-mode tracking.** The per-mode loop uses the bright-port measurement, so
+its fiber residual uses the same boxcar-plus-predict model with a CRLB `c`.
+Atmospheric and AO piston are common to both polarization arms and pool both
+arms' counts; each arm's fiber is seen only by that arm's bright ports, so in a
+dual-polarization pipeline the fiber `c` is the single-arm CRLB
+(`sqrt(n_arms)` times the pooled one with no dark counts):
 
 ```text
 sigma_res^2(T) = c^2 / T + D_OU(T + L) / 2.
@@ -223,6 +227,13 @@ estimation noise; the loop then leaves the drift uncorrected and the residual
 is the open-loop `sigma^2`. The search runs to `100 tau_f` rather than the
 50 ms atmospheric cap, so slow drifts get their natural long windows; the
 result is capped at `sigma^2`, and is zero when `sigma_f = 0`.
+
+**Averaging bandwidth.** The per-mode fiber residual decorrelates at its own
+loop's `f_3dB = 1/(2(T+L))`, not the common loop's. When the drift is left open
+loop it decorrelates on `tau_f`: an OU mean over `t >> tau_f` has variance
+`2 sigma^2 tau_f / t`, which matches `sigma^2 / (2 f t)` at `f = 1/(4 tau_f)`.
+The realized-null MC runs this residual as a separate leg of the
+leakage-variance blend `1/f_eff = sum_i w_i / f_i` (`systematic_bandwidth.py`).
 
 This per-mode loop is charged its own estimation noise, unlike the AO per-mode
 piston (whose measurement noise is booked to the common mode under the

@@ -438,13 +438,19 @@ def ornstein_uhlenbeck_structure_function_m2(
 
     if tau_s < 0.0 or not math.isfinite(float(tau_s)):
         raise ValueError("tau_s must be finite and non-negative.")
-    if sigma2_m2 < 0.0 or not math.isfinite(float(sigma2_m2)):
-        raise ValueError("sigma2_m2 must be finite and non-negative.")
-    if correlation_time_s <= 0.0 or not math.isfinite(float(correlation_time_s)):
-        raise ValueError("correlation_time_s must be finite and positive.")
+    _validate_ou(sigma2_m2, correlation_time_s)
     return float(
         -2.0 * float(sigma2_m2) * math.expm1(-float(tau_s) / float(correlation_time_s))
     )
+
+
+def _validate_ou(sigma2_m2: float, correlation_time_s: float) -> None:
+    if not (math.isfinite(float(sigma2_m2)) and sigma2_m2 >= 0.0):
+        raise ValueError("Ornstein-Uhlenbeck variance must be finite and non-negative.")
+    if not (math.isfinite(float(correlation_time_s)) and correlation_time_s > 0.0):
+        raise ValueError(
+            "Ornstein-Uhlenbeck correlation time must be finite and positive."
+        )
 
 
 def piston_structure_function_m2(
@@ -493,6 +499,7 @@ def piston_structure_function_m2(
         raise ValueError("broadband_sigma2_m2 must be finite and non-negative.")
     if broadband_max_hz < 0.0 or not math.isfinite(float(broadband_max_hz)):
         raise ValueError("broadband_max_hz must be finite and non-negative.")
+    _validate_ou(ou_sigma2_m2, ou_correlation_time_s)
     if tau_s == 0.0:
         return 0.0
     if atm_sigma2_m2 > 0.0 and atm_f_knee_hz == 0.0:
@@ -664,8 +671,12 @@ def fiber_drift_tracking_residual(
 
     Returns:
         Residual budget at the optimal window (no line-floor term).
+
+    Raises:
+        ValueError: If the drift variance or correlation time is invalid.
     """
 
+    _validate_ou(sigma2_m2, correlation_time_s)
     tracked = photon_kalman_residual_budget(
         atm_sigma2_m2=0.0,
         atm_f_knee_hz=0.0,

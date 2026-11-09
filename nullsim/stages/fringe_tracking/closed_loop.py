@@ -112,6 +112,8 @@ class _TrackerPhotonBudget:
     usable_rate_per_port_hz: float
     rate_cap_hz: float
     rate_clipped: bool
+    # Polarization arms whose counts were pooled into each physical port.
+    n_pol_arms: int = 1
 
 
 @register_stage
@@ -811,6 +813,7 @@ def _tracker_photon_budget(
         usable_rate_per_port_hz=float(usable_rate_per_port_hz),
         rate_cap_hz=float(rate_cap_hz),
         rate_clipped=bool(rate_clipped),
+        n_pol_arms=int(n_pol_arms),
     )
 
 
@@ -1085,7 +1088,9 @@ def _photon_kalman_common_terms_rad2(
         / (2.0 * math.pi)
     )
     crlb_m_sqrt_s = sigma_shot_frame_m * math.sqrt(1.0 / crlb_sample_rate_hz)
-    n_fibers, fiber_intra_m2, fiber_diff_m2 = _fiber_drift_split_m2(state, params)
+    n_fibers, fiber_intra_m2, fiber_diff_m2 = _fiber_drift_split_m2(
+        state, params, stage_name
+    )
     result = photon_kalman_residual_budget(
         atm_sigma2_m2=atm_sigma2_m2,
         atm_f_knee_hz=atm_f_knee_hz,
@@ -1146,11 +1151,37 @@ def _photon_kalman_common_terms_rad2(
     }
     if params.fiber_opd_rms_nm > 0.0:
         tau_f_s = float(params.fiber_correlation_time_s)
+        # Atmospheric and AO piston are common to both polarization arms and
+        # pool their counts; each arm's fiber drift is seen only by that
+        # arm's own bright ports, so its tracker gets one arm's photons.
+        n_arms = tracker_budget.n_pol_arms
+        sigma2_arm_frame_rad2 = _shao_colavita_shot_variance_rad2(
+            photons_per_channel_per_frame=(
+                tracker_budget.photons_per_channel_per_frame / n_arms
+            ),
+            dark_per_channel_per_frame=params.dark_rate_hz_per_channel
+            / crlb_sample_rate_hz,
+            visibility=params.fringe_visibility,
+        ) / float(params.n_spectral_channels)
+        fiber_crlb_m_sqrt_s = (
+            math.sqrt(sigma2_arm_frame_rad2 / crlb_sample_rate_hz)
+            * float(wavelength_center_m)
+            / (2.0 * math.pi)
+        )
         per_mode = fiber_drift_tracking_residual(
             sigma2_m2=fiber_intra_m2,
             correlation_time_s=tau_f_s,
-            crlb_m_sqrt_s=crlb_m_sqrt_s,
+            crlb_m_sqrt_s=fiber_crlb_m_sqrt_s,
             latency_s=float(params.loop_latency_s),
+        )
+        # Bandwidth at which the per-mode fiber residual decorrelates, for the
+        # systematic-noise averaging: the fiber loop's own f_3dB when it
+        # tracks, the OU process's 1/(4 tau_f) (N = t / (2 tau_f)
+        # independent samples) when the drift is left open loop.
+        fiber_bandwidth_hz = (
+            per_mode.f_3db_equiv_hz
+            if per_mode.f_3db_equiv_hz > 0.0
+            else 1.0 / (4.0 * tau_f_s)
         )
         # The fiber share of the joint inter-telescope prediction residual.
         common_prediction_m2 = (
@@ -1178,6 +1209,13 @@ def _photon_kalman_common_terms_rad2(
                     math.sqrt(per_mode.prediction_m2) * _M_TO_NM
                 ),
                 "fiber_per_mode_f_3db_equiv_hz": float(per_mode.f_3db_equiv_hz),
+                "fiber_per_mode_bandwidth_hz": float(fiber_bandwidth_hz),
+                "fiber_crlb_m_sqrt_s": float(fiber_crlb_m_sqrt_s),
+                "fiber_photon_budget": (
+                    f"per_pol_arm (1 of {n_arms} pooled arms)"
+                    if n_arms > 1
+                    else "all_bright_ports"
+                ),
                 "fiber_common_prediction_nm": math.sqrt(common_prediction_m2) * _M_TO_NM,
                 "sigma2_fiber_per_mode_rad2": float(per_mode.total_m2 * rad_per_m**2),
             }
@@ -1188,6 +1226,7 @@ def _photon_kalman_common_terms_rad2(
 def _fiber_drift_split_m2(
     state: SimulationState,
     params: ClosedLoopFringeTracker.Params,
+    stage_name: str,
 ) -> tuple[int, float, float]:
     """Split independent per-fiber OU drift into per-mode and differential parts.
 
@@ -1195,19 +1234,52 @@ def _fiber_drift_split_m2(
     telescope ``k`` is ``(x_i - m_k) + m_k``: the intra-telescope part has
     variance ``sigma_f^2 (1 - 1/N)`` and the difference of two telescope means
     ``2 sigma_f^2 / N``. A single telescope's mean is global piston. Returns
-    ``(N, intra_m2, differential_m2)``.
+    ``(N, intra_m2, differential_m2)``; ``(0, 0, 0)`` when drift is off.
     """
 
-    ao_payload = state.wavefront.components.get("ao_residual")
-    n_fibers = 1
-    if isinstance(ao_payload, dict):
-        n_fibers = int(ao_payload.get("n_subapertures_per_aperture") or 1)
+    if params.fiber_opd_rms_nm == 0.0:
+        return 0, 0.0, 0.0
+    n_fibers = _fibers_per_telescope(state, stage_name)
     sigma2_m2 = (float(params.fiber_opd_rms_nm) / _M_TO_NM) ** 2
     intra_m2 = sigma2_m2 * (1.0 - 1.0 / n_fibers)
     differential_m2 = (
         2.0 * sigma2_m2 / n_fibers if int(state.geometry.n_apertures or 1) >= 2 else 0.0
     )
     return n_fibers, intra_m2, differential_m2
+
+
+def _fibers_per_telescope(state: SimulationState, stage_name: str) -> int:
+    """Physical fibers (single-mode inputs) per telescope.
+
+    From the AO ``n_subapertures_per_aperture``, else the mode splitter's
+    pre-split ``n_input_modes``, else the per-mode pupil positions. Raises when
+    none is published: guessing would move the drift between the per-mode and
+    the inter-telescope terms.
+    """
+
+    n_apertures = int(state.geometry.n_apertures or 1)
+    ao_payload = state.wavefront.components.get("ao_residual")
+    if isinstance(ao_payload, dict) and ao_payload.get("n_subapertures_per_aperture"):
+        return int(ao_payload["n_subapertures_per_aperture"])
+    n_physical = next(
+        (
+            int(payload["n_input_modes"])
+            for payload in reversed(tuple(state.geometry.components.values()))
+            if isinstance(payload, dict) and payload.get("n_input_modes")
+        ),
+        None,
+    )
+    if n_physical is None and state.geometry.aperture_positions_pupil_m is not None:
+        n_physical = len(state.geometry.aperture_positions_pupil_m)
+    if n_physical is None or n_physical % n_apertures != 0:
+        raise ValueError(
+            f"{stage_name}: fiber_opd_rms_nm > 0 needs the fiber count per "
+            "telescope; set ao.pyramid_wfs n_subapertures_per_aperture (or run "
+            "a mode splitter / pupil-mode stage that publishes the physical "
+            f"modes). Got {n_physical!r} physical modes for {n_apertures} "
+            "telescope(s)."
+        )
+    return n_physical // n_apertures
 
 
 def _common_disturbance_terms_rad2(

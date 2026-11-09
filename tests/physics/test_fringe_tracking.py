@@ -487,6 +487,35 @@ def test_fiber_drift_residual_zero_when_off() -> None:
     assert result.estimation_m2 == 0.0
 
 
+@pytest.mark.parametrize("bad", [-1.0e-15, math.nan, math.inf])
+def test_ornstein_uhlenbeck_variance_is_validated_not_treated_as_off(bad: float) -> None:
+    """A negative or non-finite OU variance raises instead of disabling the term."""
+
+    with pytest.raises(ValueError, match="Ornstein-Uhlenbeck variance"):
+        piston_structure_function_m2(
+            tau_s=0.0,
+            atm_sigma2_m2=0.0,
+            atm_f_knee_hz=0.0,
+            broadband_sigma2_m2=0.0,
+            broadband_max_hz=0.0,
+            ou_sigma2_m2=bad,
+        )
+    with pytest.raises(ValueError, match="Ornstein-Uhlenbeck variance"):
+        fiber_drift_tracking_residual(
+            sigma2_m2=bad,
+            correlation_time_s=1.0,
+            crlb_m_sqrt_s=1.29e-10,
+            latency_s=5.0e-5,
+        )
+    with pytest.raises(ValueError, match="correlation time"):
+        fiber_drift_tracking_residual(
+            sigma2_m2=1.0e-15,
+            correlation_time_s=bad,
+            crlb_m_sqrt_s=1.29e-10,
+            latency_s=5.0e-5,
+        )
+
+
 def test_temporal_kalman_covariance_uses_slow_long_baseline_modes() -> None:
     """Long-baseline modes decorrelate more slowly than intra-pupil modes."""
 
