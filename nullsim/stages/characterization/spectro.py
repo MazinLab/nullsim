@@ -42,6 +42,7 @@ from nullsim.stages._utils import (
 )
 from nullsim.stages.chip_optimization import _tracker_piston_basis_from_state
 from nullsim.stages.performance.standard import (
+    DEFAULT_LEAKAGE_DRIFT_CORRELATION_TIME_S,
     _combined_systematic_eps,
     _compute_snr,
     _find_detector_component,
@@ -91,6 +92,13 @@ class SpectroCharacterization(BaseStage):
         # Photon-resolved null self-calibration gain applied only to the
         # instability/systematic term. Mean-leakage photon noise is untouched.
         nsc_systematic_reduction: float = PydanticField(default=1.0, ge=1.0)
+        # Slow leak drift, as in performance.standard: a fraction of the
+        # spectro leak wanders with this correlation time; NSC does not
+        # reduce it.
+        leakage_drift_fraction: float = PydanticField(default=0.0, ge=0.0, le=1.0)
+        leakage_drift_correlation_time_s: float = PydanticField(
+            default=DEFAULT_LEAKAGE_DRIFT_CORRELATION_TIME_S, gt=0.0
+        )
         n_restarts: int = PydanticField(default=1, ge=0)
         max_iter: int = PydanticField(default=1000, ge=1)
         n_workers: int = PydanticField(default=1, ge=1)
@@ -597,6 +605,8 @@ class SpectroCharacterization(BaseStage):
             eps=eps_systematic,
             with_fringe_tracking=params.with_fringe_tracking,
             servo_bw_hz=servo_bw_hz,
+            drift_eps=float(params.leakage_drift_fraction),
+            drift_correlation_time_s=float(params.leakage_drift_correlation_time_s),
         )
 
         band_bandwidth_m = _resolve_band_bandwidth_m(
@@ -767,6 +777,11 @@ class SpectroCharacterization(BaseStage):
             "n_pol_arms": int(n_pol_arms),
             "sky_rate_source": sky_rate_source,
             "systematic_var": float(snr_breakdown["systematic_var"]),
+            "leakage_drift_var": float(snr_breakdown["leakage_drift_var"]),
+            "leakage_drift_fraction": float(params.leakage_drift_fraction),
+            "leakage_drift_correlation_time_s": float(
+                params.leakage_drift_correlation_time_s
+            ),
             "max_spectral_resolution": float(achievable_max_r),
             "snr_min_per_bin": float(params.snr_min_per_bin),
             "resolving_power_cap": float(params.resolving_power_cap),
@@ -870,6 +885,8 @@ def _snr_limited_max_spectral_resolution(
             sky_rate_hz_per_spectro_port * params.n_spectro_ports
         ),
         pixels_per_resolution_element=pixels_per_resolution_element,
+        leakage_drift_fraction=params.leakage_drift_fraction,
+        leakage_drift_correlation_time_s=params.leakage_drift_correlation_time_s,
     )
 
 
@@ -1074,6 +1091,8 @@ def _mkid_spectrograph_payload(
         null_instability=null_instability,
         servo_bandwidth_hz=servo_bw_hz,
         sky_rate_hz_per_spectro_port=sky_rate_hz_per_spectro_port,
+        leakage_drift_fraction=params.leakage_drift_fraction,
+        leakage_drift_correlation_time_s=params.leakage_drift_correlation_time_s,
     )
     achievable_max_r = (
         min(float(snr_limited_max_r), mkid_r) if snr_limited_max_r > 0.0 else 0.0
@@ -1142,6 +1161,8 @@ def _awg_spectrograph_payload(
         pixels_per_resolution_element=params.awg_pixels_per_resolution_element,
         null_instability=null_instability,
         servo_bandwidth_hz=servo_bw_hz,
+        leakage_drift_fraction=params.leakage_drift_fraction,
+        leakage_drift_correlation_time_s=params.leakage_drift_correlation_time_s,
     )
     awg_payload = _awg_payload(awg)
     return float(snr_limited_max_r), {

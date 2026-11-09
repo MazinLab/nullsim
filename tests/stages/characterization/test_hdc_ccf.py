@@ -972,6 +972,8 @@ ACCEPTED_ONLY_SCALAR_KEYS: tuple[str, ...] = (
     "eps_systematic_used",
     "grid_oversampling",
     "integration_time_s",
+    "leakage_drift_correlation_time_s",
+    "leakage_drift_fraction",
     "observed_band_um",
     "planet_radial_velocity_kms",
     "planet_template_provenance",
@@ -1228,3 +1230,50 @@ def test_mixed_resolution_templates_are_broadened_before_the_product(
     np.testing.assert_allclose(
         coarse_star[interior], fine_star[interior], rtol=2.0e-3
     )
+
+
+@pytest.mark.parametrize("with_fringe_tracking", [True, False])
+def test_integration_time_solve_with_drift_reaches_target_snr(
+    with_fringe_tracking: bool,
+) -> None:
+    from nullsim.physics.hdc import ChannelSpectra, matched_filter_ccf
+    from nullsim.stages.characterization.hdc_ccf import (
+        _integration_time_for_target_snr_s,
+    )
+
+    n = 120
+    rng = np.random.default_rng(3)
+    edges = np.linspace(1.15, 1.35, n + 1)
+    planet = np.zeros(n)
+    planet[5::10] = 2.0
+    channels = ChannelSpectra(
+        channel_centers_um=0.5 * (edges[:-1] + edges[1:]),
+        channel_edges_um=edges,
+        planet_rate_hz=planet,
+        leak_rate_hz=100.0 + 10.0 * rng.standard_normal(n),
+        sky_rate_hz=np.zeros(n),
+        dark_rate_hz=np.zeros(n),
+    )
+    kwargs = dict(
+        eps_systematic=1e-3,
+        servo_bw_hz=100.0,
+        with_fringe_tracking=with_fringe_tracking,
+        continuum_filter_width_channels=9,
+        telluric_transmission_per_channel=None,
+        telluric_mask_threshold=0.0,
+        leakage_drift_fraction=5e-3,
+        leakage_drift_correlation_time_s=1800.0,
+    )
+    budget = matched_filter_ccf(channels, integration_time_s=60.0, **kwargs)
+    t = _integration_time_for_target_snr_s(
+        budget=budget,
+        integration_time_s=60.0,
+        target_snr=5.0,
+        with_fringe_tracking=with_fringe_tracking,
+        drift_fraction=5e-3,
+        drift_tau_s=1800.0,
+    )
+    assert np.isfinite(t)
+    assert matched_filter_ccf(
+        channels, integration_time_s=t, **kwargs
+    ).ccf_snr == pytest.approx(5.0, rel=1e-9)

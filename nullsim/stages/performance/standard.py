@@ -20,7 +20,16 @@ The systematic-variance term has two regimes:
 
 The without-FT regime has a hard SNR ceiling at ``S / (eps * B)``; the
 with-FT regime removes that ceiling because the systematic is linear in
-``t`` like Poisson noise. The crossover is documented in KILO's
+``t`` like Poisson noise.
+
+A slow drift adds a third term (``leakage_drift_fraction`` eps_d,
+``leakage_drift_correlation_time_s`` tau): a fraction eps_d of the systematic
+leak wanders as an Ornstein-Uhlenbeck process,
+
+    drift = (eps_d * B_sys)^2 * g(t / tau),   g = 2 (x - 1 + e^-x) / x^2
+
+which is coherent for t << tau and averages down only past tau. NSC does not
+reduce it. See ``tests/physics/notes/leakage_drift.md``. The crossover is documented in KILO's
 ``signal_to_noise`` docstring (lines 220-244). Provenance: Shao &
 Colavita (1992) PASP for shot-noise piston variance; Conan et al.
 (1995) for the servo-lag term.
@@ -67,6 +76,10 @@ from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict
 from pydantic import Field as PydanticField
 
+from nullsim.physics.systematic_bandwidth import (
+    integration_time_for_snr_with_drift,
+    leakage_drift_variance,
+)
 from nullsim.pipeline import (
     BaseStage,
     SimulationState,
@@ -81,6 +94,9 @@ _DETECTOR_PREFIX = "detector."
 _CALIBRATION_PREFIX = "calibration."
 _BACKGROUND_PREFIX = "background."
 _FRINGE_TRACKING_RESIDUAL_PREFIX = "fringe_tracking.closed_loop_residual"
+# Default leakage drift correlation time, shared by every stage that charges
+# the drift; inert while leakage_drift_fraction is 0.
+DEFAULT_LEAKAGE_DRIFT_CORRELATION_TIME_S = 600.0
 
 
 @register_stage
@@ -122,6 +138,12 @@ class StandardPerformance(BaseStage):
         # Photon-resolved null self-calibration gain applied only to the
         # instability/systematic term. Mean-leakage photon noise is untouched.
         nsc_systematic_reduction: float = PydanticField(default=1.0, ge=1.0)
+        # Fraction of the systematic leak that drifts slowly (OU process with
+        # this correlation time). Not reduced by nsc_systematic_reduction.
+        leakage_drift_fraction: float = PydanticField(default=0.0, ge=0.0, le=1.0)
+        leakage_drift_correlation_time_s: float = PydanticField(
+            default=DEFAULT_LEAKAGE_DRIFT_CORRELATION_TIME_S, gt=0.0
+        )
         target_snr: float = PydanticField(default=5.0, gt=0.0)
         # Both rates are **per port** (KILO ``n_*`` convention). Totals
         # across the n_dark_ports detector layout are n_*_hz * n_dark_ports
@@ -377,6 +399,15 @@ class StandardPerformance(BaseStage):
             relative_instability=relative_instability,
             residual_speckle_stability_factor=params.residual_speckle_stability_factor,
         )
+        # The drift amplitude eps_d x L_sys, expressed (like eps_used) as a
+        # fraction of the Poisson leakage rate the noise functions multiply.
+        drift_fraction = float(params.leakage_drift_fraction)
+        drift_eps = (
+            drift_fraction * systematic_leakage_rate_hz / leakage_rate_hz
+            if leakage_rate_hz > 0.0
+            else drift_fraction
+        )
+        drift_tau_s = float(params.leakage_drift_correlation_time_s)
 
         # KILO convention (kilo/performance.py L204-292 signal_to_noise):
         # signal and stellar-leakage rates are **aggregate over all dark
@@ -440,6 +471,8 @@ class StandardPerformance(BaseStage):
             eps=eps_used,
             with_fringe_tracking=params.with_fringe_tracking,
             servo_bw_hz=servo_bw_hz,
+            drift_eps=drift_eps,
+            drift_correlation_time_s=drift_tau_s,
         )
 
         integration_time_for_target_snr_s = _integration_time_for_snr(
@@ -452,6 +485,8 @@ class StandardPerformance(BaseStage):
             eps=eps_used,
             with_fringe_tracking=params.with_fringe_tracking,
             servo_bw_hz=servo_bw_hz,
+            drift_eps=drift_eps,
+            drift_correlation_time_s=drift_tau_s,
         )
 
         if params.compute_contrast_curve:
@@ -535,6 +570,13 @@ class StandardPerformance(BaseStage):
                 target_snr=params.target_snr,
                 planet_throughput_per_sep=planet_throughput_per_sep,
                 planet_dark_throughput=params.planet_dark_throughput,
+                # A per-separation leak is itself the systematic leak there.
+                drift_eps=(
+                    drift_eps
+                    if contrast_leakage_rate_hz_per_sep is None
+                    else drift_fraction
+                ),
+                drift_correlation_time_s=drift_tau_s,
             )
         else:
             separations_mas = ()
@@ -566,6 +608,9 @@ class StandardPerformance(BaseStage):
             "D": float(snr_breakdown["D"]),
             "Sky": float(snr_breakdown["Sky"]),
             "systematic_var": float(snr_breakdown["systematic_var"]),
+            # Slow-drift variance, counts^2 at integration_time_s; adds to
+            # systematic_var in the SNR denominator.
+            "leakage_drift_var": float(snr_breakdown["leakage_drift_var"]),
             "null_depth_residual": float(null_depth_residual),
             "null_depth_residual_effective_fraction": (
                 None
@@ -630,6 +675,8 @@ class StandardPerformance(BaseStage):
             # in Hz, whichever model built it.
             "eps_systematic_used": float(eps_used),
             "nsc_systematic_reduction": float(params.nsc_systematic_reduction),
+            "leakage_drift_fraction": drift_fraction,
+            "leakage_drift_correlation_time_s": drift_tau_s,
             "calibration_floor": (
                 None if calibration_floor is None else float(calibration_floor)
             ),
@@ -1385,8 +1432,13 @@ def _compute_snr(
     eps: float,
     with_fringe_tracking: bool,
     servo_bw_hz: float,
+    drift_eps: float = 0.0,
+    drift_correlation_time_s: float = math.inf,
 ) -> dict[str, float]:
     """Return the SNR and its photon/dark/sky/systematic contributions.
+
+    ``drift_eps x leakage_rate_hz`` is the slow-drift amplitude in Hz; its
+    variance (``leakage_drift_var``) adds to ``systematic_var``.
 
     Photons-noise-limited limit: ``SNR → sqrt(S)`` when ``S >> B + D +
     Sky + systematic_var``. Systematic-noise-limited limit: ``SNR →
@@ -1405,7 +1457,13 @@ def _compute_snr(
         with_fringe_tracking=with_fringe_tracking,
         servo_bw_hz=servo_bw_hz,
     )
-    noise_variance = S + B + D + Sky + systematic_var
+    drift_var = leakage_drift_variance(
+        drift_fraction=drift_eps,
+        leakage_rate_hz=leakage_rate_hz,
+        integration_time_s=integration_time_s,
+        correlation_time_s=drift_correlation_time_s,
+    )
+    noise_variance = S + B + D + Sky + systematic_var + drift_var
     if noise_variance <= 0.0 or S <= 0.0:
         snr = 0.0
     else:
@@ -1417,6 +1475,7 @@ def _compute_snr(
         "D": D,
         "Sky": Sky,
         "systematic_var": systematic_var,
+        "leakage_drift_var": drift_var,
     }
 
 
@@ -1431,12 +1490,16 @@ def _integration_time_for_snr(
     eps: float,
     with_fringe_tracking: bool,
     servo_bw_hz: float,
+    drift_eps: float = 0.0,
+    drift_correlation_time_s: float = math.inf,
 ) -> float:
     """Solve the SNR formula for the integration time at ``target_snr``.
 
     Mirrors KILO ``integration_time_for_snr`` (lines 802-894). Returns
     ``inf`` when ``planet_rate_hz <= 0`` or when the target SNR
-    exceeds the hard ceiling of the no-FT regime.
+    exceeds the hard ceiling of the no-FT regime. A nonzero ``drift_eps``
+    has no closed form; it is solved by root finding and keeps the same
+    ceiling, since the drift averages down past its correlation time.
     """
 
     if planet_rate_hz <= 0.0:
@@ -1450,6 +1513,21 @@ def _integration_time_for_snr(
     )
     snr_sq = target_snr * target_snr
     planet_rate_sq = planet_rate_hz * planet_rate_hz
+
+    if drift_eps > 0.0:
+        fast_rate = (
+            eps * eps * leakage_rate_hz * leakage_rate_hz / (2.0 * servo_bw_hz)
+            if with_fringe_tracking
+            else 0.0
+        )
+        return integration_time_for_snr_with_drift(
+            target_snr=target_snr,
+            signal_rate_hz=planet_rate_hz,
+            white_variance_rate_hz=noise_rate + fast_rate,
+            static_amplitude_hz=0.0 if with_fringe_tracking else eps * leakage_rate_hz,
+            drift_amplitude_hz=drift_eps * leakage_rate_hz,
+            correlation_time_s=drift_correlation_time_s,
+        )
 
     if with_fringe_tracking:
         # systematic adds eps^2 * B^2 / (2 * f_servo) to the effective rate.
@@ -1484,6 +1562,8 @@ def _contrast_curve(
     sky_rate_hz_per_port_per_sep: tuple[float, ...] | None = None,
     leakage_rate_hz_per_sep: tuple[float, ...] | None = None,
     eps_per_sep: tuple[float, ...] | None = None,
+    drift_eps: float = 0.0,
+    drift_correlation_time_s: float = math.inf,
 ) -> tuple[float, ...]:
     """Return the minimum-detectable contrast at each separation.
 
@@ -1513,7 +1593,9 @@ def _contrast_curve(
 
     ``eps_per_sep`` overrides the scalar ``eps`` per separation, for a
     systematic amplitude that is not proportional to the per-separation
-    leakage (see `_systematic_eps`).
+    leakage (see `_systematic_eps`). ``drift_eps`` times each separation's
+    leakage is the slow-drift amplitude there; the drift does not depend on
+    the planet, so it joins the background variance.
     """
 
     if not separations_mas:
@@ -1607,7 +1689,13 @@ def _contrast_curve(
             servo_bw_hz=servo_bw_hz,
         )
         Sky = float(sky_rate) * n_dark_ports * integration_time_s
-        bg_variance = B + D + Sky + systematic_var
+        drift_var = leakage_drift_variance(
+            drift_fraction=drift_eps,
+            leakage_rate_hz=float(leakage_rate),
+            integration_time_s=integration_time_s,
+            correlation_time_s=drift_correlation_time_s,
+        )
+        bg_variance = B + D + Sky + systematic_var + drift_var
         signal_counts = 0.5 * (
             snr_sq + math.sqrt(snr_sq * snr_sq + 4.0 * snr_sq * bg_variance)
         )

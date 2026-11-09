@@ -1,7 +1,8 @@
-"""Tests for ``effective_systematic_bandwidth_hz``.
+"""Tests for ``physics.systematic_bandwidth``.
 
-The blend weights each process by its share of the band leakage
-variance (review 2026-11-07 row 27), not by its input variance.
+The bandwidth blend weights each process by its share of the band leakage
+variance (review 2026-11-07 row 27), not by its input variance. The drift
+primitives follow ``tests/physics/notes/leakage_drift.md``.
 """
 
 from __future__ import annotations
@@ -12,8 +13,13 @@ import numpy as np
 import pytest
 
 from nullsim.physics.realized_null import realized_null_depth_mc
+from scipy.integrate import dblquad
+
 from nullsim.physics.systematic_bandwidth import (
     effective_systematic_bandwidth_hz,
+    integration_time_for_snr_with_drift,
+    leakage_drift_variance,
+    ou_mean_variance_factor,
 )
 
 
@@ -112,3 +118,131 @@ def test_equal_input_variances_give_unequal_leakage_weights() -> None:
     input_weighted = 1.0 / (0.5 / 100.0 + 0.5 / 5000.0)
     assert f_eff == pytest.approx(leakage_weighted, rel=0.01)
     assert f_eff < 0.6 * input_weighted
+
+
+def test_ou_mean_variance_factor_is_coherent_for_short_integrations() -> None:
+    tau = 600.0
+    for t in (0.0, 1.0e-3, 0.6, 6.0):
+        x = t / tau
+        assert ou_mean_variance_factor(t, tau) == pytest.approx(
+            1.0 - x / 3.0 + x * x / 12.0 - x**3 / 60.0, rel=1.0e-9
+        )
+
+
+def test_ou_mean_variance_factor_averages_down_for_long_integrations() -> None:
+    tau = 60.0
+    t = 1.0e6
+    assert ou_mean_variance_factor(t, tau) == pytest.approx(
+        2.0 * tau / t * (1.0 - tau / t), rel=1.0e-12
+    )
+
+
+def test_ou_mean_variance_factor_is_continuous_across_series_switch() -> None:
+    below = ou_mean_variance_factor(1.0e-3 * (1.0 - 1.0e-9), 1.0)
+    above = ou_mean_variance_factor(1.0e-3 * (1.0 + 1.0e-9), 1.0)
+    assert above == pytest.approx(below, rel=1.0e-13)
+
+
+def test_ou_mean_variance_factor_decreases_monotonically() -> None:
+    g = ou_mean_variance_factor(np.logspace(-6, 6, 2001), 1.0)
+    assert np.all(np.diff(g) < 0.0)
+    assert g[0] <= 1.0
+
+
+def test_ou_mean_variance_factor_matches_double_integral_of_autocovariance() -> None:
+    tau = 300.0
+    for t in (3.0, 300.0, 9000.0):
+        # The kernel has a kink on the diagonal; integrate the smooth triangle
+        # s2 < s1 and double it.
+        half, _ = dblquad(
+            lambda s2, s1: math.exp(-(s1 - s2) / tau),
+            0.0, t, 0.0, lambda s1: s1,
+            epsabs=0.0, epsrel=1.0e-11,
+        )
+        assert ou_mean_variance_factor(t, tau) == pytest.approx(
+            2.0 * half / t**2, rel=1.0e-9
+        )
+
+
+def test_ou_mean_variance_factor_infinite_tau_is_frozen() -> None:
+    assert ou_mean_variance_factor(3600.0, math.inf) == 1.0
+
+
+def test_leakage_drift_variance_scales_as_amplitude_squared_times_g() -> None:
+    v = leakage_drift_variance(
+        drift_fraction=0.02,
+        leakage_rate_hz=500.0,
+        integration_time_s=1800.0,
+        correlation_time_s=600.0,
+    )
+    assert v == pytest.approx(
+        (0.02 * 500.0 * 1800.0) ** 2 * ou_mean_variance_factor(1800.0, 600.0),
+        rel=1.0e-14,
+    )
+    assert leakage_drift_variance(
+        drift_fraction=0.0,
+        leakage_rate_hz=500.0,
+        integration_time_s=1800.0,
+        correlation_time_s=600.0,
+    ) == 0.0
+
+
+def _snr(t: float, *, s: float, w: float, a: float, d: float, tau: float) -> float:
+    return s * t / math.sqrt(
+        w * t + (a * t) ** 2 + (d * t) ** 2 * ou_mean_variance_factor(t, tau)
+    )
+
+
+@pytest.mark.parametrize("tau", [10.0, 600.0, 3600.0])
+@pytest.mark.parametrize("a", [0.0, 0.01])
+def test_drift_time_solve_reproduces_target_snr(tau: float, a: float) -> None:
+    kw = dict(s=0.5, w=40.0, a=a, d=0.05)
+    t = integration_time_for_snr_with_drift(
+        target_snr=5.0,
+        signal_rate_hz=kw["s"],
+        white_variance_rate_hz=kw["w"],
+        static_amplitude_hz=kw["a"],
+        drift_amplitude_hz=kw["d"],
+        correlation_time_s=tau,
+    )
+    assert _snr(t, tau=tau, **kw) == pytest.approx(5.0, rel=1.0e-10)
+    drift_free = 40.0 / ((0.5 / 5.0) ** 2 - a * a)
+    assert t > drift_free
+
+
+def test_drift_time_solve_without_drift_is_closed_form() -> None:
+    t = integration_time_for_snr_with_drift(
+        target_snr=5.0,
+        signal_rate_hz=0.5,
+        white_variance_rate_hz=40.0,
+        static_amplitude_hz=0.01,
+        drift_amplitude_hz=0.0,
+        correlation_time_s=600.0,
+    )
+    assert t == pytest.approx(40.0 / (0.01 - 1.0e-4), rel=1.0e-14)
+
+
+def test_drift_time_solve_approaches_frozen_limit() -> None:
+    common = dict(
+        target_snr=5.0,
+        signal_rate_hz=0.5,
+        white_variance_rate_hz=40.0,
+        static_amplitude_hz=0.0,
+        drift_amplitude_hz=0.05,
+    )
+    frozen = integration_time_for_snr_with_drift(**common, correlation_time_s=math.inf)
+    assert frozen == pytest.approx(40.0 / (0.01 - 0.0025), rel=1.0e-14)
+    slow = integration_time_for_snr_with_drift(**common, correlation_time_s=1.0e9)
+    assert slow == pytest.approx(frozen, rel=1.0e-5)
+
+
+def test_drift_time_solve_returns_inf_at_static_ceiling() -> None:
+    t = integration_time_for_snr_with_drift(
+        target_snr=5.0,
+        signal_rate_hz=0.5,
+        white_variance_rate_hz=40.0,
+        static_amplitude_hz=0.1,
+        drift_amplitude_hz=0.05,
+        correlation_time_s=600.0,
+    )
+    assert t == math.inf

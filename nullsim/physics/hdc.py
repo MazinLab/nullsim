@@ -72,7 +72,15 @@ normalized boxcar smoother), and write ``Ptilde = H P``, ``Ltilde = H L``.
   * fringe tracking off -- the offset is static, ``V_sys = (eps B_w t)^2``
     (counts^2, grows like ``t^2``), so the SNR saturates.
 
-- ``ccf_snr = S / sqrt(V_ph + V_sys)``; ``ccf_snr_photon_limited = S/sqrt(V_ph)``.
+- Slow drift: a fraction ``eps_d`` of the leak wanders as an Ornstein-Uhlenbeck
+  process with correlation time ``tau`` (``physics.systematic_bandwidth``). It
+  is broadband and wavelength common like the ``eps`` term, so it reaches the
+  statistic through the same projection, ``V_drift = (eps_d B_w t)^2 g(t/tau)``.
+  The continuum filter rejects it exactly as much as it rejects ``eps``: by
+  how far ``B_w`` falls below the unfiltered leak projection.
+
+- ``ccf_snr = S / sqrt(V_ph + V_sys + V_drift)``;
+  ``ccf_snr_photon_limited = S/sqrt(V_ph)``.
 
 Two summary diagnostics come along for the ride:
 
@@ -132,6 +140,10 @@ from nullsim.physics.spectra import (
     constant_r_grid,
     convolve_to_resolving_power,
     resample_flux_conserving,
+)
+from nullsim.physics.systematic_bandwidth import (
+    leakage_drift_variance,
+    ou_mean_variance_factor,
 )
 
 __all__ = [
@@ -236,6 +248,9 @@ class CcfBudget:
         Filter signal ``S = t sum_i w_i Ptilde_i`` (counts).
     photon_var_counts, systematic_var_counts:
         The two noise variances (counts^2).
+    drift_var_counts:
+        ``V_drift`` (counts^2), the slow leak drift through the same ``B_w``;
+        zero without a drift. Last field so it can default.
     systematic_ccf_leakage:
         ``B_w = sum_i w_i Ltilde_i`` (Hz), the template projection of the
         filtered stellar leak. This, not the raw band leak, sets the systematic
@@ -348,6 +363,7 @@ class CcfBudget:
     noise_weights: NDArray[np.float64]
     island_channel_counts: NDArray[np.intp]
     island_self_subtraction_factors: NDArray[np.float64]
+    drift_var_counts: float = 0.0
 
     @property
     def n_effective_lines(self) -> float:
@@ -858,6 +874,13 @@ def _validate_noise_params(
     return integration_time_s, eps_systematic, servo_bw_hz
 
 
+def _validate_drift_fraction(leakage_drift_fraction: float) -> float:
+    value = float(leakage_drift_fraction)
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError("leakage_drift_fraction must be finite and non-negative")
+    return value
+
+
 def _systematic_variance_counts(
     leakage_projection_hz: float,
     integration_time_s: float,
@@ -1025,6 +1048,8 @@ def matched_filter_ccf(
     continuum_filter_width_channels: int,
     telluric_transmission_per_channel: NDArray[np.float64] | None,
     telluric_mask_threshold: float,
+    leakage_drift_fraction: float = 0.0,
+    leakage_drift_correlation_time_s: float = math.inf,
 ) -> CcfBudget:
     """Photon-weighted CCF signal-to-noise for one channelized observation.
 
@@ -1036,12 +1061,15 @@ def matched_filter_ccf(
     ``nullsim.stages.performance.standard``: a fractional null-instability
     amplitude on the leaked starlight, and the fringe-tracking servo bandwidth
     over which it averages down when ``with_fringe_tracking`` is true.
+    ``leakage_drift_fraction`` and ``leakage_drift_correlation_time_s`` add the
+    slow drift ``V_drift = (eps_d B_w t)^2 g(t/tau)``.
     """
     if not isinstance(channels, ChannelSpectra):
         raise TypeError(f"channels must be a ChannelSpectra, got {type(channels)!r}")
     integration_time_s, eps_systematic, servo_bw_hz = _validate_noise_params(
         integration_time_s, eps_systematic, servo_bw_hz, with_fringe_tracking
     )
+    leakage_drift_fraction = _validate_drift_fraction(leakage_drift_fraction)
 
     n_ch = channels.n_channels
     keep = _telluric_mask(
@@ -1102,8 +1130,14 @@ def matched_filter_ccf(
         servo_bw_hz,
         with_fringe_tracking,
     )
+    drift_var_counts = leakage_drift_variance(
+        drift_fraction=leakage_drift_fraction,
+        leakage_rate_hz=systematic_ccf_leakage,
+        integration_time_s=integration_time_s,
+        correlation_time_s=leakage_drift_correlation_time_s,
+    )
 
-    total_var = photon_var_counts + systematic_var_counts
+    total_var = photon_var_counts + systematic_var_counts + drift_var_counts
     ccf_snr = (
         signal_counts / math.sqrt(total_var)
         if total_var > 0.0 and signal_counts > 0.0
@@ -1192,6 +1226,7 @@ def matched_filter_ccf(
         noise_weights=scattered_noise_weights,
         island_channel_counts=island_channel_counts,
         island_self_subtraction_factors=island_self_subtraction,
+        drift_var_counts=drift_var_counts,
     )
 
 
@@ -1860,6 +1895,9 @@ class CcfContrastSolution:
     systematic_var_counts:
         ``V_sys`` (counts^2). Independent of ``c`` in both regimes, which is
         what keeps the root closed-form.
+    drift_var_counts:
+        ``V_drift`` (counts^2), also independent of ``c``; it enters the root
+        beside ``V_sys``.
     template_weights:
         ``w_i = Ptilde1_i / v0_i`` frozen at zero contrast, zero on masked
         channels. **Not** zero where ``v0_i = 0``: those channels are where the
@@ -1877,6 +1915,7 @@ class CcfContrastSolution:
     planet_selfnoise_coefficient: float
     systematic_var_counts: float
     template_weights: NDArray[np.float64]
+    drift_var_counts: float = 0.0
 
 
 def _validate_rate_arrays(
@@ -1921,6 +1960,8 @@ def ccf_contrast_at_target_snr(
     continuum_filter_width_channels: int,
     telluric_transmission_per_channel: NDArray[np.float64] | None,
     telluric_mask_threshold: float,
+    leakage_drift_fraction: float = 0.0,
+    leakage_drift_correlation_time_s: float = math.inf,
 ) -> CcfContrastSolution:
     """Solve ``SNR(c) = target_snr`` in closed form for the contrast ``c``.
 
@@ -1950,7 +1991,8 @@ def ccf_contrast_at_target_snr(
 
     ``V_sys`` follows the same two regimes as `matched_filter_ccf` and is
     independent of ``c``, which is what makes the root closed-form rather than
-    an iteration.
+    an iteration. The slow drift ``V_drift = (eps_d B_w t)^2 g(t/tau)`` is
+    independent of ``c`` too and joins ``V_sys`` in the constant term.
 
     **Frozen-weights approximation, and where it degrades.** The weights are
     evaluated at ``c = 0``, so ``v0`` excludes the planet's own contribution to
@@ -2052,6 +2094,7 @@ def ccf_contrast_at_target_snr(
     integration_time_s, eps_systematic, servo_bw_hz = _validate_noise_params(
         integration_time_s, eps_systematic, servo_bw_hz, with_fringe_tracking
     )
+    leakage_drift_fraction = _validate_drift_fraction(leakage_drift_fraction)
     if integration_time_s <= 0.0:
         raise ValueError("integration_time_s must be strictly positive to solve")
     target_snr = float(target_snr)
@@ -2225,6 +2268,24 @@ def ccf_contrast_at_target_snr(
         )
     else:
         systematic_root_over_time = leak_magnitude
+    # The drift's sqrt(V_drift)/t = eps_d |B_w| sqrt(g), in quadrature.
+    drift_root_g = 0.0
+    if leakage_drift_fraction > 0.0:
+        drift_root_g = math.sqrt(
+            ou_mean_variance_factor(
+                integration_time_s, leakage_drift_correlation_time_s
+            )
+        )
+        systematic_root_over_time = _split_hypot(
+            systematic_root_over_time,
+            _split_scaled(
+                (
+                    leakage_drift_fraction,
+                    abs(normalized_leak_projection),
+                    drift_root_g,
+                )
+            ),
+        )
 
     # kappa = alpha * 2^G is the physical weight scale, and it can overflow on
     # its own while every reported quantity is representable: P1 = 1e-300
@@ -2273,6 +2334,18 @@ def ccf_contrast_at_target_snr(
             (_split_sqrt(_split_scaled((2.0, servo_bw_hz, integration_time_s))),),
         )
     systematic_var_counts = _materialize(_split_square(systematic_amplitude))
+    drift_var_counts = _materialize(
+        _split_square(
+            _split_combine(
+                (
+                    _split(leakage_drift_fraction),
+                    leak_projection,
+                    _split(integration_time_s),
+                    _split(drift_root_g),
+                )
+            )
+        )
+    )
 
     # Solve the normalized quadratic. Substituting the scale relations above
     # into (A^2 t^2) c^2 - (n^2 t C2) c - n^2 (t B2 + V_sys) = 0 and dividing
@@ -2336,4 +2409,5 @@ def ccf_contrast_at_target_snr(
         planet_selfnoise_coefficient=planet_selfnoise_coefficient,
         systematic_var_counts=systematic_var_counts,
         template_weights=weights,
+        drift_var_counts=drift_var_counts,
     )

@@ -98,6 +98,9 @@ from nullsim.physics.spectra import (
     provenance_number,
     resample_flux_conserving,
 )
+from nullsim.physics.systematic_bandwidth import (
+    integration_time_for_snr_with_drift,
+)
 from nullsim.pipeline import (
     BaseStage,
     ExternalDependency,
@@ -214,6 +217,12 @@ class HdcCcfStage(BaseStage):
         )
         eps_systematic = float(spectro["eps_systematic"])
         servo_bw_hz = float(spectro["servo_bw_hz"])
+        # The slow drift is inherited from characterization.spectro like eps:
+        # a wavelength-common fraction of the leak. Older payloads carry none.
+        drift_fraction = float(spectro.get("leakage_drift_fraction", 0.0))
+        drift_tau_s = float(
+            spectro.get("leakage_drift_correlation_time_s", math.inf)
+        )
         with_fringe_tracking, systematic_branch_source = _resolve_fringe_tracking(
             spectro,
             eps_systematic=eps_systematic,
@@ -287,6 +296,8 @@ class HdcCcfStage(BaseStage):
             ),
             "telluric_transmission_per_channel": telluric_per_channel,
             "telluric_mask_threshold": float(params.telluric_mask_threshold),
+            "leakage_drift_fraction": drift_fraction,
+            "leakage_drift_correlation_time_s": drift_tau_s,
         }
         budget = matched_filter_ccf(channels, **mf_kwargs)
 
@@ -303,7 +314,13 @@ class HdcCcfStage(BaseStage):
             channel_builder=channel_builder,
             resolving_power=resolving_power,
             mf_kwargs=mf_kwargs,
-            eps_systematic=eps_systematic,
+            # The drift's unaveraged amplitude joins eps in quadrature: both
+            # scale the same leak spectrum.
+            residual_leak_fraction=(
+                math.hypot(eps_systematic, drift_fraction)
+                if drift_fraction > 0.0
+                else eps_systematic
+            ),
         )
 
         component_name = unique_component_name(
@@ -317,6 +334,7 @@ class HdcCcfStage(BaseStage):
             "ccf_signal_counts": float(budget.signal_counts),
             "ccf_photon_var_counts": float(budget.photon_var_counts),
             "ccf_systematic_var_counts": float(budget.systematic_var_counts),
+            "ccf_leakage_drift_var_counts": float(budget.drift_var_counts),
             "systematic_ccf_leakage": float(budget.systematic_ccf_leakage),
             "ccf_systematic_rejection": _ccf_systematic_rejection(
                 budget, channels
@@ -421,6 +439,8 @@ class HdcCcfStage(BaseStage):
                 integration_time_s=float(params.integration_time_s),
                 target_snr=float(params.target_snr),
                 with_fringe_tracking=with_fringe_tracking,
+                drift_fraction=drift_fraction,
+                drift_tau_s=drift_tau_s,
             ),
             "integration_time_s": float(params.integration_time_s),
             "target_snr": float(params.target_snr),
@@ -438,6 +458,8 @@ class HdcCcfStage(BaseStage):
             "planet_normalization": float(densities.planet_normalization),
             "eps_systematic_used": eps_systematic,
             "servo_bw_hz_used": servo_bw_hz,
+            "leakage_drift_fraction": drift_fraction,
+            "leakage_drift_correlation_time_s": drift_tau_s,
             "with_fringe_tracking": bool(with_fringe_tracking),
             "systematic_branch_source": systematic_branch_source,
             "detected_planet_rate_hz": float(detection_budget.planet_rate_hz),
@@ -549,7 +571,8 @@ class HdcCcfStage(BaseStage):
                 "elsewhere, 'not evaluated' with no scan. No dimensionless cut "
                 "is involved -- the criterion is a comparison of two sigma "
                 "quantities -- but the SCOPE is narrow and the key names say "
-                "so: only the modeled eps_systematic * L residual is covered. "
+                "so: only the modeled eps_systematic * L residual is covered "
+                "(with leakage_drift_fraction added in quadrature when set). "
                 "An independent static subtraction error, a template mismatch "
                 "or a detector systematic moves the peak with eps_systematic = "
                 "0 and grades clean here. A truth-only projection would be "
@@ -677,6 +700,7 @@ _REJECTED_NAN_KEYS: tuple[str, ...] = (
     "ccf_signal_counts",
     "ccf_photon_var_counts",
     "ccf_systematic_var_counts",
+    "ccf_leakage_drift_var_counts",
     "systematic_ccf_leakage",
     "ccf_systematic_rejection",
     "self_subtraction_factor",
@@ -1484,14 +1508,15 @@ def _ccf_vs_rv(
     channel_builder: _ChannelBuilder,
     resolving_power: float,
     mf_kwargs: dict[str, Any],
-    eps_systematic: float,
+    residual_leak_fraction: float,
 ) -> tuple[RvScan, RvLocalization, float]:
     """The RV scan, its localization verdict, and the leak contamination ratio.
 
     The verdict is a statement about the **whole grid**, not about one trial.
-    The scan is run with a residual leak of ``eps_systematic * L`` -- the part
-    of the leak the bright-port mean subtraction cannot remove, taken static
-    (the no-fringe-tracking worst case, no averaging credit) -- and
+    The scan is run with a residual leak of ``residual_leak_fraction * L``
+    (``eps_systematic``, with any slow drift fraction added in quadrature) --
+    the part of the leak the bright-port mean subtraction cannot remove, taken
+    static (the no-fringe-tracking worst case, no averaging credit) -- and
     `RvScan.localization` compares the truth's score margin over its best
     competitor against the largest score change that residual can produce
     anywhere on the grid. A leak orthogonal to the filter at the true velocity
@@ -1540,14 +1565,14 @@ def _ccf_vs_rv(
         return channel_builder.channels(resolving_power, rv_kms, planet_only=True)
 
     # The residual the bright-port subtraction leaves behind, in the same model
-    # the rest of this stage prices as V_sys: a fraction eps_systematic of the
+    # the rest of this stage prices as V_sys (+ V_drift): a fraction of the
     # leak, static, with no averaging credit.
     scan = ccf_rv_scan(
         trial,
         rv_grid,
         data_channels=data_channels,
         residual_leak_rate_hz_per_channel=(
-            float(eps_systematic) * channels.leak_rate_hz
+            float(residual_leak_fraction) * channels.leak_rate_hz
         ),
         **mf_kwargs,
     )
@@ -2229,6 +2254,8 @@ def _integration_time_for_target_snr_s(
     integration_time_s: float,
     target_snr: float,
     with_fringe_tracking: bool,
+    drift_fraction: float = 0.0,
+    drift_tau_s: float = math.inf,
 ) -> float:
     """Solve the CCF SNR for the time that reaches ``target_snr``.
 
@@ -2236,12 +2263,33 @@ def _integration_time_for_target_snr_s(
     like ``t``, so ``SNR ~ sqrt(t)`` and the scaling is exact. Without it the
     systematic variance grows like ``t**2`` and the SNR saturates, so the
     quadratic is solved the same way as
-    ``performance.standard._integration_time_for_snr``.
+    ``performance.standard._integration_time_for_snr``. A slow drift has no
+    closed form and is solved by root finding with the drift amplitude
+    ``drift_fraction * |B_w|``.
     """
 
     snr = float(budget.ccf_snr)
     if snr <= 0.0 or integration_time_s <= 0.0:
         return math.inf
+    if drift_fraction > 0.0:
+        systematic = float(budget.systematic_var_counts)
+        return integration_time_for_snr_with_drift(
+            target_snr=target_snr,
+            signal_rate_hz=float(budget.signal_counts) / integration_time_s,
+            white_variance_rate_hz=(
+                float(budget.photon_var_counts)
+                + (systematic if with_fringe_tracking else 0.0)
+            )
+            / integration_time_s,
+            static_amplitude_hz=(
+                0.0
+                if with_fringe_tracking
+                else math.sqrt(systematic) / integration_time_s
+            ),
+            drift_amplitude_hz=drift_fraction
+            * abs(float(budget.systematic_ccf_leakage)),
+            correlation_time_s=drift_tau_s,
+        )
     if with_fringe_tracking:
         return integration_time_s * (target_snr / snr) ** 2
 

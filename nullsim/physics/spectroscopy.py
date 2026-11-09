@@ -10,6 +10,8 @@ from numpy.typing import NDArray
 
 from scipy.optimize import brentq
 
+from nullsim.physics.systematic_bandwidth import leakage_drift_variance
+
 __all__ = [
     "AWGSpectrum",
     "awg_bin_count",
@@ -126,13 +128,16 @@ def awg_spectrum(
     pixels_per_resolution_element: int = 2,
     null_instability: float = 0.0,
     servo_bandwidth_hz: float = 0.0,
+    leakage_drift_fraction: float = 0.0,
+    leakage_drift_correlation_time_s: float = math.inf,
 ) -> AWGSpectrum:
     """Return the binned AWG spectrum and per-bin SNR.
 
     ``planet_rate_total_hz``, ``leakage_rate_total_hz``, and
     ``sky_rate_total_hz`` are band-integrated rates entering the AWG. The AWG
     throughput applies to all optical rates; detector dark current is added per
-    bin after dispersion.
+    bin after dispersion. The slow drift is wavelength common, so each bin
+    carries ``leakage_drift_fraction`` of its own leak.
     """
 
     _validate_awg_rates(
@@ -191,6 +196,12 @@ def awg_spectrum(
             )
         else:
             noise_variance += (null_instability * leakage_counts) ** 2
+    noise_variance += leakage_drift_variance(
+        drift_fraction=leakage_drift_fraction,
+        leakage_rate_hz=leakage_rate_hz,
+        integration_time_s=integration_time_s,
+        correlation_time_s=leakage_drift_correlation_time_s,
+    )
 
     snr_per_bin = np.divide(
         signal_counts,
@@ -230,6 +241,8 @@ def per_bin_snr(
     null_instability: float = 0.0,
     servo_bandwidth_hz: float = 0.0,
     sky_rate_hz_per_spectro_port: float = 0.0,
+    leakage_drift_fraction: float = 0.0,
+    leakage_drift_correlation_time_s: float = math.inf,
 ) -> float:
     """Return SNR in one spectral bin.
 
@@ -284,6 +297,12 @@ def per_bin_snr(
             )
         else:
             noise_variance += (null_instability * leakage_counts) ** 2
+    noise_variance += leakage_drift_variance(
+        drift_fraction=leakage_drift_fraction,
+        leakage_rate_hz=leakage_rate_hz,
+        integration_time_s=integration_time_s,
+        correlation_time_s=leakage_drift_correlation_time_s,
+    )
 
     if signal_counts <= 0.0 or noise_variance <= 0.0:
         return 0.0
@@ -307,6 +326,8 @@ def max_spectral_resolution(
     resolving_power_floor: float = 1.0,
     pixels_per_resolution_element: int = 2,
     sky_rate_hz_per_spectro_port: float = 0.0,
+    leakage_drift_fraction: float = 0.0,
+    leakage_drift_correlation_time_s: float = math.inf,
 ) -> float:
     """Return the largest resolving power with per-bin SNR >= ``snr_min``."""
 
@@ -325,6 +346,8 @@ def max_spectral_resolution(
             null_instability=null_instability,
             servo_bandwidth_hz=servo_bandwidth_hz,
             sky_rate_hz_per_spectro_port=sky_rate_hz_per_spectro_port,
+            leakage_drift_fraction=leakage_drift_fraction,
+            leakage_drift_correlation_time_s=leakage_drift_correlation_time_s,
         ) - snr_min
 
     if resolving_power_cap <= 0.0 or resolving_power_floor <= 0.0:

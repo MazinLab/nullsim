@@ -2310,3 +2310,64 @@ def test_rv_leak_contamination_validates_before_reporting_no_information():
     assert rv_leak_contamination(
         np.full(n, 1.0), leak_rate_hz_per_channel=np.full(n, 1.0), **masked
     ) == math.inf
+
+
+def test_matched_filter_drift_enters_through_the_filtered_leak_projection():
+    # A broadband drift of the leak injects eps_d * B_w into the statistic, the
+    # same projection the eps term uses, so the continuum filter rejects it in
+    # the same ratio.
+    from nullsim.physics.systematic_bandwidth import ou_mean_variance_factor
+
+    n = 200
+    rng = np.random.default_rng(5)
+    leak = 100.0 + 5.0 * rng.standard_normal(n)
+    kwargs = _matched_filter_kwargs(
+        _solver_kwargs(continuum_filter_width_channels=15)
+    )
+    channels = _channels(_line_comb_unit_contrast(n) * 1e-2, leak)
+    base = matched_filter_ccf(channels, **kwargs)
+    drift = matched_filter_ccf(
+        channels,
+        **kwargs,
+        leakage_drift_fraction=1e-2,
+        leakage_drift_correlation_time_s=600.0,
+    )
+    t = kwargs["integration_time_s"]
+    expected = (1e-2 * base.systematic_ccf_leakage * t) ** 2 * ou_mean_variance_factor(
+        t, 600.0
+    )
+    assert base.drift_var_counts == 0.0
+    assert drift.drift_var_counts == pytest.approx(expected, rel=1e-12)
+    assert drift.systematic_var_counts == base.systematic_var_counts
+    assert drift.ccf_snr == pytest.approx(
+        drift.signal_counts
+        / math.sqrt(drift.photon_var_counts + drift.systematic_var_counts + expected),
+        rel=1e-12,
+    )
+
+
+def test_ccf_contrast_solver_with_drift_roundtrips_exactly_on_flat_spectra():
+    # Flat planet and leak with filtering bypassed make the frozen weights
+    # exact, so the solved contrast must reproduce the target SNR through
+    # matched_filter_ccf with the drift on.
+    n = 64
+    p1 = np.full(n, 1.0)
+    leak = np.full(n, 50.0)
+    zeros = np.zeros(n)
+    drift = dict(leakage_drift_fraction=3e-3, leakage_drift_correlation_time_s=1800.0)
+    for fringe_tracking in (True, False):
+        kwargs = _solver_kwargs(with_fringe_tracking=fringe_tracking, eps_systematic=1e-4)
+        solution = ccf_contrast_at_target_snr(p1, leak, zeros, zeros, **kwargs, **drift)
+        no_drift = ccf_contrast_at_target_snr(p1, leak, zeros, zeros, **kwargs)
+        budget = matched_filter_ccf(
+            _channels(p1 * solution.contrast_at_target_snr, leak),
+            **_matched_filter_kwargs(kwargs),
+            **drift,
+        )
+        assert budget.ccf_snr == pytest.approx(5.0, rel=1e-10)
+        # Raw variances carry each statistic's weight normalization (frozen at
+        # c = 0 in the solver); their ratio does not.
+        assert solution.drift_var_counts / solution.systematic_var_counts == (
+            pytest.approx(budget.drift_var_counts / budget.systematic_var_counts, rel=1e-12)
+        )
+        assert solution.contrast_at_target_snr > no_drift.contrast_at_target_snr

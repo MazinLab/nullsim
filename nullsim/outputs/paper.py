@@ -2562,6 +2562,7 @@ def _char_max_resolving_power(
     if band_lambda_m <= 0.0 or band_bandwidth_m <= 0.0:
         return float("nan")
     n_ports = max(int(n_spectro_ports), 1)
+    drift_fraction, drift_tau_s = _char_drift(char_curve, char)
     spectrograph = None if char is None else char.get("spectrograph")
     if spectrograph == "awg":
         awg = char.get("awg") or {}
@@ -2588,7 +2589,31 @@ def _char_max_resolving_power(
         resolving_power_floor=published("resolving_power_floor", 1.0),
         pixels_per_resolution_element=pixels_per_resolution_element,
         sky_rate_hz_per_spectro_port=max(float(sky_rate_hz_per_port), 0.0) * n_ports,
+        leakage_drift_fraction=drift_fraction,
+        leakage_drift_correlation_time_s=drift_tau_s,
     )
+
+
+def _char_drift(
+    char_curve: Mapping[str, Any] | None,
+    char: Mapping[str, Any] | None,
+) -> tuple[float, float]:
+    """The characterization slow-drift fraction and correlation time.
+
+    Curve payload first, then spectro; no drift when neither publishes one.
+    """
+
+    fraction = _first_float(
+        char_curve,
+        "leakage_drift_fraction",
+        default=_first_float(char, "leakage_drift_fraction", default=0.0),
+    )
+    tau_s = _first_float(
+        char_curve,
+        "leakage_drift_correlation_time_s",
+        default=_first_float(char, "leakage_drift_correlation_time_s", default=float("inf")),
+    )
+    return fraction, tau_s
 
 
 def _awg_throughput(char: Mapping[str, Any] | None) -> float:
@@ -2691,6 +2716,7 @@ def _characterization_rates_for_planet(
     servo_bw_hz = _first_float(char, "servo_bw_hz", default=_frame_rate_hz(record))
     with_fringe_tracking = servo_bw_hz > 0.0
 
+    drift_fraction, drift_tau_s = _char_drift(None, char)
     from nullsim.stages.performance.standard import _compute_snr
 
     snr = _compute_snr(
@@ -2703,6 +2729,8 @@ def _characterization_rates_for_planet(
         eps=eps_systematic,
         with_fringe_tracking=with_fringe_tracking,
         servo_bw_hz=servo_bw_hz if servo_bw_hz > 0.0 else 1.0,
+        drift_eps=drift_fraction,
+        drift_correlation_time_s=drift_tau_s,
     )["snr"]
     max_resolving_power = _char_max_resolving_power(
         record,
@@ -2793,6 +2821,7 @@ def _characterization_curve_estimate_for_planet(
     )
     with_fringe_tracking = servo_bw_hz > 0.0
 
+    drift_fraction, drift_tau_s = _char_drift(char_curve, char)
     from nullsim.stages.performance.standard import _compute_snr
 
     snr = _compute_snr(
@@ -2805,6 +2834,8 @@ def _characterization_curve_estimate_for_planet(
         eps=eps_systematic,
         with_fringe_tracking=with_fringe_tracking,
         servo_bw_hz=servo_bw_hz if servo_bw_hz > 0.0 else 1.0,
+        drift_eps=drift_fraction,
+        drift_correlation_time_s=drift_tau_s,
     )["snr"]
     max_resolving_power = _char_max_resolving_power(
         record,

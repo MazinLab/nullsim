@@ -220,6 +220,12 @@ Contract notes (subtleties that are easy to get wrong):
   effective null (the published leakage-rate keys are debug-report inputs)
   and applies `nsc_systematic_reduction` only to the null-instability
   systematic term, not mean-leakage photon noise.
+- `leakage_drift_fraction` / `leakage_drift_correlation_time_s` (on
+  `performance.standard` and both characterization stages) add a slow OU
+  drift variance beside `systematic_var`, which keeps its meaning; NSC does
+  not reduce the drift. `performance.hdc` and `characterization.hdc_ccf`
+  inherit the two params from their upstream payload, not from their own
+  `Params`.
 - `characterization.spectro` and `characterization.detection_curve` (whose
   `Params` model is its own, not shared) both honor `NULLSIM_TORCH_COMPILE`
   for `compile_objective` and force serial restarts when compilation is on.
@@ -250,7 +256,7 @@ pinning rationale live in `tests/physics/notes/*.md`.
 | `quadrature_fringe_tracker.py` | Quadrature-reference mesh primitives and analytic observability/CRLB estimates. |
 | `scintillation.py` | Scintillation and amplitude-servo residual model. |
 | `fringe_tracking.py` | Piston-servo bandwidth, disturbance terms (aperture-filtered von Karman differential piston, Conan et al. 1995), photon-Kalman residual budget, AR(1) temporal-Kalman covariance surrogate. |
-| `systematic_bandwidth.py` | Effective bandwidth for null-instability noise. |
+| `systematic_bandwidth.py` | Effective bandwidth for null-instability noise; slow leakage drift as an OU process (`ou_mean_variance_factor`, `leakage_drift_variance`, `integration_time_for_snr_with_drift`). |
 | `spectroscopy.py` | Spectro-port SNR, max resolving power, AWG spectrograph model. |
 | `mkid.py` | MKID resolving power and energy-response matrix primitives. |
 | `spectra.py` | Template spectrum loading, constant-R grids, Doppler shift, resolving-power convolution, flux-conserving resampling. |

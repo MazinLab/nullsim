@@ -2540,6 +2540,15 @@ def _assumptions_page(record: RunRecord, page_num: int, total: int) -> plt.Figur
             f"{_num(perf, 'eps_systematic_used', '{:.4f}')}. NSC reduces ONLY the "
             "null-instability systematic; mean-leakage photon noise is unchanged."
         )
+        if float(perf.get("leakage_drift_fraction") or 0.0) > 0.0:
+            null_bullets.append(
+                f"Slow drift: {_num(perf, 'leakage_drift_fraction', '{:g}')} of the "
+                "systematic leak wanders with correlation time "
+                f"{_num(perf, 'leakage_drift_correlation_time_s', '{:g}')} s, adding "
+                f"{_num(perf, 'leakage_drift_var', '{:.3e}')} counts^2 beside "
+                f"systematic_var ({_num(perf, 'systematic_var', '{:.3e}')}). It is "
+                "coherent below the correlation time and NSC does not reduce it."
+            )
     disk_note = chip_opt.get("disk_null_floor_note") if isinstance(chip_opt, dict) else None
     if disk_note:
         null_bullets.append(

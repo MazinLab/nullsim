@@ -272,6 +272,12 @@ class HdcPerformanceStage(BaseStage):
         target_snr = basis.target_snr
         eps_systematic = float(performance["eps_systematic_used"])
         servo_bw_hz = float(performance["servo_bw_hz"])
+        # The slow drift is a fraction of each anchor's leak, inherited from
+        # performance.standard like eps. Older payloads carry no drift.
+        drift_fraction = float(performance.get("leakage_drift_fraction", 0.0))
+        drift_tau_s = float(
+            performance.get("leakage_drift_correlation_time_s", math.inf)
+        )
         with_fringe_tracking, systematic_branch_source = _resolve_fringe_tracking(
             performance,
             eps_systematic=eps_systematic,
@@ -409,6 +415,8 @@ class HdcPerformanceStage(BaseStage):
             ),
             "telluric_transmission_per_channel": telluric_per_channel,
             "telluric_mask_threshold": float(params.telluric_mask_threshold),
+            "leakage_drift_fraction": drift_fraction,
+            "leakage_drift_correlation_time_s": drift_tau_s,
         }
 
         n_anchors = separations_mas.size
@@ -418,6 +426,7 @@ class HdcPerformanceStage(BaseStage):
         residual = np.full(n_anchors, np.nan, dtype=np.float64)
         n_effective_lines = np.full(n_anchors, np.nan, dtype=np.float64)
         systematic_var = np.full(n_anchors, np.nan, dtype=np.float64)
+        drift_var = np.full(n_anchors, np.nan, dtype=np.float64)
         photon_var_zero = np.full(n_anchors, np.nan, dtype=np.float64)
         reasons: list[str | None] = [None] * n_anchors
         leak_channels = np.zeros((n_anchors, n_channels), dtype=np.float64)
@@ -485,6 +494,7 @@ class HdcPerformanceStage(BaseStage):
             )
             corrected += int(did_correct)
             systematic_var[index] = float(solution.systematic_var_counts)
+            drift_var[index] = float(solution.drift_var_counts)
             photon_var_zero[index] = float(solution.photon_var_zero_contrast)
             n_effective_lines[index] = _participation_ratio(
                 solution.template_weights
@@ -535,6 +545,9 @@ class HdcPerformanceStage(BaseStage):
             "systematic_var_counts_per_anchor": systematic_var.astype(
                 np.float64, copy=True
             ),
+            "leakage_drift_var_counts_per_anchor": drift_var.astype(
+                np.float64, copy=True
+            ),
             "photon_var_zero_contrast_per_anchor": photon_var_zero.astype(
                 np.float64, copy=True
             ),
@@ -574,6 +587,8 @@ class HdcPerformanceStage(BaseStage):
                 np.float64, copy=True
             ),
             "servo_bw_hz_used": servo_bw_hz,
+            "leakage_drift_fraction": drift_fraction,
+            "leakage_drift_correlation_time_s": drift_tau_s,
             "with_fringe_tracking_used": bool(with_fringe_tracking),
             "systematic_branch_source": systematic_branch_source,
             "planet_template_provenance": templates.planet.provenance,
@@ -1642,6 +1657,10 @@ def _refine_contrast(
                 "telluric_transmission_per_channel"
             ],
             telluric_mask_threshold=solver_kwargs["telluric_mask_threshold"],
+            leakage_drift_fraction=solver_kwargs.get("leakage_drift_fraction", 0.0),
+            leakage_drift_correlation_time_s=solver_kwargs.get(
+                "leakage_drift_correlation_time_s", math.inf
+            ),
         )
         return float(budget.ccf_snr)
 
@@ -1725,7 +1744,9 @@ def _log_log_slope(solution: Any, integration_time_s: float, contrast: float) ->
     planet = (
         float(solution.planet_selfnoise_coefficient) * integration_time_s * contrast
     )
-    systematic = float(solution.systematic_var_counts)
+    systematic = float(solution.systematic_var_counts) + float(
+        solution.drift_var_counts
+    )
     total = photon + planet + systematic
     if not math.isfinite(total) or total <= 0.0:
         return 1.0

@@ -152,3 +152,32 @@ def test_awg_spectrum_applies_optical_throughput_and_fsr() -> None:
     assert spectrum.sky_rate_hz_per_bin.sum() == pytest.approx(12.5)
     assert spectrum.dark_rate_hz_per_bin[0] == pytest.approx(6.0)
     assert spectrum.snr_per_bin.min() > 0.0
+
+
+def test_per_bin_snr_charges_wavelength_common_drift_on_the_bin_leak() -> None:
+    from nullsim.physics.systematic_bandwidth import leakage_drift_variance
+
+    common = dict(
+        planet_rate_total_hz=100.0,
+        leakage_rate_total_hz=1.0e4,
+        spectro_throughput=1.0,
+        band_lambda_m=1.25e-6,
+        band_bandwidth_m=0.25e-6,
+        resolving_power=50.0,
+        integration_time_s=3600.0,
+        pixels_per_resolution_element=2,
+    )
+    snr = per_bin_snr(
+        **common, leakage_drift_fraction=1e-3, leakage_drift_correlation_time_s=900.0
+    )
+    n_bins = 2 * 50.0 * 0.2
+    signal = 100.0 / n_bins * 3600.0
+    leak_rate = 1.0e4 / n_bins
+    variance = signal + leak_rate * 3600.0 + leakage_drift_variance(
+        drift_fraction=1e-3,
+        leakage_rate_hz=leak_rate,
+        integration_time_s=3600.0,
+        correlation_time_s=900.0,
+    )
+    assert snr == pytest.approx(signal / variance**0.5, rel=1e-12)
+    assert snr < per_bin_snr(**common)

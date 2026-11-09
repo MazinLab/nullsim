@@ -60,6 +60,7 @@ from nullsim.stages.characterization.spectro import (
 )
 from nullsim.stages.chip_optimization import _tracker_piston_basis_from_state
 from nullsim.stages.performance.standard import (
+    DEFAULT_LEAKAGE_DRIFT_CORRELATION_TIME_S,
     _combined_systematic_eps,
     _compute_snr,
     _contrast_curve,
@@ -100,6 +101,11 @@ class CharacterizationDetectionCurve(BaseStage):
         # Photon-resolved null self-calibration gain applied only to the
         # instability/systematic term. Mean-leakage photon noise is untouched.
         nsc_systematic_reduction: float = PydanticField(default=1.0, ge=1.0)
+        # Slow leak drift, as in performance.standard; NSC does not reduce it.
+        leakage_drift_fraction: float = PydanticField(default=0.0, ge=0.0, le=1.0)
+        leakage_drift_correlation_time_s: float = PydanticField(
+            default=DEFAULT_LEAKAGE_DRIFT_CORRELATION_TIME_S, gt=0.0
+        )
         n_anchors: int = PydanticField(default=12, ge=1)
         separation_min_mas: float | None = PydanticField(default=None, gt=0.0)
         separation_max_mas: float | None = PydanticField(default=None, gt=0.0)
@@ -593,6 +599,10 @@ class CharacterizationDetectionCurve(BaseStage):
                 eps=eps_systematic,
                 with_fringe_tracking=params.with_fringe_tracking,
                 servo_bw_hz=servo_bw_hz,
+                drift_eps=float(params.leakage_drift_fraction),
+                drift_correlation_time_s=float(
+                    params.leakage_drift_correlation_time_s
+                ),
             )
             effective_throughput = (
                 planet_rate_per_unit_contrast_hz / detected_stellar_rate_hz
@@ -621,6 +631,10 @@ class CharacterizationDetectionCurve(BaseStage):
                 servo_bw_hz=servo_bw_hz,
                 target_snr=params.target_snr,
                 planet_throughput_per_sep=(effective_throughput,),
+                drift_eps=float(params.leakage_drift_fraction),
+                drift_correlation_time_s=float(
+                    params.leakage_drift_correlation_time_s
+                ),
             )[0]
 
             contrast_5sigma[index] = float(contrast)
@@ -773,6 +787,10 @@ class CharacterizationDetectionCurve(BaseStage):
             "servo_bw_hz": float(servo_bw_hz),
             "with_fringe_tracking": bool(params.with_fringe_tracking),
             "nsc_systematic_reduction": float(params.nsc_systematic_reduction),
+            "leakage_drift_fraction": float(params.leakage_drift_fraction),
+            "leakage_drift_correlation_time_s": float(
+                params.leakage_drift_correlation_time_s
+            ),
             "throughput_weight": float(params.throughput_weight),
             "bright_weight": float(params.bright_weight),
             "snr_proxy_weight": float(params.snr_proxy_weight),

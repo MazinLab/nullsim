@@ -1268,3 +1268,77 @@ def test_newest_detector_component_wins(tmp_path: Path) -> None:
 
     assert component["upstream_detector_component"] == "detector.snspd"
     assert component["leakage_rate_hz_total"] == pytest.approx(200.0)
+
+
+def test_leakage_drift_adds_ou_variance_that_nsc_does_not_reduce(
+    tmp_path: Path,
+) -> None:
+    from nullsim.physics.systematic_bandwidth import ou_mean_variance_factor
+
+    state = _with_sensitivity(
+        _state(bright_rate_hz=1.0e8, leakage_rate_hz=1.0e2, integration_time_s=1800.0),
+        _sensitivity_payload(1.0e-6, null_instability=5.0e-3),
+    )
+    components = [
+        _stage(
+            _context(tmp_path),
+            nsc_systematic_reduction=nsc,
+            leakage_drift_fraction=0.02,
+            leakage_drift_correlation_time_s=600.0,
+            compute_contrast_curve=False,
+        ).apply(state).results.components["performance.standard"]
+        for nsc in (1.0, 100.0)
+    ]
+    leak = components[0]["leakage_rate_hz"]
+    expected = (0.02 * leak * 1800.0) ** 2 * ou_mean_variance_factor(1800.0, 600.0)
+    for component in components:
+        assert component["leakage_drift_var"] == pytest.approx(expected, rel=1.0e-12)
+        assert component["leakage_drift_fraction"] == 0.02
+        assert component["leakage_drift_correlation_time_s"] == 600.0
+    assert components[1]["systematic_var"] < components[0]["systematic_var"]
+    s = components[0]
+    assert s["snr"] == pytest.approx(
+        s["S"]
+        / math.sqrt(s["S"] + s["B"] + s["D"] + s["Sky"] + s["systematic_var"] + expected),
+        rel=1.0e-12,
+    )
+
+
+@pytest.mark.parametrize("with_fringe_tracking", [True, False])
+def test_leakage_drift_time_solve_and_contrast_inversion_reach_target_snr(
+    tmp_path: Path, with_fringe_tracking: bool
+) -> None:
+    # A budget where a 1 h drift dominates: the integration-time solve and the
+    # contrast inversion must both land on the target SNR when the forward SNR
+    # is evaluated at their answers.
+    params = dict(
+        residual_speckle_stability_factor=1.0e-4,
+        leakage_drift_fraction=1.0e-3,
+        leakage_drift_correlation_time_s=3600.0,
+        with_fringe_tracking=with_fringe_tracking,
+    )
+
+    def run(contrast: float, t: float, **overrides: object) -> dict:
+        state = _with_sensitivity(
+            _state(
+                leakage_rate_hz=1.0e5,
+                integration_time_s=t,
+                planet_contrast=contrast,
+                planet_separation_mas=50.0,
+            ),
+            _sensitivity_payload(1.0e-3),
+        )
+        stage = _stage(_context(tmp_path), **{**params, **overrides})
+        return stage.apply(state).results.components["performance.standard"]
+
+    first = run(1.0e-5, 1800.0)
+    t_target = first["integration_time_for_target_snr_s"]
+    assert math.isfinite(t_target)
+    assert run(1.0e-5, t_target)["snr"] == pytest.approx(5.0, rel=1.0e-9)
+
+    curve_contrast = first["contrast_curve_value"][0]
+    assert run(curve_contrast, 1800.0)["snr"] == pytest.approx(5.0, rel=1.0e-9)
+
+    no_drift = run(1.0e-5, 1800.0, leakage_drift_fraction=0.0)
+    assert curve_contrast > no_drift["contrast_curve_value"][0]
+    assert t_target > no_drift["integration_time_for_target_snr_s"]
