@@ -1133,6 +1133,9 @@ def test_closed_loop_raises_when_geometry_diameter_missing(tmp_path: Path) -> No
         ({"predictive_lag_reduction": 1.5}, "predictive_lag_reduction"),
         ({"wind_speed_m_s": -10.0}, "wind_speed_m_s"),
         ({"superseded_components": ()}, "superseded_components"),
+        ({"fiber_opd_rms_nm": -1.0}, "fiber_opd_rms_nm"),
+        ({"fiber_correlation_time_s": 0.0}, "fiber_correlation_time_s"),
+        ({"fiber_opd_rms_nm": 50.0}, "photon_kalman"),
     ],
 )
 def test_closed_loop_params_validation(
@@ -1653,3 +1656,101 @@ def test_closed_loop_counts_logical_bright_ports_for_dual_pol_arms(
     assert payload["piston_sensing_efficiency"] == pytest.approx(
         min(2.0 * 2 * 2.5, 23.0) / 23.0
     )
+
+
+def _fiber_drift_payload(
+    tmp_path: Path, *, n_apertures: int, **overrides: object
+) -> dict[str, object]:
+    """Photon-Kalman KILO-like state: 6 subapertures (fibers) per telescope."""
+
+    per_port_rate_hz = (
+        _DEFAULT_WAVELENGTH_CENTER_M / (2.0 * math.pi * 0.9 * 1.29e-10)
+    ) ** 2
+    state = _with_ao_residual(
+        _state(
+            atmos_piston_rms_opd_nm=200.0,
+            diameter_m=10.0,
+            bright_port_rate_hz=4.0 * per_port_rate_hz,
+            n_ports=4,
+        ),
+        temporal_nm=1.0,
+        fitting_nm=1.0,
+        wfs_noise_nm=1.0,
+    )
+    ao = dict(state.wavefront.components["ao_residual"], n_subapertures_per_aperture=6)
+    state = replace(
+        state,
+        geometry=replace(state.geometry, n_apertures=n_apertures),
+        wavefront=replace(
+            state.wavefront,
+            components={**state.wavefront.components, "ao_residual": ao},
+        ),
+    )
+    params = {
+        "control_model": "photon_kalman",
+        "n_modes": 24,
+        "n_spectral_channels": 20,
+        "fringe_visibility": 0.9,
+        "inter_telescope_piston": True,
+        "vibration_broadband_rms_nm": 30.0,
+        **overrides,
+    }
+    return _fringe_tracking_payload(
+        ClosedLoopFringeTracker(params, _context(tmp_path)).apply(state)
+    )
+
+
+def test_closed_loop_fiber_drift_splits_into_per_mode_and_inter_telescope_terms(
+    tmp_path: Path,
+) -> None:
+    """Per-fiber OU drift: sigma^2 (1 - 1/N) per mode, 2 sigma^2 / N between means."""
+
+    from nullsim.physics.fringe_tracking import fiber_drift_tracking_residual
+
+    off = _fiber_drift_payload(tmp_path, n_apertures=2)
+    on = _fiber_drift_payload(
+        tmp_path, n_apertures=2, fiber_opd_rms_nm=50.0, fiber_correlation_time_s=1.0
+    )
+
+    assert not any(key.startswith("fiber_") for key in off)
+    assert on["fibers_per_telescope"] == 6
+    assert on["fiber_intra_telescope_rms_nm"] == pytest.approx(50.0 * math.sqrt(5 / 6))
+    assert on["fiber_inter_telescope_differential_rms_nm"] == pytest.approx(
+        50.0 * math.sqrt(2 / 6)
+    )
+
+    expected = fiber_drift_tracking_residual(
+        sigma2_m2=(50.0e-9) ** 2 * 5 / 6,
+        correlation_time_s=1.0,
+        crlb_m_sqrt_s=on["crlb_m_sqrt_s"],
+        latency_s=5.0e-5,
+    )
+    assert on["fiber_per_mode_residual_nm"] == pytest.approx(
+        math.sqrt(expected.total_m2) * 1e9, rel=1e-12
+    )
+    # The tracked fiber residual lands in the per-mode IID budget on top of
+    # the AO piston servo terms.
+    assert on["sigma2_iid_per_mode_rad2"] == pytest.approx(
+        on["sigma2_lag_reduced_rad2"]
+        + on["sigma2_uncorrectable_temporal_rad2"]
+        + on["sigma2_irreducible_rad2"]
+        + on["sigma2_fiber_per_mode_rad2"],
+        rel=1e-12,
+    )
+    assert on["residual_iid_per_mode_nm"] > off["residual_iid_per_mode_nm"]
+    # The differential mean joins the inter-telescope window optimization.
+    assert on["residual_common_differential_nm"] > off["residual_common_differential_nm"]
+    assert 0.0 < on["fiber_common_prediction_nm"] < on["photon_kalman_prediction_nm"]
+
+
+def test_closed_loop_fiber_drift_single_telescope_has_no_differential_term(
+    tmp_path: Path,
+) -> None:
+    """One telescope's fiber mean is global piston: the common loop is untouched."""
+
+    off = _fiber_drift_payload(tmp_path, n_apertures=1)
+    on = _fiber_drift_payload(tmp_path, n_apertures=1, fiber_opd_rms_nm=50.0)
+
+    assert on["fiber_inter_telescope_differential_rms_nm"] == 0.0
+    assert on["residual_common_differential_nm"] == off["residual_common_differential_nm"]
+    assert on["residual_iid_per_mode_nm"] > off["residual_iid_per_mode_nm"]

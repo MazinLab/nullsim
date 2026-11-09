@@ -64,7 +64,9 @@ from pydantic import Field as PydanticField
 
 from nullsim.physics.fringe_tracking import (
     VIBRATION_BROADBAND_CUTOFF_HZ,
+    fiber_drift_tracking_residual,
     fusion_effective_broadband_rms_m,
+    ornstein_uhlenbeck_structure_function_m2,
     photon_kalman_residual_budget,
     piston_psd_knee_hz,
     servo_residual_variance_flat_knee,
@@ -207,9 +209,20 @@ class ClosedLoopFringeTracker(BaseStage):
         # summed science-band rate for servo photon noise and auto bandwidth.
         simultaneous_science_bands: tuple[str, ...] = ()
         simultaneous_science_band_transmissions: tuple[float, ...] = ()
+        # Thermomechanical OPD drift per fiber, a stationary Ornstein-Uhlenbeck
+        # process independent between fibers (0 disables). The intra-telescope
+        # part is tracked per mode; each telescope's fiber mean feeds the
+        # inter-telescope loop. See tests/physics/notes/fringe_disturbances.md.
+        fiber_opd_rms_nm: float = PydanticField(default=0.0, ge=0.0)
+        fiber_correlation_time_s: float = PydanticField(default=1.0, gt=0.0)
 
         @model_validator(mode="after")
         def _validate_vibration_lines(self) -> Self:
+            if self.fiber_opd_rms_nm > 0.0 and self.control_model != "photon_kalman":
+                raise ValueError(
+                    "fiber_opd_rms_nm > 0 is modeled only for "
+                    "control_model='photon_kalman'."
+                )
             if not self.use_full_piston_servo_residual:
                 raise ValueError(
                     "use_full_piston_servo_residual=false selected the removed "
@@ -288,6 +301,10 @@ class ClosedLoopFringeTracker(BaseStage):
                 sigma2_shot=0.0,
                 stage_name=self.type_name,
             )
+            if params.fiber_opd_rms_nm > 0.0:
+                sigma2_iid_per_mode += photon_kalman_breakdown[
+                    "sigma2_fiber_per_mode_rad2"
+                ]
             breakdown.update(photon_kalman_breakdown)
         else:
             sample_rate_hz, servo_bandwidth_source = _resolve_sample_rate_hz(
@@ -1068,6 +1085,7 @@ def _photon_kalman_common_terms_rad2(
         / (2.0 * math.pi)
     )
     crlb_m_sqrt_s = sigma_shot_frame_m * math.sqrt(1.0 / crlb_sample_rate_hz)
+    n_fibers, fiber_intra_m2, fiber_diff_m2 = _fiber_drift_split_m2(state, params)
     result = photon_kalman_residual_budget(
         atm_sigma2_m2=atm_sigma2_m2,
         atm_f_knee_hz=atm_f_knee_hz,
@@ -1077,6 +1095,8 @@ def _photon_kalman_common_terms_rad2(
         line_tracking_floor_m=float(params.line_tracking_residual_floor_nm) / _M_TO_NM,
         crlb_m_sqrt_s=crlb_m_sqrt_s,
         latency_s=float(params.loop_latency_s),
+        ou_sigma2_m2=fiber_diff_m2,
+        ou_correlation_time_s=float(params.fiber_correlation_time_s),
     )
     estimation_rad2 = result.estimation_m2 * rad_per_m**2
     prediction_rad2 = result.prediction_m2 * rad_per_m**2
@@ -1124,7 +1144,70 @@ def _photon_kalman_common_terms_rad2(
         "tracker_rate_cap_hz": float(tracker_budget.rate_cap_hz),
         "tracker_rate_clipped": bool(tracker_budget.rate_clipped),
     }
+    if params.fiber_opd_rms_nm > 0.0:
+        tau_f_s = float(params.fiber_correlation_time_s)
+        per_mode = fiber_drift_tracking_residual(
+            sigma2_m2=fiber_intra_m2,
+            correlation_time_s=tau_f_s,
+            crlb_m_sqrt_s=crlb_m_sqrt_s,
+            latency_s=float(params.loop_latency_s),
+        )
+        # The fiber share of the joint inter-telescope prediction residual.
+        common_prediction_m2 = (
+            ornstein_uhlenbeck_structure_function_m2(
+                tau_s=result.window_s + float(params.loop_latency_s),
+                sigma2_m2=fiber_diff_m2,
+                correlation_time_s=tau_f_s,
+            )
+            / 2.0
+        )
+        breakdown.update(
+            {
+                "fiber_opd_rms_nm": float(params.fiber_opd_rms_nm),
+                "fiber_correlation_time_s": tau_f_s,
+                "fibers_per_telescope": int(n_fibers),
+                "fiber_intra_telescope_rms_nm": math.sqrt(fiber_intra_m2) * _M_TO_NM,
+                "fiber_inter_telescope_differential_rms_nm": (
+                    math.sqrt(fiber_diff_m2) * _M_TO_NM
+                ),
+                "fiber_per_mode_residual_nm": math.sqrt(per_mode.total_m2) * _M_TO_NM,
+                "fiber_per_mode_estimation_nm": (
+                    math.sqrt(per_mode.estimation_m2) * _M_TO_NM
+                ),
+                "fiber_per_mode_prediction_nm": (
+                    math.sqrt(per_mode.prediction_m2) * _M_TO_NM
+                ),
+                "fiber_per_mode_f_3db_equiv_hz": float(per_mode.f_3db_equiv_hz),
+                "fiber_common_prediction_nm": math.sqrt(common_prediction_m2) * _M_TO_NM,
+                "sigma2_fiber_per_mode_rad2": float(per_mode.total_m2 * rad_per_m**2),
+            }
+        )
     return common_terms, breakdown
+
+
+def _fiber_drift_split_m2(
+    state: SimulationState,
+    params: ClosedLoopFringeTracker.Params,
+) -> tuple[int, float, float]:
+    """Split independent per-fiber OU drift into per-mode and differential parts.
+
+    With ``N`` fibers per telescope (one per subaperture), fiber ``i`` on
+    telescope ``k`` is ``(x_i - m_k) + m_k``: the intra-telescope part has
+    variance ``sigma_f^2 (1 - 1/N)`` and the difference of two telescope means
+    ``2 sigma_f^2 / N``. A single telescope's mean is global piston. Returns
+    ``(N, intra_m2, differential_m2)``.
+    """
+
+    ao_payload = state.wavefront.components.get("ao_residual")
+    n_fibers = 1
+    if isinstance(ao_payload, dict):
+        n_fibers = int(ao_payload.get("n_subapertures_per_aperture") or 1)
+    sigma2_m2 = (float(params.fiber_opd_rms_nm) / _M_TO_NM) ** 2
+    intra_m2 = sigma2_m2 * (1.0 - 1.0 / n_fibers)
+    differential_m2 = (
+        2.0 * sigma2_m2 / n_fibers if int(state.geometry.n_apertures or 1) >= 2 else 0.0
+    )
+    return n_fibers, intra_m2, differential_m2
 
 
 def _common_disturbance_terms_rad2(

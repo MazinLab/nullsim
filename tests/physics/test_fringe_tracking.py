@@ -12,8 +12,10 @@ import numpy as np
 import pytest
 
 from nullsim.physics.fringe_tracking import (
+    fiber_drift_tracking_residual,
     fusion_effective_broadband_rms_m,
     optimal_piston_servo_bandwidth,
+    ornstein_uhlenbeck_structure_function_m2,
     photon_kalman_residual_budget,
     photon_limited_setpoint_trim,
     piston_psd_knee_hz,
@@ -372,6 +374,117 @@ def test_photon_kalman_j4_defaults_land_in_band() -> None:
         1.0 / (2.0 * (result.window_s + 5.0e-5)),
         rel=1.0e-9,
     )
+
+
+def test_ornstein_uhlenbeck_structure_function_limits() -> None:
+    """D(T) = 2 sigma^2 (1 - exp(-T/tau)): linear at short lag, 2 sigma^2 at long."""
+
+    sigma2 = (50.0e-9) ** 2
+
+    def d(tau_s: float) -> float:
+        return ornstein_uhlenbeck_structure_function_m2(
+            tau_s=tau_s, sigma2_m2=sigma2, correlation_time_s=1.0
+        )
+
+    assert d(0.0) == 0.0
+    assert d(1.0e-6) == pytest.approx(2.0 * sigma2 * 1.0e-6, rel=1.0e-6)
+    assert d(1.0) == pytest.approx(2.0 * sigma2 * (1.0 - math.exp(-1.0)), rel=1.0e-12)
+    assert d(1.0e3) == pytest.approx(2.0 * sigma2, rel=1.0e-12)
+
+
+def test_piston_structure_function_adds_ornstein_uhlenbeck_term() -> None:
+    """The fiber OU term adds to D(tau); zero variance leaves it untouched."""
+
+    base = dict(
+        tau_s=3.0e-3,
+        atm_sigma2_m2=(1.688e-6) ** 2,
+        atm_f_knee_hz=0.6656,
+        broadband_sigma2_m2=(19.25e-9) ** 2,
+        broadband_max_hz=500.0,
+    )
+    without = piston_structure_function_m2(**base)
+
+    assert piston_structure_function_m2(**base, ou_sigma2_m2=0.0) == without
+    assert piston_structure_function_m2(
+        **base, ou_sigma2_m2=(50.0e-9) ** 2, ou_correlation_time_s=0.01
+    ) == pytest.approx(
+        without
+        + ornstein_uhlenbeck_structure_function_m2(
+            tau_s=3.0e-3, sigma2_m2=(50.0e-9) ** 2, correlation_time_s=0.01
+        ),
+        rel=1.0e-12,
+    )
+
+
+def test_photon_kalman_budget_unchanged_when_fiber_term_off() -> None:
+    """Default-off OU arguments reproduce the existing budget exactly."""
+
+    args = dict(
+        atm_sigma2_m2=(14.81e-6) ** 2,
+        atm_f_knee_hz=0.6656,
+        broadband_sigma2_m2=(19.25e-9) ** 2,
+        broadband_max_hz=500.0,
+        tracked_line_count=6,
+        line_tracking_floor_m=2.0e-9,
+        crlb_m_sqrt_s=1.29e-10,
+        latency_s=5.0e-5,
+    )
+
+    assert photon_kalman_residual_budget(**args) == photon_kalman_residual_budget(
+        **args, ou_sigma2_m2=0.0, ou_correlation_time_s=0.01
+    )
+
+
+def test_fiber_drift_residual_slow_drift_limit() -> None:
+    """tau_c >> T: optimum T = c sqrt(tau_c) / sigma.
+
+    The residual there is 2 c sigma / sqrt(tau_c) + sigma^2 L / tau_c.
+    """
+
+    crlb, sigma, tau_c, latency = 1.29e-10, 50.0e-9, 1.0, 5.0e-5
+    result = fiber_drift_tracking_residual(
+        sigma2_m2=sigma**2,
+        correlation_time_s=tau_c,
+        crlb_m_sqrt_s=crlb,
+        latency_s=latency,
+    )
+
+    assert result.window_s == pytest.approx(crlb * math.sqrt(tau_c) / sigma, rel=5.0e-2)
+    assert result.total_m2 == pytest.approx(
+        2.0 * crlb * sigma / math.sqrt(tau_c) + sigma**2 * latency / tau_c,
+        rel=5.0e-3,
+    )
+    assert result.estimation_m2 == pytest.approx(result.prediction_m2, rel=0.1)
+
+
+def test_fiber_drift_residual_fast_drift_is_open_loop() -> None:
+    """tau_c shorter than the latency: the drift is white and stays uncorrected."""
+
+    sigma2 = (50.0e-9) ** 2
+    result = fiber_drift_tracking_residual(
+        sigma2_m2=sigma2,
+        correlation_time_s=1.0e-6,
+        crlb_m_sqrt_s=1.29e-10,
+        latency_s=5.0e-5,
+    )
+
+    assert result.total_m2 == sigma2
+    assert result.estimation_m2 == 0.0
+    assert result.f_3db_equiv_hz == 0.0
+
+
+def test_fiber_drift_residual_zero_when_off() -> None:
+    """No fiber drift leaves no residual and spends no estimation noise."""
+
+    result = fiber_drift_tracking_residual(
+        sigma2_m2=0.0,
+        correlation_time_s=1.0,
+        crlb_m_sqrt_s=1.29e-10,
+        latency_s=5.0e-5,
+    )
+
+    assert result.total_m2 == 0.0
+    assert result.estimation_m2 == 0.0
 
 
 def test_temporal_kalman_covariance_uses_slow_long_baseline_modes() -> None:

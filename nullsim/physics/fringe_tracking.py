@@ -23,8 +23,10 @@ __all__ = [
     "TemporalKalmanPistonCovariance",
     "VIBRATION_BROADBAND_CUTOFF_HZ",
     "VON_KARMAN_PISTON_COEFFICIENT",
+    "fiber_drift_tracking_residual",
     "fusion_effective_broadband_rms_m",
     "optimal_piston_servo_bandwidth",
+    "ornstein_uhlenbeck_structure_function_m2",
     "photon_kalman_residual_budget",
     "piston_psd_knee_hz",
     "piston_structure_function_m2",
@@ -409,6 +411,42 @@ def fusion_effective_broadband_rms_m(
     )
 
 
+def ornstein_uhlenbeck_structure_function_m2(
+    *,
+    tau_s: float,
+    sigma2_m2: float,
+    correlation_time_s: float,
+) -> float:
+    """Structure function of a stationary Ornstein-Uhlenbeck OPD process.
+
+    ``D(tau) = 2 sigma^2 (1 - exp(-tau / tau_c))``: linear,
+    ``2 sigma^2 tau / tau_c``, for lags short against the correlation time
+    and saturated at ``2 sigma^2`` for long ones. The model for fiber
+    thermomechanical OPD drift (see tests/physics/notes/fringe_disturbances.md).
+
+    Args:
+        tau_s: Temporal lag in seconds.
+        sigma2_m2: Stationary OPD variance in m^2.
+        correlation_time_s: Correlation time ``tau_c`` in seconds.
+
+    Returns:
+        Structure-function variance in m^2.
+
+    Raises:
+        ValueError: If any input is outside its physical range.
+    """
+
+    if tau_s < 0.0 or not math.isfinite(float(tau_s)):
+        raise ValueError("tau_s must be finite and non-negative.")
+    if sigma2_m2 < 0.0 or not math.isfinite(float(sigma2_m2)):
+        raise ValueError("sigma2_m2 must be finite and non-negative.")
+    if correlation_time_s <= 0.0 or not math.isfinite(float(correlation_time_s)):
+        raise ValueError("correlation_time_s must be finite and positive.")
+    return float(
+        -2.0 * float(sigma2_m2) * math.expm1(-float(tau_s) / float(correlation_time_s))
+    )
+
+
 def piston_structure_function_m2(
     *,
     tau_s: float,
@@ -416,6 +454,8 @@ def piston_structure_function_m2(
     atm_f_knee_hz: float,
     broadband_sigma2_m2: float,
     broadband_max_hz: float,
+    ou_sigma2_m2: float = 0.0,
+    ou_correlation_time_s: float = 1.0,
 ) -> float:
     """Temporal piston structure function ``D(tau)`` in square meters.
 
@@ -423,7 +463,9 @@ def piston_structure_function_m2(
     matches ``servo_residual_variance_flat_knee``: flat to ``f_knee`` and then
     proportional to ``f^(-17/3)``. The broadband vibration floor is flat from
     zero to ``broadband_max_hz``. The small-lag atmospheric limit is
-    ``(7/12) sigma^2 (2 pi f_k tau)^2``.
+    ``(7/12) sigma^2 (2 pi f_k tau)^2``. An optional independent
+    Ornstein-Uhlenbeck term (fiber OPD drift) adds
+    :func:`ornstein_uhlenbeck_structure_function_m2`.
 
     Args:
         tau_s: Temporal lag in seconds.
@@ -431,6 +473,8 @@ def piston_structure_function_m2(
         atm_f_knee_hz: Atmospheric flat-PSD knee in Hz.
         broadband_sigma2_m2: Broadband vibration variance in m^2.
         broadband_max_hz: Upper frequency of the flat broadband floor.
+        ou_sigma2_m2: Ornstein-Uhlenbeck OPD variance in m^2 (0 disables).
+        ou_correlation_time_s: Ornstein-Uhlenbeck correlation time in seconds.
 
     Returns:
         Structure-function variance in m^2.
@@ -470,6 +514,12 @@ def piston_structure_function_m2(
         argument = 2.0 * math.pi * float(broadband_max_hz) * float(tau_s)
         sinc = math.sin(argument) / argument if argument != 0.0 else 1.0
         total_m2 += 2.0 * float(broadband_sigma2_m2) * (1.0 - sinc)
+    if ou_sigma2_m2 > 0.0:
+        total_m2 += ornstein_uhlenbeck_structure_function_m2(
+            tau_s=tau_s,
+            sigma2_m2=ou_sigma2_m2,
+            correlation_time_s=ou_correlation_time_s,
+        )
     return float(max(total_m2, 0.0))
 
 
@@ -483,12 +533,18 @@ def photon_kalman_residual_budget(
     line_tracking_floor_m: float,
     crlb_m_sqrt_s: float,
     latency_s: float,
+    ou_sigma2_m2: float = 0.0,
+    ou_correlation_time_s: float = 1.0,
+    max_window_s: float = 5.0e-2,
 ) -> PhotonKalmanResidual:
     """Frame-free point-process piston residual: boxcar-estimate plus predict.
 
-    The model minimizes over averaging window ``T``:
+    The model minimizes over averaging window ``T`` in ``[1e-5, max_window_s]``:
 
     ``crlb_m_sqrt_s^2 / T + D(T + latency_s) / 2 + n_lines * floor^2``.
+
+    ``D`` is :func:`piston_structure_function_m2`, including the optional
+    Ornstein-Uhlenbeck (fiber OPD) term.
 
     Tracked vibration lines are excluded from ``D`` because they are oscillator
     states in the filter (Menu et al. 2012; Poyneer et al. 2016) and contribute
@@ -506,6 +562,9 @@ def photon_kalman_residual_budget(
         line_tracking_floor_m: Residual floor per tracked line in meters.
         crlb_m_sqrt_s: Continuous-time measurement CRLB in m sqrt(s).
         latency_s: Estimator/actuator latency in seconds.
+        ou_sigma2_m2: Ornstein-Uhlenbeck OPD variance in m^2 (0 disables).
+        ou_correlation_time_s: Ornstein-Uhlenbeck correlation time in seconds.
+        max_window_s: Longest averaging window searched, in seconds.
 
     Returns:
         Optimal residual budget.
@@ -531,16 +590,17 @@ def photon_kalman_residual_budget(
     # vibration tone (Lozi+ 2018-class line tracking); at very faint flux
     # this is optimistic if the broadband CRLB exceeds the floor.
     line_floor_m2 = float(tracked_line_count) * float(line_tracking_floor_m) ** 2
+    disturbance = dict(
+        atm_sigma2_m2=atm_sigma2_m2,
+        atm_f_knee_hz=atm_f_knee_hz,
+        broadband_sigma2_m2=broadband_sigma2_m2,
+        broadband_max_hz=broadband_max_hz,
+        ou_sigma2_m2=ou_sigma2_m2,
+        ou_correlation_time_s=ou_correlation_time_s,
+    )
     if float(crlb_m_sqrt_s) ** 2 <= 1.0e-32:
         prediction_m2 = (
-            piston_structure_function_m2(
-                tau_s=float(latency_s),
-                atm_sigma2_m2=atm_sigma2_m2,
-                atm_f_knee_hz=atm_f_knee_hz,
-                broadband_sigma2_m2=broadband_sigma2_m2,
-                broadband_max_hz=broadband_max_hz,
-            )
-            / 2.0
+            piston_structure_function_m2(tau_s=float(latency_s), **disturbance) / 2.0
         )
         return PhotonKalmanResidual(
             total_m2=float(prediction_m2 + line_floor_m2),
@@ -551,16 +611,12 @@ def photon_kalman_residual_budget(
             f_3db_equiv_hz=float(1.0 / (2.0 * float(latency_s))),
         )
 
-    windows_s = np.logspace(-5.0, math.log10(5.0e-2), 301)
+    windows_s = np.logspace(-5.0, math.log10(max_window_s), 301)
     estimation_m2 = float(crlb_m_sqrt_s) ** 2 / windows_s
     prediction_m2 = np.array(
         [
             piston_structure_function_m2(
-                tau_s=float(window_s) + float(latency_s),
-                atm_sigma2_m2=atm_sigma2_m2,
-                atm_f_knee_hz=atm_f_knee_hz,
-                broadband_sigma2_m2=broadband_sigma2_m2,
-                broadband_max_hz=broadband_max_hz,
+                tau_s=float(window_s) + float(latency_s), **disturbance
             )
             / 2.0
             for window_s in windows_s
@@ -577,6 +633,61 @@ def photon_kalman_residual_budget(
         line_floor_m2=float(line_floor_m2),
         window_s=window_s,
         f_3db_equiv_hz=float(1.0 / (2.0 * (window_s + float(latency_s)))),
+    )
+
+
+def fiber_drift_tracking_residual(
+    *,
+    sigma2_m2: float,
+    correlation_time_s: float,
+    crlb_m_sqrt_s: float,
+    latency_s: float,
+) -> PhotonKalmanResidual:
+    """Ornstein-Uhlenbeck fiber OPD drift left by a photon-limited tracker.
+
+    Minimizes ``crlb^2 / T + D_OU(T + latency) / 2`` with
+    :func:`photon_kalman_residual_budget`, searching windows up to
+    ``100 tau_c`` so a slow drift is not forced onto the 50 ms atmospheric
+    window cap. When ``T + latency << tau_c`` the optimum is
+    ``T = crlb sqrt(tau_c) / sigma`` and the residual
+    ``2 crlb sigma / sqrt(tau_c) + sigma^2 latency / tau_c``; when
+    ``tau_c`` is short against every usable window the drift is white to the
+    tracker and the residual tends to ``sigma^2``. The servo may also leave
+    the drift uncorrected, so the result never exceeds the open-loop
+    ``sigma^2`` (returned with ``window_s = inf``, ``f_3db_equiv_hz = 0``).
+
+    Args:
+        sigma2_m2: Stationary OPD variance the tracker must follow, in m^2.
+        correlation_time_s: Ornstein-Uhlenbeck correlation time in seconds.
+        crlb_m_sqrt_s: Continuous-time measurement CRLB in m sqrt(s).
+        latency_s: Estimator/actuator latency in seconds.
+
+    Returns:
+        Residual budget at the optimal window (no line-floor term).
+    """
+
+    tracked = photon_kalman_residual_budget(
+        atm_sigma2_m2=0.0,
+        atm_f_knee_hz=0.0,
+        broadband_sigma2_m2=0.0,
+        broadband_max_hz=0.0,
+        tracked_line_count=0,
+        line_tracking_floor_m=0.0,
+        crlb_m_sqrt_s=crlb_m_sqrt_s,
+        latency_s=latency_s,
+        ou_sigma2_m2=sigma2_m2,
+        ou_correlation_time_s=correlation_time_s,
+        max_window_s=max(5.0e-2, 100.0 * float(correlation_time_s)),
+    )
+    if tracked.total_m2 < float(sigma2_m2):
+        return tracked
+    return PhotonKalmanResidual(
+        total_m2=float(sigma2_m2),
+        estimation_m2=0.0,
+        prediction_m2=float(sigma2_m2),
+        line_floor_m2=0.0,
+        window_s=math.inf,
+        f_3db_equiv_hz=0.0,
     )
 
 

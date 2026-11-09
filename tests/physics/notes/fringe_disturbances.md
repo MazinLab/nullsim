@@ -174,6 +174,61 @@ not counted again. Narrow vibration lines are treated as explicit oscillator
 states and contribute `N_line * floor_line^2`, while the broadband vibration
 floor remains inside `D(tau)`.
 
+## Fiber OPD Drift (Ornstein-Uhlenbeck)
+
+Thermomechanical OPD in each ~100 m PM fiber is a stationary Ornstein-Uhlenbeck
+process with RMS `sigma_f` and correlation time `tau_f`, independent between
+fibers. Its autocovariance is `sigma_f^2 exp(-|t|/tau_f)` (Lorentzian PSD), so
+
+```text
+D_OU(T) = 2 sigma_f^2 (1 - exp(-T / tau_f))
+        -> 2 sigma_f^2 T / tau_f     (T << tau_f)
+        -> 2 sigma_f^2               (T >> tau_f).
+```
+
+It adds to the atmospheric and vibration structure function because the
+processes are independent.
+
+**Split over a telescope.** With `N` fibers per telescope (one per subaperture,
+KILO N = 6) write fiber OPD `x_i = (x_i - m_k) + m_k`, `m_k` the telescope mean.
+The intra-telescope part has variance `sigma_f^2 (1 - 1/N)` per fiber; it is
+what the per-subaperture servo rejects, and it enters the per-mode IID residual.
+The two telescope means differ by `m_A - m_B`, an OU process with the same
+`tau_f` and variance `2 sigma_f^2 / N`. That is the same rank-1 differential
+mode the inter-telescope tracker follows, so it is added to that loop's `D(T)`
+inside the existing window optimization. The sum `(m_A + m_B)/2` is global
+piston and does not affect the null. A single telescope has no differential
+term. Treating the intra part as IID drops its `-sigma_f^2/N` within-telescope
+correlation, a small effect on the null for N = 6.
+
+**Per-mode tracking.** The per-mode loop shares the bright-port measurement, so
+its fiber residual uses the same boxcar-plus-predict model and CRLB `c`:
+
+```text
+sigma_res^2(T) = c^2 / T + D_OU(T + L) / 2.
+```
+
+For `T + L << tau_f` this is `c^2/T + sigma^2 (T + L)/tau_f`, minimized at
+
+```text
+T_opt = c sqrt(tau_f) / sigma,
+sigma_res^2 = 2 c sigma / sqrt(tau_f) + sigma^2 L / tau_f,
+```
+
+with estimation and prediction shares equal. With `c = 1.29e-10 m sqrt(s)`,
+`sigma = 50 nm`, `tau_f = 1 s`, `L = 50 us`: `T_opt = 2.6 ms` and
+`sigma_res^2 = 1.290e-17 + 1.25e-19 m^2`, i.e. 3.6 nm. When `tau_f` is short
+against every usable window, `D_OU/2 -> sigma^2` and tracking only adds
+estimation noise; the loop then leaves the drift uncorrected and the residual
+is the open-loop `sigma^2`. The search runs to `100 tau_f` rather than the
+50 ms atmospheric cap, so slow drifts get their natural long windows; the
+result is capped at `sigma^2`, and is zero when `sigma_f = 0`.
+
+This per-mode loop is charged its own estimation noise, unlike the AO per-mode
+piston (whose measurement noise is booked to the common mode under the
+"slow, small per-mode piston" assumption). A 50 nm, 10 ms fiber drift is not
+slow or small, so that assumption does not carry over.
+
 ## Citations
 
 - Absil, O. et al. 2006, A&A 448, 787.
