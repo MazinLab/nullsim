@@ -4020,12 +4020,21 @@ class DetectionCurve(BaseStage):
         amplitude_leakage_variance = 0.0
         fiber_leakage_variance = 0.0
         fiber_leg = _ft_fiber_per_mode_leg(state)
+        # The FT fiber residual is on the covariance diagonal only when the
+        # covariance is the FT residual split (ao_piston_residual_source =
+        # "opd_budget"). The fringe_observability CRLB covariance carries no
+        # FT fiber term, so there is no fiber leg to split off it.
+        fiber_in_covariance = (
+            fiber_leg is not None
+            and piston_covariance_m2 is not None
+            and "opd_budget_iid_per_mode_rms_m" in piston_residual_diagnostics
+        )
         if (
             run_realized_mc
             and params.effective_systematic_bandwidth_hz_override is None
             and params.auto_amplitude_servo_residual
         ):
-            if fiber_leg is not None and piston_covariance_m2 is not None:
+            if fiber_in_covariance:
                 # The per-mode fiber drift residual sits on the covariance
                 # diagonal but decorrelates at the fiber loop's bandwidth, so
                 # it gets its own leg: piston without it, and it alone.
@@ -4102,6 +4111,12 @@ class DetectionCurve(BaseStage):
                         "covariance diagonal; third leg of the harmonic blend"
                     ),
                 }
+            )
+        elif fiber_leg is not None:
+            effective_bandwidth_diagnostics["fiber_leg_model"] = (
+                "none: the piston covariance is not the FT residual split "
+                f"(source {params.ao_piston_residual_source!r}), so it holds no "
+                "FT fiber term to give its own bandwidth"
             )
 
         # Publish the realized leakage rate (effective null x total stellar

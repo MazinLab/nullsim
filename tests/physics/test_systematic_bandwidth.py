@@ -83,6 +83,21 @@ def test_fiber_leg_enters_harmonic_blend_at_its_own_bandwidth() -> None:
         effective_systematic_bandwidth_hz(**two_leg, fiber_leakage_variance=1e-13)
 
 
+def test_fiber_only_leakage_returns_fiber_bandwidth() -> None:
+    """Review repro: with only the fiber leg active the blend is f_fiber, not
+    the max-bandwidth fallback (it returned 5000 Hz)."""
+
+    f_eff = effective_systematic_bandwidth_hz(
+        piston_leakage_variance=0.0,
+        amplitude_leakage_variance=0.0,
+        f_piston_hz=2313.0,
+        f_amp_hz=5000.0,
+        fiber_leakage_variance=2.0e-13,
+        f_fiber_hz=174.0,
+    )
+    assert f_eff == pytest.approx(174.0, rel=1e-12)
+
+
 def test_zero_variance_falls_back_to_max_bandwidth() -> None:
     f_eff = effective_systematic_bandwidth_hz(
         piston_leakage_variance=0.0,

@@ -98,7 +98,7 @@ def effective_systematic_bandwidth_hz(
     Returns
     -------
     float
-        Effective bandwidth in Hz. When both variances or either bandwidth
+        Effective bandwidth in Hz. When all variances or either bandwidth
         is non-positive, falls back to ``max(f_piston_hz, f_amp_hz, 1.0)``,
         the widest bandwidth, which does not zero the systematic term.
     """
@@ -114,7 +114,7 @@ def effective_systematic_bandwidth_hz(
     if v_f > 0.0 and not (math.isfinite(f_fiber_hz) and f_fiber_hz > 0.0):
         raise ValueError(f"f_fiber_hz must be positive with a fiber leg, got {f_fiber_hz}.")
     v_total = v_phi + v_I
-    if v_total <= 0.0 or f_piston_hz <= 0.0 or f_amp_hz <= 0.0:
+    if v_total + v_f <= 0.0 or f_piston_hz <= 0.0 or f_amp_hz <= 0.0:
         return float(max(f_piston_hz, f_amp_hz, 1.0))
     if v_f == 0.0:
         inv_f_eff = (v_phi / f_piston_hz + v_I / f_amp_hz) / v_total

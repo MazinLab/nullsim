@@ -3012,3 +3012,60 @@ def test_ft_fiber_leg_reads_newest_fringe_tracking_fiber_term() -> None:
 
     assert _ft_fiber_per_mode_leg(off) is None
     assert _ft_fiber_per_mode_leg(on) == pytest.approx((1.73e-9, 174.0))
+
+
+def test_fringe_observability_covariance_has_no_ft_fiber_leg(tmp_path: Path) -> None:
+    """Review repro: with the observability CRLB covariance (1e-18 I) and a
+    published FT fiber residual of 1.73 nm, the fiber variance was subtracted
+    from a covariance that never held it, which failed the MC's PSD check.
+    That covariance carries no FT fiber term, so there is no fiber leg."""
+
+    n_modes = 4
+    state = _keck_like_state(
+        n_modes=n_modes,
+        wavelengths_um=(1.25,),
+        positions=np.zeros((n_modes, 2)),
+        piston_opd_nm_total=10.0,
+    )
+    components = dict(state.results.components)
+    components["fringe_tracking.closed_loop"] = {
+        "f_3db_hz": 2313.0,
+        "fiber_per_mode_residual_nm": 1.73,
+        "fiber_per_mode_bandwidth_hz": 174.0,
+    }
+    components["fringe_observability.pre_sensitivity"] = {
+        "n_differential_piston_modes": n_modes - 1,
+        "monte_carlo": {"median_residual_rms_nm": 8.0},
+        "piston_crlb_covariance_m2": np.eye(n_modes) * (2.0e-9) ** 2,
+        "piston_crlb_covariance_finite": True,
+    }
+    state = replace(state, results=Results(components=components))
+
+    stage = DetectionCurve(
+        params={
+            "n_bright_ports": 1,
+            "n_dark_ports": n_modes - 1,
+            "separations_mas": (1.0, 10.0),
+            "n_azimuths": 2,
+            "n_realizations_per_azimuth": 8,
+            "ao_piston_residual_source": "fringe_observability",
+            "fringe_observability_piston_metric": "linear_monte_carlo_median",
+            "fringe_observability_piston_covariance": "crlb",
+            "fringe_observability_predictive_gain_variance": 4.0,
+            "fringe_observability_piston_floor_nm": 0.5,
+            "auto_amplitude_servo_residual": True,
+            "auto_amplitude_servo_mode": "open_loop",
+            "auto_amp_servo_bandwidth_hz": 5.0e3,
+            "auto_amp_servo_photon_rate_per_sub_hz": 1.0e6,
+        },
+        context=_context(tmp_path),
+    )
+
+    payload = stage.apply(state).results.components["sensitivity.detection_curve"]
+
+    np.testing.assert_allclose(
+        payload["ao_piston_opd_covariance_m2"], np.eye(n_modes) * 1.0e-18
+    )
+    diagnostics = payload["effective_systematic_bandwidth_diagnostics"]
+    assert "fiber_leakage_variance" not in diagnostics
+    assert diagnostics["fiber_leg_model"].startswith("none")
