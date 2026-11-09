@@ -19,6 +19,7 @@ from nullsim.stages._mode_splitter import (
     component_mode_areas_m2,
     component_mode_diameters_m,
 )
+from nullsim.stages._static_field import chip_static_field_factors
 
 
 @dataclass(frozen=True)
@@ -328,17 +329,43 @@ def effective_unitary_stack(
     u_stack: NDArray[np.complex128],
     base_dark_indices: NDArray[np.intp],
 ) -> tuple[NDArray[np.complex128], NDArray[np.intp], NDArray[np.float64]]:
-    """Return the stack and dark rows used by static sky-response plots."""
+    """Return the stack and dark rows used by static sky-response plots.
+
+    The upstream static fiber factors are folded into the input columns,
+    ``U(l) diag(f(l))``, so geometry fields see the chip as the physical
+    field does, in the same phase frame as ``sensitivity.detection_curve``.
+    """
 
     deployment_mode = str(chip_payload.get("deployment_mode", "shared"))
     if deployment_mode != "per_pol_arm":
+        factors, _ = chip_static_field_factors(
+            state,
+            n_arms=1,
+            n_wl=u_stack.shape[2],
+            n_chip_modes=u_stack.shape[1],
+            design_index=None,
+        )
+        stack = u_stack if factors is None else u_stack * factors[0].T[np.newaxis]
         return (
-            u_stack.astype(np.complex128, copy=True),
+            stack.astype(np.complex128, copy=True),
             base_dark_indices.astype(np.intp, copy=True),
             np.ones(1, dtype=np.float64),
         )
 
     stacks = per_arm_geometry_unitary_stacks(chip_payload)
+    factors, _ = chip_static_field_factors(
+        state,
+        n_arms=stacks.shape[0],
+        n_wl=stacks.shape[3],
+        n_chip_modes=stacks.shape[2],
+        design_index=(
+            int(chip_payload["phase_reference_wavelength_index"])
+            if chip_payload.get("input_phase_correction") is not None
+            else None
+        ),
+    )
+    if factors is not None:
+        stacks = stacks * np.transpose(factors, (0, 2, 1))[:, np.newaxis]
     weights = unitary_arm_weights(state, stacks.shape[0])
     unitary_stack = np.stack(
         [

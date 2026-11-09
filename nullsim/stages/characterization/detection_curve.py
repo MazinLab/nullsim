@@ -57,6 +57,10 @@ from nullsim.stages.characterization.spectro import (
     _servo_bw_hz,
     _spectro_null_instability,
     _spectro_sky_rate_hz,
+    _stack_with_static_factor,
+    _static_factor_per_wavelength,
+    _wavelength_indices,
+    _with_static_factor,
 )
 from nullsim.stages.chip_optimization import _tracker_piston_basis_from_state
 from nullsim.stages.performance.standard import (
@@ -235,6 +239,19 @@ class CharacterizationDetectionCurve(BaseStage):
             params.broadband_n_wavelengths,
             center_wavelength_m=wl_design_m,
         )
+        design_index = int(np.argmin(np.abs(wavelengths_m - wl_design_m)))
+        # Only a multi-bin broadband grid is a subset of the deployed grid.
+        broadband_indices = (
+            _wavelength_indices(
+                source_wavelengths_m=wavelengths_m,
+                target_wavelengths_m=broadband_wavelengths_m,
+            )
+            if params.broadband_n_wavelengths > 1
+            else np.array([design_index])
+        )
+        static_factor = _static_factor_per_wavelength(
+            sensitivity, params.n_modes, wavelengths_m.size,
+        )
 
         sep_min, sep_max = self._resolve_sep_bounds(sensitivity, params)
         separations_mas = np.geomspace(sep_min, sep_max, params.n_anchors)
@@ -245,41 +262,32 @@ class CharacterizationDetectionCurve(BaseStage):
             stellar_radius_rad = (
                 float(state.scene.star_angular_diameter_mas) * _RAD_PER_MAS / 2.0
             )
-        stellar_stack = disk_sample_stellar_stack(
-            positions_m=positions_m,
-            base_amplitudes=base_amplitudes,
-            wavelength_m=wl_design_m,
-            sub_diameters_m=sub_diameters_m,
-            stellar_radius_rad=stellar_radius_rad,
-            n_rings=params.disk_n_rings,
-            n_azimuths=params.disk_n_azimuths,
-            kernel_order=params.disk_kernel_order,
-        )
-        stellar_fields_per_wl = [
-            disk_sample_stellar_stack(
-                positions_m=positions_m,
-                base_amplitudes=base_amplitudes,
-                wavelength_m=float(wavelength_m),
-                sub_diameters_m=sub_diameters_m,
-                stellar_radius_rad=stellar_radius_rad,
-                n_rings=params.disk_n_rings,
-                n_azimuths=params.disk_n_azimuths,
-                kernel_order=params.disk_kernel_order,
+        def stellar_rows(wavelength_m: float, wl_index: int) -> np.ndarray:
+            return _with_static_factor(
+                disk_sample_stellar_stack(
+                    positions_m=positions_m,
+                    base_amplitudes=base_amplitudes,
+                    wavelength_m=wavelength_m,
+                    sub_diameters_m=sub_diameters_m,
+                    stellar_radius_rad=stellar_radius_rad,
+                    n_rings=params.disk_n_rings,
+                    n_azimuths=params.disk_n_azimuths,
+                    kernel_order=params.disk_kernel_order,
+                ),
+                static_factor,
+                wl_index,
             )
-            for wavelength_m in broadband_wavelengths_m
+
+        stellar_stack = stellar_rows(wl_design_m, design_index)
+        stellar_fields_per_wl = [
+            stellar_rows(float(wavelength_m), int(wl_index))
+            for wl_index, wavelength_m in zip(
+                broadband_indices, broadband_wavelengths_m, strict=True,
+            )
         ]
         selection_stellar_fields_per_wl = [
-            disk_sample_stellar_stack(
-                positions_m=positions_m,
-                base_amplitudes=base_amplitudes,
-                wavelength_m=float(wavelength_m),
-                sub_diameters_m=sub_diameters_m,
-                stellar_radius_rad=stellar_radius_rad,
-                n_rings=params.disk_n_rings,
-                n_azimuths=params.disk_n_azimuths,
-                kernel_order=params.disk_kernel_order,
-            )
-            for wavelength_m in wavelengths_m
+            stellar_rows(float(wavelength_m), wl_index)
+            for wl_index, wavelength_m in enumerate(wavelengths_m)
         ]
 
         bright_idx, dark_idx, spectro_idx = _port_indices(params)
@@ -354,26 +362,30 @@ class CharacterizationDetectionCurve(BaseStage):
 
         for index, sep_mas in enumerate(separations_mas):
             separation_rad = float(sep_mas) * _RAD_PER_MAS
-            planet_field = planet_input_field(
-                positions_m=positions_m,
-                coupling_per_sub=coupling_per_sub,
-                sub_areas_m2=sub_areas_m2,
-                sub_diameters_m=sub_diameters_m,
-                wavelength_m=wl_design_m,
-                separation_rad=separation_rad,
-                position_angle_rad=position_angle_rad,
-            )
-            planet_fields_per_wl = [
-                planet_input_field(
-                    positions_m=positions_m,
-                    coupling_per_sub=coupling_per_sub,
-                    sub_areas_m2=sub_areas_m2,
-                    sub_diameters_m=sub_diameters_m,
-                    wavelength_m=float(wavelength_m),
-                    separation_rad=separation_rad,
-                    position_angle_rad=position_angle_rad,
+
+            def planet_row(
+                wavelength_m: float, wl_index: int, separation_rad: float = separation_rad,
+            ) -> np.ndarray:
+                return _with_static_factor(
+                    planet_input_field(
+                        positions_m=positions_m,
+                        coupling_per_sub=coupling_per_sub,
+                        sub_areas_m2=sub_areas_m2,
+                        sub_diameters_m=sub_diameters_m,
+                        wavelength_m=wavelength_m,
+                        separation_rad=separation_rad,
+                        position_angle_rad=position_angle_rad,
+                    ),
+                    static_factor,
+                    wl_index,
                 )
-                for wavelength_m in broadband_wavelengths_m
+
+            planet_field = planet_row(wl_design_m, design_index)
+            planet_fields_per_wl = [
+                planet_row(float(wavelength_m), int(wl_index))
+                for wl_index, wavelength_m in zip(
+                    broadband_indices, broadband_wavelengths_m, strict=True,
+                )
             ]
             planet_weight_per_wl = np.asarray(
                 [
@@ -399,16 +411,8 @@ class CharacterizationDetectionCurve(BaseStage):
                 optimization_stellar_weights * planet_weight_per_wl
             )
             selection_planet_fields_per_wl = [
-                planet_input_field(
-                    positions_m=positions_m,
-                    coupling_per_sub=coupling_per_sub,
-                    sub_areas_m2=sub_areas_m2,
-                    sub_diameters_m=sub_diameters_m,
-                    wavelength_m=float(wavelength_m),
-                    separation_rad=separation_rad,
-                    position_angle_rad=position_angle_rad,
-                )
-                for wavelength_m in wavelengths_m
+                planet_row(float(wavelength_m), wl_index)
+                for wl_index, wavelength_m in enumerate(wavelengths_m)
             ]
             selection_planet_weight_per_wl = np.asarray(
                 [
@@ -502,8 +506,11 @@ class CharacterizationDetectionCurve(BaseStage):
                 wavelengths_m=wavelengths_m,
                 wl_design_m=wl_design_m,
             )
+            # The evaluators rebuild fields from base_amplitudes, so they get
+            # the static factors folded into the chip columns instead.
+            u_eval = _stack_with_static_factor(u_stack, static_factor)
             _band_disk_leak, band_disk_leak_per_wl = spectro_disk_leak_from_stack(
-                u_stack=u_stack,
+                u_stack=u_eval,
                 positions_m=positions_m,
                 base_amplitudes=base_amplitudes,
                 spectro_port_indices=spectro_idx,
@@ -516,7 +523,7 @@ class CharacterizationDetectionCurve(BaseStage):
                 n_pa=params.disk_integral_n_pa,
             )
             band_metrics = _band_evaluated_spectro_metrics(
-                u_stack=u_stack,
+                u_stack=u_eval,
                 wavelengths_m=wavelengths_m,
                 detected_stellar_rate_by_wavelength_hz=(
                     detected_stellar_rate_by_wavelength_hz
@@ -538,7 +545,7 @@ class CharacterizationDetectionCurve(BaseStage):
             realized_spectro_floor, realized_spectro_floor_model, leak_rms = (
                 _realized_spectro_floor_for_stack(
                     sensitivity=sensitivity,
-                    u_stack=u_stack,
+                    u_stack=u_eval,
                     base_amplitudes=base_amplitudes,
                     spectro_idx=spectro_idx,
                     wavelengths_m=wavelengths_m,

@@ -2974,7 +2974,7 @@ def test_detection_curve_per_arm_trim_removes_design_bin_phase_keeps_imbalance(
 
 
 def test_static_field_factors_map_pre_split_modes_and_reject_mismatch() -> None:
-    from nullsim.stages.sensitivity.detection_curve import _static_field_factors
+    from nullsim.stages._static_field import static_field_factors as _static_field_factors
 
     pre_split = np.array([1.0, 1j], dtype=np.complex128)[:, np.newaxis, np.newaxis]
     state = replace(

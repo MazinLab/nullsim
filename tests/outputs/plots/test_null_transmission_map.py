@@ -10,7 +10,10 @@ import pytest
 import nullsim  # noqa: F401  # ensures output registration side effects are available
 from nullsim.config.loader import resolve_config
 from nullsim.outputs import RunCollection, RunRecord
-from nullsim.outputs.plots._chip_field_inputs import mode_positions_enu_m
+from nullsim.outputs.plots._chip_field_inputs import (
+    build_chip_field_inputs,
+    mode_positions_enu_m,
+)
 from nullsim.outputs.plots.null_transmission_map import (
     _display_limits_mas,
     _format_contour_label,
@@ -84,6 +87,29 @@ def test_null_transmission_map_handles_per_arm_deployment(tmp_path: Path) -> Non
     arrays = np.load(tmp_path / "plots" / "null_transmission_map.npz")
     np.testing.assert_allclose(arrays["unitary_arm_weights"], [0.5, 0.5])
     assert arrays["dark_indices"].shape == (2,)
+
+
+def test_chip_field_inputs_fold_static_field_factor_into_stack() -> None:
+    """Review 2026-11-07 F5: a static phase phi on one input leaks sin^2(phi/2)."""
+
+    phi = np.array([0.1, 0.2, 0.3])
+    factor = np.ones((2, 3, 1), dtype=np.complex128)
+    factor[1, :, 0] = np.exp(1j * phi)
+    state = _state()
+    state = replace(
+        state,
+        field=replace(
+            state.field, components={"transport": {"static_field_factor": factor}},
+        ),
+    )
+
+    inputs = build_chip_field_inputs(state)
+
+    star = np.ones(2, dtype=np.complex128)
+    dark = np.einsum("pmw,m->pw", inputs.u_stack[inputs.dark_indices], star)
+    np.testing.assert_allclose(
+        np.sum(np.abs(dark) ** 2, axis=0) / 2.0, np.sin(phi / 2.0) ** 2, rtol=1e-12,
+    )
 
 
 def test_null_transmission_map_warns_and_skips_missing_chip(

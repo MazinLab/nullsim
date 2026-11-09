@@ -209,8 +209,8 @@ def _plot_broadband_null(
     chromatic stack when the optimizer published one, else rebuilt from the
     params at each grid wavelength; F001 / Tier 3.1) to a CLEAN nominal
     stellar field (real-valued, per-mode magnitudes from
-    ``star_field_design``, wavelength-flat — matching the optimizer's
-    ``_require_field`` convention) and reports dark-port leakage per
+    ``star_field_design``, wavelength-flat — the optimizer's
+    ``_require_field`` field without its static fiber factors) and reports dark-port leakage per
     wavelength. This is the chip's intrinsic chromatic response — phase
     noise from AO / transport / delay lines does NOT enter here. With
     several polarization arms the clean magnitude is the incoherent
@@ -228,7 +228,7 @@ def _plot_broadband_null(
 
     # Clean nominal field: per-mode magnitude from the recovered
     # design-wavelength input, phases stripped, broadcast across
-    # wavelengths. Matches ``_require_field`` in chip_optimization.
+    # wavelengths: ``_require_field`` without the static fiber factors.
     design = np.asarray(star_field_design, dtype=np.complex128)
     per_mode_mag = np.sqrt(
         np.sum(np.abs(design.reshape(design.shape[0], -1)) ** 2, axis=1)

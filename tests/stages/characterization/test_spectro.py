@@ -1212,3 +1212,27 @@ def test_newest_mkid_without_resolving_power_raises_instead_of_older_fallback() 
 
     with pytest.raises(ValueError, match="detector.mkid.broadband"):
         _find_mkid_detector_component(state)
+
+
+def test_spectro_evaluates_retuned_chip_on_static_factor_field(tmp_path: Path) -> None:
+    """Review 2026-11-07 F5: the band metrics see the fiber factors sensitivity applied."""
+
+    phase = np.array([-0.3, 0.0, 0.4])
+    factors = np.ones((1, 3, 2), dtype=np.complex128)
+    factors[0, :, 1] = np.exp(1j * phase)
+    state = _with_sensitivity(
+        _state(), static_field_factors=factors, unitary_arm_weights=np.ones(1),
+    )
+
+    payload = _spectro_stage(tmp_path).apply(state).results.components[
+        "characterization.spectro"
+    ]
+
+    u_stack = payload["optimal_u_stack"]
+    field = factors[0].T  # (n_modes, n_wl), unit base amplitudes
+    out = np.einsum("pmw,mw->pw", u_stack, field)
+    expected = np.abs(out[1]) ** 2 / np.sum(np.abs(field) ** 2, axis=0)
+    np.testing.assert_allclose(
+        payload["spectro_on_axis_null_depth_per_wavelength"], expected, rtol=1e-9,
+    )
+    assert np.ptp(expected) > 1e-3

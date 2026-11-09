@@ -214,8 +214,16 @@ Contract notes (subtleties that are easy to get wrong):
   opportunistically as a `cache_key_extras` entry, not a validated consume.
 - `sensitivity.detection_curve`'s disk floor is the excess `<T(r) - T(0)>`
   over 16 Gauss-Legendre nodes inside the stellar radius, so the separation
-  grid no longer has to cover the stellar radius. Its rebuilt fields carry
-  the product of upstream `static_field_factor` components.
+  grid no longer has to cover the stellar radius.
+- Every stage or output that rebuilds input fields carries the product of
+  the upstream `static_field_factor` components (`stages/_static_field.py`).
+  The chip optimizers' `_require_field` multiplies them in relative to the
+  design bin, so the chip is tuned against the fiber dispersion.
+  Sensitivity applies them in the chip arms' phase frame (absolute for a
+  shared chip, design-bin-relative under a per-arm trim) and publishes
+  them as `static_field_factors`, which the characterization stages
+  arm-average and fold into the retuned stack as `U(l) diag(f(l))`. The
+  chip-field plot helpers fold them into the effective stack the same way.
 - `performance.standard` recomputes leakage from the sensitivity-published
   effective null (the published leakage-rate keys are debug-report inputs)
   and applies `nsc_systematic_reduction` only to the null-instability

@@ -59,6 +59,7 @@ from nullsim.stages._mode_splitter import (
 from nullsim.stages._mode_splitter import (
     splitter_physical_indices as _splitter_physical_indices,
 )
+from nullsim.stages._static_field import chip_static_field_factors
 from nullsim.stages._utils import (
     torch_compile_env_enabled as _torch_compile_env_enabled,
 )
@@ -640,6 +641,12 @@ def _require_field(
     field, ``injection.mode_splitter`` has already encoded relative branch
     areas in the amplitudes, so only its scalar ``field_area_reference_m2`` is
     applied here.
+
+    The upstream ``static_field_factor`` components (fiber GVD phase,
+    PM-fiber J00) are then multiplied back in, each relative to its
+    design-bin value, so the chip is tuned against the static chromatic
+    field it will see, as calibration would tune it (review 2026-11-07 F5).
+    Without such components the field is real and wavelength-flat.
     """
     field_amplitudes = state.field.amplitudes
     if field_amplitudes is None:
@@ -674,6 +681,7 @@ def _require_field(
         design_idx = int(np.argmin(np.abs(grid - float(wl_design_um))))
         per_mode_mag = np.abs(field_array[:, design_idx, :])
     else:
+        design_idx = n_wl // 2
         per_mode_mag = np.abs(field_array).mean(axis=1)  # (n_modes, n_pol)
 
     field_area_reference = _field_area_reference_m2(state, n_modes)
@@ -684,9 +692,20 @@ def _require_field(
         if mode_areas is not None:
             per_mode_mag = per_mode_mag * np.sqrt(mode_areas)[:, np.newaxis]
 
-    return np.broadcast_to(
+    nominal = np.broadcast_to(
         per_mode_mag[:, np.newaxis, :], (n_modes, n_wl, n_pol),
     ).astype(np.complex128, copy=True)
+    # Static per-mode fiber factors (transport GVD, PM-fiber J00) are part of
+    # the as-built instrument, so the chip is tuned against them (review
+    # 2026-11-07 F5). They enter relative to the design bin, whose per-mode
+    # magnitude and phase the field above already carries or strips.
+    factors, _ = chip_static_field_factors(
+        state, n_arms=n_pol, n_wl=n_wl, n_chip_modes=n_modes, design_index=None,
+    )
+    if factors is None:
+        return nominal
+    relative = factors / factors[:, design_idx : design_idx + 1, :]
+    return nominal * np.transpose(relative, (2, 1, 0))
 
 
 def _require_wavelength_grid_um(
@@ -1778,6 +1797,14 @@ def _throughput_penalty_fields(
         where=mode_areas > 0.0,
     )
 
+    # Planet light crosses the same fibers, so it carries the static factors
+    # ``_require_field`` multiplied into the stellar field: their phase, from
+    # the first arm (the arms share the fiber dispersion).
+    static_phase = (
+        np.exp(1j * np.angle(field_array[:, :, 0]))
+        if np.any(field_array.imag)
+        else None
+    )
     planet_fields_per_wl: list[NDArray[np.complex128]] = []
     positions = np.asarray(aperture_positions_pupil_m, dtype=np.float64)
     for wavelength_index, wl_um in enumerate(wavelength_grid_um):
@@ -1797,6 +1824,8 @@ def _throughput_penalty_fields(
                     )
                 )
         rows_array = np.stack(rows, axis=0)
+        if static_phase is not None:
+            rows_array = rows_array * static_phase[np.newaxis, :, wavelength_index]
         if delay_state_transport_scales is not None:
             transport_at_wl = delay_state_transport_scales[:, wavelength_index, :]
             rows_array = (
@@ -2034,7 +2063,12 @@ def _stellar_disk_field_stack(
             angle = _TWO_PI * azimuth_index / int(n_azimuths)
             alpha_rad = radius_rad * math.sin(angle)
             beta_rad = radius_rad * math.cos(angle)
-            sample = np.empty_like(on_axis, dtype=np.complex128)
+            # The even (cos) and odd (sin) parts of the off-axis phase, applied
+            # to the on-axis field. For a real on-axis field these are the
+            # real and imaginary parts of the sample; a complex one carries
+            # static fiber factors that must multiply both.
+            even = np.empty_like(on_axis, dtype=np.complex128)
+            odd = np.empty_like(on_axis, dtype=np.complex128)
             for wavelength_index, wavelength_um in enumerate(wavelength_grid_um):
                 wavelength_m = float(wavelength_um) * 1.0e-6
                 angular_amplitude = np.asarray(
@@ -2043,12 +2077,10 @@ def _stellar_disk_field_stack(
                 )
                 opd_m = positions[:, 0] * alpha_rad + positions[:, 1] * beta_rad
                 phase = _TWO_PI * opd_m / wavelength_m
-                sample[:, wavelength_index, :] = (
-                    on_axis[:, wavelength_index, :]
-                    * angular_amplitude[:, np.newaxis]
-                    * np.exp(1j * phase)[:, np.newaxis]
-                )
-            for part in (sample.real, sample.imag):
+                envelope = on_axis[:, wavelength_index, :] * angular_amplitude[:, np.newaxis]
+                even[:, wavelength_index, :] = envelope * np.cos(phase)[:, np.newaxis]
+                odd[:, wavelength_index, :] = envelope * np.sin(phase)[:, np.newaxis]
+            for part in (even, odd):
                 norm = float(np.linalg.norm(part))
                 if norm > 0.0:
                     rows.append(

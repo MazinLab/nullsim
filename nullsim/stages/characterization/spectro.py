@@ -234,6 +234,10 @@ class SpectroCharacterization(BaseStage):
             params.broadband_n_wavelengths,
             center_wavelength_m=wl_design_m,
         )
+        design_index = int(np.argmin(np.abs(wavelengths_m - wl_design_m)))
+        static_factor = _static_factor_per_wavelength(
+            sensitivity, params.n_modes, wavelengths_m.size,
+        )
 
         separation_rad = _require_scene_float(
             state.scene.planet_separation_mas,
@@ -254,6 +258,7 @@ class SpectroCharacterization(BaseStage):
             separation_rad=separation_rad,
             position_angle_rad=position_angle_rad,
         )
+        planet_field = _with_static_factor(planet_field, static_factor, design_index)
 
         detected_stellar_rate_by_wavelength_hz = _detected_stellar_rate_by_wavelength_hz(
             state=state,
@@ -311,30 +316,39 @@ class SpectroCharacterization(BaseStage):
             n_azimuths=params.disk_n_azimuths,
             kernel_order=params.disk_kernel_order,
         )
+        stellar_stack = _with_static_factor(stellar_stack, static_factor, design_index)
         selection_stellar_fields_per_wl = [
-            disk_sample_stellar_stack(
-                positions_m=positions_m,
-                base_amplitudes=base_amplitudes,
-                wavelength_m=float(wavelength_m),
-                sub_diameters_m=sub_diameters_m,
-                stellar_radius_rad=stellar_radius_rad,
-                n_rings=params.disk_n_rings,
-                n_azimuths=params.disk_n_azimuths,
-                kernel_order=params.disk_kernel_order,
+            _with_static_factor(
+                disk_sample_stellar_stack(
+                    positions_m=positions_m,
+                    base_amplitudes=base_amplitudes,
+                    wavelength_m=float(wavelength_m),
+                    sub_diameters_m=sub_diameters_m,
+                    stellar_radius_rad=stellar_radius_rad,
+                    n_rings=params.disk_n_rings,
+                    n_azimuths=params.disk_n_azimuths,
+                    kernel_order=params.disk_kernel_order,
+                ),
+                static_factor,
+                wl_index,
             )
-            for wavelength_m in wavelengths_m
+            for wl_index, wavelength_m in enumerate(wavelengths_m)
         ]
         selection_planet_fields_per_wl = [
-            planet_input_field(
-                positions_m=positions_m,
-                coupling_per_sub=coupling_per_sub,
-                sub_areas_m2=sub_areas_m2,
-                sub_diameters_m=sub_diameters_m,
-                wavelength_m=float(wavelength_m),
-                separation_rad=separation_rad,
-                position_angle_rad=position_angle_rad,
+            _with_static_factor(
+                planet_input_field(
+                    positions_m=positions_m,
+                    coupling_per_sub=coupling_per_sub,
+                    sub_areas_m2=sub_areas_m2,
+                    sub_diameters_m=sub_diameters_m,
+                    wavelength_m=float(wavelength_m),
+                    separation_rad=separation_rad,
+                    position_angle_rad=position_angle_rad,
+                ),
+                static_factor,
+                wl_index,
             )
-            for wavelength_m in wavelengths_m
+            for wl_index, wavelength_m in enumerate(wavelengths_m)
         ]
         selection_planet_weight_per_wl = np.asarray(
             [
@@ -369,30 +383,46 @@ class SpectroCharacterization(BaseStage):
 
         broadband_kwargs: dict[str, Any] = {}
         if params.broadband_n_wavelengths > 1:
+            broadband_indices = _wavelength_indices(
+                source_wavelengths_m=wavelengths_m,
+                target_wavelengths_m=broadband_wavelengths_m,
+            )
             stellar_fields_per_wl = [
-                disk_sample_stellar_stack(
-                    positions_m=positions_m,
-                    base_amplitudes=base_amplitudes,
-                    wavelength_m=float(wavelength_m),
-                    sub_diameters_m=sub_diameters_m,
-                    stellar_radius_rad=stellar_radius_rad,
-                    n_rings=params.disk_n_rings,
-                    n_azimuths=params.disk_n_azimuths,
-                    kernel_order=params.disk_kernel_order,
+                _with_static_factor(
+                    disk_sample_stellar_stack(
+                        positions_m=positions_m,
+                        base_amplitudes=base_amplitudes,
+                        wavelength_m=float(wavelength_m),
+                        sub_diameters_m=sub_diameters_m,
+                        stellar_radius_rad=stellar_radius_rad,
+                        n_rings=params.disk_n_rings,
+                        n_azimuths=params.disk_n_azimuths,
+                        kernel_order=params.disk_kernel_order,
+                    ),
+                    static_factor,
+                    int(wl_index),
                 )
-                for wavelength_m in broadband_wavelengths_m
+                for wl_index, wavelength_m in zip(
+                    broadband_indices, broadband_wavelengths_m, strict=True,
+                )
             ]
             planet_fields_per_wl = [
-                planet_input_field(
-                    positions_m=positions_m,
-                    coupling_per_sub=coupling_per_sub,
-                    sub_areas_m2=sub_areas_m2,
-                    sub_diameters_m=sub_diameters_m,
-                    wavelength_m=float(wavelength_m),
-                    separation_rad=separation_rad,
-                    position_angle_rad=position_angle_rad,
+                _with_static_factor(
+                    planet_input_field(
+                        positions_m=positions_m,
+                        coupling_per_sub=coupling_per_sub,
+                        sub_areas_m2=sub_areas_m2,
+                        sub_diameters_m=sub_diameters_m,
+                        wavelength_m=float(wavelength_m),
+                        separation_rad=separation_rad,
+                        position_angle_rad=position_angle_rad,
+                    ),
+                    static_factor,
+                    int(wl_index),
                 )
-                for wavelength_m in broadband_wavelengths_m
+                for wl_index, wavelength_m in zip(
+                    broadband_indices, broadband_wavelengths_m, strict=True,
+                )
             ]
             broadband_kwargs = {
                 "wavelengths_m": broadband_wavelengths_m,
@@ -460,15 +490,13 @@ class SpectroCharacterization(BaseStage):
             wavelengths_m=wavelengths_m,
             wl_design_m=wl_design_m,
         )
-        design_index = int(np.argmin(np.abs(wavelengths_m - wl_design_m)))
+        # The evaluators below rebuild fields from base_amplitudes, so they
+        # get the static factors folded into the chip columns instead.
+        u_eval = _stack_with_static_factor(u_stack, static_factor)
 
         if params.broadband_n_wavelengths > 1:
-            broadband_indices = _wavelength_indices(
-                source_wavelengths_m=wavelengths_m,
-                target_wavelengths_m=broadband_wavelengths_m,
-            )
             disk_leak, disk_leak_per_wl = spectro_disk_leak_from_stack(
-                u_stack=u_stack[:, :, broadband_indices],
+                u_stack=u_eval[:, :, broadband_indices],
                 positions_m=positions_m,
                 base_amplitudes=base_amplitudes,
                 spectro_port_indices=spectro_idx,
@@ -482,7 +510,7 @@ class SpectroCharacterization(BaseStage):
             )
         else:
             disk_leak = spectro_disk_leak(
-                unitary=u_stack[:, :, design_index],
+                unitary=u_eval[:, :, design_index],
                 positions_m=positions_m,
                 base_amplitudes=base_amplitudes,
                 spectro_port_indices=spectro_idx,
@@ -504,7 +532,7 @@ class SpectroCharacterization(BaseStage):
         realized_spectro_floor, realized_spectro_floor_model, spectro_leak_rms = (
             _realized_spectro_floor_for_stack(
                 sensitivity=sensitivity,
-                u_stack=u_stack,
+                u_stack=u_eval,
                 base_amplitudes=base_amplitudes,
                 spectro_idx=spectro_idx,
                 wavelengths_m=wavelengths_m,
@@ -514,7 +542,7 @@ class SpectroCharacterization(BaseStage):
             )
         )
         band_disk_leak, band_disk_leak_per_wl = spectro_disk_leak_from_stack(
-            u_stack=u_stack,
+            u_stack=u_eval,
             positions_m=positions_m,
             base_amplitudes=base_amplitudes,
             spectro_port_indices=spectro_idx,
@@ -542,7 +570,7 @@ class SpectroCharacterization(BaseStage):
             stellar_angular_diameter_mas=state.scene.star_angular_diameter_mas,
         )
         band_metrics = _band_evaluated_spectro_metrics(
-            u_stack=u_stack,
+            u_stack=u_eval,
             wavelengths_m=wavelengths_m,
             detected_stellar_rate_by_wavelength_hz=detected_stellar_rate_by_wavelength_hz,
             positions_m=positions_m,
@@ -1028,6 +1056,53 @@ def _result_u_stack_or_build(
         wl_design_m=wl_design_m,
         dac_bits=None,
     )
+
+
+def _static_factor_per_wavelength(
+    sensitivity: Mapping[str, Any],
+    n_modes: int,
+    n_wl: int,
+) -> NDArray[np.complex128] | None:
+    """Static fiber factors sensitivity applied, arm-averaged to ``(n_wl, n_modes)``.
+
+    The retuned chip is modeled on one scalar field. The arms share the
+    fiber GVD phase, the dominant factor, so their flux-weighted mean is
+    exact for it; per-arm PM-fiber amplitude differences are averaged.
+    """
+
+    raw = sensitivity.get("static_field_factors")
+    if raw is None:
+        return None
+    factors = np.asarray(raw, dtype=np.complex128)
+    if factors.ndim != 3 or factors.shape[1:] != (n_wl, n_modes):
+        raise ValueError(
+            "characterization: sensitivity static_field_factors has shape "
+            f"{factors.shape}; expected (n_arms, {n_wl}, {n_modes})."
+        )
+    weights = np.asarray(
+        sensitivity.get("unitary_arm_weights", np.full(factors.shape[0], 1.0)),
+        dtype=np.float64,
+    )
+    return np.tensordot(weights / np.sum(weights), factors, axes=1)
+
+
+def _with_static_factor(
+    field: NDArray[np.complex128],
+    static_factor: NDArray[np.complex128] | None,
+    wl_index: int,
+) -> NDArray[np.complex128]:
+    """Multiply per-mode field rows (last axis) by one bin's static factor."""
+
+    return field if static_factor is None else field * static_factor[wl_index]
+
+
+def _stack_with_static_factor(
+    u_stack: NDArray[np.complex128],
+    static_factor: NDArray[np.complex128] | None,
+) -> NDArray[np.complex128]:
+    """Fold per-mode static factors into the chip columns: ``U(l) diag(f(l))``."""
+
+    return u_stack if static_factor is None else u_stack * static_factor.T[np.newaxis]
 
 
 def _wavelength_indices(

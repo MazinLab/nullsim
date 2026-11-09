@@ -93,6 +93,7 @@ from nullsim.stages._mode_splitter import (
     component_mode_diameters_m,
     splitter_physical_indices,
 )
+from nullsim.stages._static_field import static_field_factors as _static_field_factors
 from nullsim.stages._science_bands import (
     infer_band_from_wavelength_um,
     simultaneous_band_rate_scale,
@@ -2959,81 +2960,6 @@ def _planet_input_transport_scales(
     )
 
 
-def _static_field_factors(
-    *,
-    state: SimulationState,
-    n_arms: int,
-    n_wl: int,
-    n_chip_modes: int,
-    mode_group_indices: NDArray[np.intp] | None,
-    design_index: int | None,
-) -> tuple[NDArray[np.complex128] | None, tuple[str, ...]]:
-    """Product of the upstream per-mode static field factors, per chip arm.
-
-    Transport stages publish their per-mode GVD phase and
-    ``polarization.pm_fiber`` its per-mode, per-arm Jones J00 as a field
-    component ``static_field_factor`` of shape ``(n_modes, n_wl, n_pol)``
-    (review 2026-11-07 Issue 10, row 47). The deployed chip sees them; the
-    fields this stage rebuilds from coupling and area do not, so they are
-    multiplied in here, as the delay-line chromatic phase is replayed.
-    Factors published before ``injection.mode_splitter`` are mapped to the
-    chip inputs through the splitter's physical-mode indices; a length-one
-    polarization axis applies to every arm.
-
-    With a per-arm input phase trim (``design_index`` set), the chip
-    cancels each mode's design-bin phase, so each factor is taken relative
-    to its own phase in that bin.
-
-    Returns ``(factors, sources)`` with ``factors`` of shape
-    ``(n_arms, n_wl, n_chip_modes)``, or ``(None, ())`` without any factor.
-    """
-
-    total: NDArray[np.complex128] | None = None
-    sources: list[str] = []
-    for name, payload in state.field.components.items():
-        if not isinstance(payload, Mapping) or "static_field_factor" not in payload:
-            continue
-        factor = np.asarray(payload["static_field_factor"], dtype=np.complex128)
-        if factor.ndim != 3 or factor.shape[1] != n_wl:
-            raise ValueError(
-                f"sensitivity.detection_curve: field component {name!r} "
-                f"static_field_factor has shape {factor.shape}; expected "
-                f"(n_modes, {n_wl}, n_pol)."
-            )
-        if factor.shape[0] != n_chip_modes:
-            if mode_group_indices is None or factor.shape[0] <= int(
-                np.max(mode_group_indices)
-            ):
-                raise ValueError(
-                    f"sensitivity.detection_curve: field component {name!r} "
-                    f"static_field_factor covers {factor.shape[0]} modes, which "
-                    f"neither match the {n_chip_modes} chip inputs nor map "
-                    "through an injection.mode_splitter."
-                )
-            factor = factor[mode_group_indices]
-        n_pol = factor.shape[2]
-        if n_pol != n_arms:
-            if n_pol == 1:
-                factor = np.broadcast_to(factor, (n_chip_modes, n_wl, n_arms))
-            elif n_arms == 1 and np.allclose(factor, factor[:, :, :1]):
-                factor = factor[:, :, :1]
-            else:
-                raise ValueError(
-                    f"sensitivity.detection_curve: field component {name!r} "
-                    f"carries {n_pol} polarization-dependent factors but the "
-                    f"chip deploys {n_arms} arm(s); use "
-                    "deployment_mode = 'per_pol_arm'."
-                )
-        total = factor.copy() if total is None else total * factor
-        sources.append(f"field.{name}")
-    if total is None:
-        return None, ()
-    if design_index is not None:
-        design_phase = total[:, design_index, :] / np.abs(total[:, design_index, :])
-        total = total * np.conj(design_phase)[:, np.newaxis, :]
-    return np.transpose(total, (2, 1, 0)).copy(), tuple(sources)
-
-
 def _photon_wavelength_weights(
     state: SimulationState,
     wavelength_grid_um: NDArray[np.float64],
@@ -4169,6 +4095,9 @@ class DetectionCurve(BaseStage):
             ),
             "planet_delay_transport_applied": planet_transport_scales is not None,
             "static_field_factor_sources": static_field_factor_sources,
+            # (n_arms, n_wl, n_modes) factors applied above, in the chip
+            # arms' phase frame, or None; characterization reuses them.
+            "static_field_factors": static_field_factors,
             "wavelengths_m": tuple(float(w) for w in wavelengths_m),
             "photon_wavelength_weights": tuple(float(w) for w in wavelength_weights),
             "photon_wavelength_weights_source": wavelength_weights_source,
