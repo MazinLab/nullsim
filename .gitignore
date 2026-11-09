@@ -62,6 +62,7 @@ Thumbs.db
 
 # Phasing paper (local working dir, not tracked)
 phasingpaper/
+PaperV2/
 
 # Work-package checkpoint logs (build artifacts, not source)
 *_last.txt
