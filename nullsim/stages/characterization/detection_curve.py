@@ -26,7 +26,7 @@ from dataclasses import replace
 from typing import Any
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import ConfigDict, model_validator
 from pydantic import Field as PydanticField
 
 from nullsim.physics.characterization import (
@@ -63,7 +63,11 @@ from nullsim.stages.characterization.spectro import (
     _wavelength_indices,
     _with_static_factor,
 )
-from nullsim.stages.chip_optimization import _tracker_piston_basis_from_state
+from nullsim.stages.chip_optimization import (
+    PhysicalMZIChromaticityParams,
+    _physical_mzi_chromaticity,
+    _tracker_piston_basis_from_state,
+)
 from nullsim.stages.performance.standard import (
     DEFAULT_LEAKAGE_DRIFT_CORRELATION_TIME_S,
     _combined_systematic_eps,
@@ -86,8 +90,12 @@ class CharacterizationDetectionCurve(BaseStage):
     consumes = frozenset({"results", "geometry", "scene", "throughput", "field"})
     produces = frozenset({"results"})
 
-    class Params(BaseModel):
-        """Validated parameters for the char-mode detection curve sweep."""
+    class Params(PhysicalMZIChromaticityParams):
+        """Validated parameters for the char-mode detection curve sweep.
+
+        The inherited chip-chromaticity fields must match the detection
+        chip stages: this stage retunes the same physical mesh.
+        """
 
         model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
@@ -500,6 +508,7 @@ class CharacterizationDetectionCurve(BaseStage):
                 preserve_bright_rows=params.preserve_bright_rows,
                 enforce_null_constraint=params.enforce_null_constraint,
                 deployment_wavelengths_m=wavelengths_m,
+                chromaticity=_physical_mzi_chromaticity(params),
                 **selection_kwargs,
                 **broadband_kwargs,
             )
@@ -508,6 +517,7 @@ class CharacterizationDetectionCurve(BaseStage):
                 n_modes=params.n_modes,
                 wavelengths_m=wavelengths_m,
                 wl_design_m=wl_design_m,
+                chromaticity=_physical_mzi_chromaticity(params),
             )
             def evaluate(
                 u_eval: np.ndarray, separation_rad: float = separation_rad,

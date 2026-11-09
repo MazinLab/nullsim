@@ -45,7 +45,13 @@ from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict, model_validator
 from pydantic import Field as PydanticField
 
-from nullsim.physics.clements import ClementsDecomposition, reconstruct_clements
+from nullsim.physics.clements import (
+    ClementsDecomposition,
+    PhysicalMZIChromaticity,
+    fixed_opd_phase_scale,
+    reconstruct_clements,
+    reconstruct_clements_physical_mzi,
+)
 from nullsim.physics.fringe_observability import differential_piston_basis
 from nullsim.physics.planet_throughput import planet_input_field
 from nullsim.physics.ruilier_cassaing import angular_coupling_amplitude
@@ -334,9 +340,15 @@ class ChipOptimizationParams(BaseModel):
     # stages. ``legacy`` preserves the KILO/nullsim convention exactly:
     # theta is achromatic and phi/alpha scale as wl_design / wl. ``parametric``
     # enables the optional theta-polynomial and phase-dispersion knobs below.
-    chip_chromaticity_model: Literal["legacy", "parametric"] = "legacy"
+    # ``physical_mzi`` builds every cell as a balanced MZI (two couplers
+    # around an internal phase that scales like phi) with coupler angle
+    # kappa = pi/4 + a x + b x^2, x = wl/wl_design - 1
+    # (physics.clements.physical_mzi_cell).
+    chip_chromaticity_model: Literal["legacy", "parametric", "physical_mzi"] = "legacy"
     theta_chromaticity_slope_rad_per_frac: float = 0.0
     theta_chromaticity_quadratic_rad_per_frac2: float = 0.0
+    coupler_kappa_slope_rad_per_frac: float = 0.0
+    coupler_kappa_quadratic_rad_per_frac2: float = 0.0
     phase_chromaticity_model: Literal[
         "legacy_inverse_lambda",
         "fixed_opd_neff",
@@ -821,43 +833,38 @@ def _validate_chip_chromaticity_params(params: Any) -> None:
     """Validate the shared chip-chromaticity fields on a params-like object."""
 
     model = str(getattr(params, "chip_chromaticity_model", "legacy"))
-    if model == "legacy":
-        if not math.isclose(
-            float(getattr(params, "theta_chromaticity_slope_rad_per_frac", 0.0)),
-            0.0,
-            abs_tol=0.0,
-        ):
-            raise ValueError(
-                "theta_chromaticity_slope_rad_per_frac requires "
-                "chip_chromaticity_model='parametric'."
-            )
-        if not math.isclose(
-            float(
-                getattr(
-                    params,
-                    "theta_chromaticity_quadratic_rad_per_frac2",
-                    0.0,
-                )
-            ),
-            0.0,
-            abs_tol=0.0,
-        ):
-            raise ValueError(
-                "theta_chromaticity_quadratic_rad_per_frac2 requires "
-                "chip_chromaticity_model='parametric'."
-            )
-        if (
-            str(getattr(params, "phase_chromaticity_model", "legacy_inverse_lambda"))
-            != "legacy_inverse_lambda"
-        ):
-            raise ValueError(
-                "phase_chromaticity_model values other than "
-                "'legacy_inverse_lambda' require "
-                "chip_chromaticity_model='parametric'."
-            )
-    elif model != "parametric":
+    if model not in ("legacy", "parametric", "physical_mzi"):
         raise ValueError(
-            "chip_chromaticity_model must be 'legacy' or 'parametric'."
+            "chip_chromaticity_model must be 'legacy', 'parametric', or "
+            "'physical_mzi'."
+        )
+    if model != "parametric":
+        for name in (
+            "theta_chromaticity_slope_rad_per_frac",
+            "theta_chromaticity_quadratic_rad_per_frac2",
+        ):
+            if float(getattr(params, name, 0.0)) != 0.0:
+                raise ValueError(
+                    f"{name} requires chip_chromaticity_model='parametric'."
+                )
+    if model != "physical_mzi":
+        for name in (
+            "coupler_kappa_slope_rad_per_frac",
+            "coupler_kappa_quadratic_rad_per_frac2",
+        ):
+            if float(getattr(params, name, 0.0)) != 0.0:
+                raise ValueError(
+                    f"{name} requires chip_chromaticity_model='physical_mzi'."
+                )
+    if (
+        model == "legacy"
+        and str(getattr(params, "phase_chromaticity_model", "legacy_inverse_lambda"))
+        != "legacy_inverse_lambda"
+    ):
+        raise ValueError(
+            "phase_chromaticity_model values other than "
+            "'legacy_inverse_lambda' require "
+            "chip_chromaticity_model='parametric' or 'physical_mzi'."
         )
 
 
@@ -873,20 +880,16 @@ def _phase_scale_factors_numpy(
     ``legacy_inverse_lambda`` is the historical KILO/nullsim rule. The
     ``fixed_opd_neff`` option treats stored phase values as the design-
     wavelength phase from a physical path-length difference and applies a
-    first-order effective-index dispersion model:
-
-        n_eff(lambda) = n_eff0 + (n_eff0 - n_g) * (lambda/lambda0 - 1)
-        phase(lambda) / phase(lambda0)
-            = (lambda0/lambda) * n_eff(lambda) / n_eff0
+    first-order effective-index dispersion model
+    (``physics.clements.fixed_opd_phase_scale``). Under ``physical_mzi`` the
+    same scale also multiplies each cell's internal phase.
     """
 
     wavelengths = np.asarray(wavelength_grid_um, dtype=np.float64)
     if not rescale_per_wavelength:
         return np.ones_like(wavelengths, dtype=np.float64)
-    wl_design = float(wl_design_um)
-    legacy_scale = wl_design / wavelengths
-    if not _chip_chromaticity_is_parametric(chromaticity_params):
-        return legacy_scale
+    if _chip_chromaticity_model(chromaticity_params) == "legacy":
+        return float(wl_design_um) / wavelengths
     phase_model = str(
         getattr(
             chromaticity_params,
@@ -895,18 +898,14 @@ def _phase_scale_factors_numpy(
         )
     )
     if phase_model == "legacy_inverse_lambda":
-        return legacy_scale
+        return fixed_opd_phase_scale(wavelengths, wl_design_um)
     if phase_model == "fixed_opd_neff":
-        n_eff_ref = float(getattr(chromaticity_params, "phase_neff_ref"))
-        n_group = float(getattr(chromaticity_params, "phase_group_index"))
-        detuning = wavelengths / wl_design - 1.0
-        n_eff = n_eff_ref + (n_eff_ref - n_group) * detuning
-        if np.any(n_eff <= 0.0):
-            raise ValueError(
-                "fixed_opd_neff produced non-positive effective index over "
-                "the wavelength grid; reduce phase_group_index or bandwidth."
-            )
-        return legacy_scale * (n_eff / n_eff_ref)
+        return fixed_opd_phase_scale(
+            wavelengths,
+            wl_design_um,
+            neff_ref=float(getattr(chromaticity_params, "phase_neff_ref")),
+            group_index=float(getattr(chromaticity_params, "phase_group_index")),
+        )
     raise ValueError(f"Unknown phase_chromaticity_model {phase_model!r}.")
 
 
@@ -922,7 +921,7 @@ def _theta_offsets_numpy(
     wavelengths = np.asarray(wavelength_grid_um, dtype=np.float64)
     if (
         not apply_chromaticity
-        or not _chip_chromaticity_is_parametric(chromaticity_params)
+        or _chip_chromaticity_model(chromaticity_params) != "parametric"
     ):
         return np.zeros_like(wavelengths, dtype=np.float64)
     detuning = wavelengths / float(wl_design_um) - 1.0
@@ -935,21 +934,62 @@ def _theta_offsets_numpy(
     return linear * detuning + quadratic * detuning * detuning
 
 
-def _chip_chromaticity_is_parametric(chromaticity_params: Any | None) -> bool:
-    if chromaticity_params is None:
-        return False
-    return str(getattr(chromaticity_params, "chip_chromaticity_model", "legacy")) == (
-        "parametric"
+def _coupler_kappa_numpy(
+    *,
+    wavelength_grid_um: tuple[float, ...],
+    wl_design_um: float,
+    chromaticity_params: Any | None,
+    apply_chromaticity: bool,
+) -> NDArray[np.float64] | None:
+    """Return per-wavelength coupler angles, or ``None`` outside ``physical_mzi``.
+
+    ``None`` means the achromatic-splitter cell of the legacy/parametric
+    models. With ``apply_chromaticity=False`` (a monochromatic deployment)
+    the design cell is used at every wavelength, which is also ``None``.
+    """
+
+    if (
+        not apply_chromaticity
+        or _chip_chromaticity_model(chromaticity_params) != "physical_mzi"
+    ):
+        return None
+    return _physical_mzi_chromaticity(chromaticity_params).coupler_kappa(
+        np.asarray(wavelength_grid_um, dtype=np.float64), float(wl_design_um)
     )
+
+
+def _physical_mzi_chromaticity(params: Any) -> PhysicalMZIChromaticity | None:
+    """Return the physics-layer chromaticity for ``physical_mzi`` params, else None."""
+
+    if _chip_chromaticity_model(params) != "physical_mzi":
+        return None
+    fixed_opd = (
+        str(getattr(params, "phase_chromaticity_model", "legacy_inverse_lambda"))
+        == "fixed_opd_neff"
+    )
+    return PhysicalMZIChromaticity(
+        coupler_kappa_slope_rad_per_frac=float(
+            getattr(params, "coupler_kappa_slope_rad_per_frac", 0.0)
+        ),
+        coupler_kappa_quadratic_rad_per_frac2=float(
+            getattr(params, "coupler_kappa_quadratic_rad_per_frac2", 0.0)
+        ),
+        phase_neff_ref=float(params.phase_neff_ref) if fixed_opd else None,
+        phase_group_index=float(params.phase_group_index) if fixed_opd else None,
+    )
+
+
+def _chip_chromaticity_model(chromaticity_params: Any | None) -> str:
+    if chromaticity_params is None:
+        return "legacy"
+    return str(getattr(chromaticity_params, "chip_chromaticity_model", "legacy"))
 
 
 def _chip_chromaticity_metadata(params: Any) -> dict[str, float | str]:
     """Return scalar metadata describing the chip chromaticity model."""
 
-    return {
-        "chip_chromaticity_model": str(
-            getattr(params, "chip_chromaticity_model", "legacy")
-        ),
+    metadata: dict[str, float | str] = {
+        "chip_chromaticity_model": _chip_chromaticity_model(params),
         "theta_chromaticity_slope_rad_per_frac": float(
             getattr(params, "theta_chromaticity_slope_rad_per_frac", 0.0)
         ),
@@ -966,6 +1006,41 @@ def _chip_chromaticity_metadata(params: Any) -> dict[str, float | str]:
             getattr(params, "phase_group_index", _DEFAULT_PHASE_GROUP_INDEX)
         ),
     }
+    # Only physical_mzi payloads carry the coupler keys, so legacy and
+    # parametric payloads are unchanged.
+    if metadata["chip_chromaticity_model"] == "physical_mzi":
+        metadata["coupler_kappa_slope_rad_per_frac"] = float(
+            params.coupler_kappa_slope_rad_per_frac
+        )
+        metadata["coupler_kappa_quadratic_rad_per_frac2"] = float(
+            params.coupler_kappa_quadratic_rad_per_frac2
+        )
+    return metadata
+
+
+class PhysicalMZIChromaticityParams(BaseModel):
+    """Chip-chromaticity fields for stages that only model ``physical_mzi``.
+
+    The characterization stages retune the same physical chip as the
+    detection optimizer, so they accept the same ``physical_mzi`` knobs.
+    """
+
+    chip_chromaticity_model: Literal["legacy", "physical_mzi"] = "legacy"
+    coupler_kappa_slope_rad_per_frac: float = 0.0
+    coupler_kappa_quadratic_rad_per_frac2: float = 0.0
+    phase_chromaticity_model: Literal[
+        "legacy_inverse_lambda",
+        "fixed_opd_neff",
+    ] = "legacy_inverse_lambda"
+    phase_neff_ref: float = PydanticField(default=_DEFAULT_PHASE_NEFF_REF, gt=0.0)
+    phase_group_index: float = PydanticField(
+        default=_DEFAULT_PHASE_GROUP_INDEX, gt=0.0
+    )
+
+    @model_validator(mode="after")
+    def _check_chip_chromaticity(self) -> PhysicalMZIChromaticityParams:
+        _validate_chip_chromaticity_params(self)
+        return self
 
 
 def _build_unitary_stack_numpy(
@@ -1012,7 +1087,22 @@ def _build_unitary_stack_numpy(
         chromaticity_params=chromaticity_params,
         apply_chromaticity=True,
     )
+    kappas = _coupler_kappa_numpy(
+        wavelength_grid_um=wavelength_grid_um,
+        wl_design_um=wl_design_um,
+        chromaticity_params=chromaticity_params,
+        apply_chromaticity=True,
+    )
     stack = np.empty((n_modes, n_modes, n_wl), dtype=np.complex128)
+    if kappas is not None:
+        design = ClementsDecomposition(
+            theta=theta, phi=phi, alpha=alpha, order=order, n_modes=n_modes
+        )
+        for k, scale in enumerate(phase_scales):
+            stack[:, :, k] = reconstruct_clements_physical_mzi(
+                design, phase_scale=float(scale), kappa_rad=float(kappas[k])
+            )
+        return stack
     for k, scale in enumerate(phase_scales):
         decomp = ClementsDecomposition(
             theta=theta + theta_offsets[k],
@@ -2280,9 +2370,11 @@ def _write_results(
 
 __all__ = [
     "ChipOptimizationParams",
+    "PhysicalMZIChromaticityParams",
     "_build_unitary_stack_numpy",
     "_clements_order",
     "_chip_chromaticity_metadata",
+    "_coupler_kappa_numpy",
     "_dark_indices",
     "_delay_state_current_transport_scale_from_state",
     "_delay_state_fields_from_state",
@@ -2291,6 +2383,7 @@ __all__ = [
     "_null_indices",
     "_optimizer_null_field_stack",
     "_phase_scale_factors_numpy",
+    "_physical_mzi_chromaticity",
     "_kernel_null_field_stack",
     "_loss_numpy",
     "_mode_diameters_m",

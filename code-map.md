@@ -243,6 +243,16 @@ Contract notes (subtleties that are easy to get wrong):
   `Params` model is its own, not shared) both honor `NULLSIM_TORCH_COMPILE`
   for `compile_objective` and force serial restarts when compilation is on.
   `characterization.hdc_ccf` runs no optimizer and has neither knob.
+- `chip_chromaticity_model` (`legacy` default, `parametric`, `physical_mzi`)
+  lives separately on `chip_optimization.*`, `chip.kernel_mzi_mesh`, and both
+  characterization optimizers (which accept only `legacy`/`physical_mzi`, via
+  `PhysicalMZIChromaticityParams`); set it on every stage that models the
+  same chip. Every `U(lambda)` rebuild goes through `_phase_scale_factors_numpy`
+  / `_coupler_kappa_numpy` (stages) or `PhysicalMZIChromaticity` (physics).
+  Under `physical_mzi` the internal phase is linear in each path's stored
+  theta (no wrap), the same branch rule as phi: the torch optimizer publishes
+  the stack built from the theta it trained, and the numpy paths all wrap
+  theta to `[0, 2 pi)` before building.
 
 Stage-family tests live under `tests/stages/`, with additional integration
 coverage in `tests/examples/`.
@@ -257,7 +267,7 @@ pinning rationale live in `tests/physics/notes/*.md`.
 |---|---|
 | `kolmogorov.py` | Kolmogorov turbulence constants, r0 scaling, phase variance, effective wind speed. |
 | `ruilier_cassaing.py` | Single-mode fiber coupling; exact off-axis overlap (`angular_coupling_amplitude`, signed, and `angular_coupling_factor`, by Gauss-Legendre quadrature); `DIFFUSE_SINGLE_MODE_ACCEPTANCE` (1 - exp(-2 rho^2) = 0.919) for diffuse backgrounds. |
-| `clements.py` | Clements unitary decomposition and reconstruction. |
+| `clements.py` | Clements unitary decomposition and reconstruction; balanced-MZI chromatic cell (`physical_mzi_cell`, `reconstruct_clements_physical_mzi`, `PhysicalMZIChromaticity`), derivation in `notes/physical_mzi.md`. |
 | `jones.py` | Jones matrices, waveplates, Stokes conversions, PM fiber birefringence/leakage, PBS arms, `DualPolField`. |
 | `photometry.py` | Vega zero points and photon-rate conversions. |
 | `pupil_geometry.py` | Keck/KILO/E-ELT sub-aperture packing, pupil constraints, seed strategies. |

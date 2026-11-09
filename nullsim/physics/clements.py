@@ -126,6 +126,159 @@ def reconstruct_clements(decomp: ClementsDecomposition) -> NDArray[np.complex128
     return matrix.astype(np.complex128, copy=False)
 
 
+def balanced_mzi_transfer(
+    delta_rad: np.ndarray | float,
+    kappa_rad: np.ndarray | float,
+) -> NDArray[np.complex128]:
+    """Return ``-i C(kappa) diag(e^{i delta/2}, e^{-i delta/2}) C(kappa)``.
+
+    ``C(kappa) = [[cos kappa, i sin kappa], [i sin kappa, cos kappa]]`` is a
+    directional coupler with coupling angle ``kappa`` (``pi/4`` for 3 dB).
+    Closed form, with ``h = delta/2``:
+
+        [[ sin h - i cos(2 kappa) cos h,   sin(2 kappa) cos h            ],
+         [ sin(2 kappa) cos h,            -sin h - i cos(2 kappa) cos h  ]]
+
+    ``delta = 0`` is the cross state; ``delta = pi`` is the exact bar state
+    for any ``kappa``. Broadcasts over ``delta`` and ``kappa``; returns shape
+    ``broadcast_shape + (2, 2)``. Derivation in
+    ``tests/physics/notes/physical_mzi.md``.
+    """
+    half = 0.5 * np.asarray(delta_rad, dtype=np.float64)
+    kappa = np.asarray(kappa_rad, dtype=np.float64)
+    half, kappa = np.broadcast_arrays(half, kappa)
+    sin_h, cos_h = np.sin(half), np.cos(half)
+    bar_imag = -np.cos(2.0 * kappa) * cos_h
+    cross = np.sin(2.0 * kappa) * cos_h
+    out = np.empty(half.shape + (2, 2), dtype=np.complex128)
+    out[..., 0, 0] = sin_h + 1j * bar_imag
+    out[..., 0, 1] = cross
+    out[..., 1, 0] = cross
+    out[..., 1, 1] = -sin_h + 1j * bar_imag
+    return out
+
+
+def physical_mzi_cell(
+    theta0_rad: float,
+    phi0_rad: float,
+    *,
+    phase_scale: float = 1.0,
+    kappa_rad: float = np.pi / 4.0,
+) -> NDArray[np.complex128]:
+    """Return one programmable MZI cell at a wavelength away from design.
+
+    ``T = diag(e^{i phi0 s}, 1) M(delta, kappa) diag(1, -1)`` with
+    ``M = balanced_mzi_transfer``, ``delta = (pi - 2 theta0) * s``,
+    ``s`` the phase scale ``phase(lambda) / phase(lambda0)``, and ``kappa``
+    the coupler angle at ``lambda``. ``delta`` is linear in the stored
+    ``theta0`` with no wrap, like ``phi``: ``theta0`` and ``theta0 + 2 pi``
+    are the same cell at design but different chips off design. At
+    ``s = 1``, ``kappa = pi/4`` this is exactly
+    ``diag(e^{i phi0}, 1) [[cos theta0, -sin theta0],
+    [sin theta0, cos theta0]]``. The ``diag(1, -1)`` factor and the ``-i`` in
+    ``M`` are achromatic reference-plane conventions.
+    """
+    delta = (np.pi - 2.0 * float(theta0_rad)) * float(phase_scale)
+    core = balanced_mzi_transfer(delta, kappa_rad)
+    core[:, 1] *= -1.0
+    core[0, :] *= np.exp(1j * float(phi0_rad) * float(phase_scale))
+    return core
+
+
+def reconstruct_clements_physical_mzi(
+    decomp: ClementsDecomposition,
+    *,
+    phase_scale: float,
+    kappa_rad: float,
+) -> NDArray[np.complex128]:
+    """Reconstruct a mesh at one wavelength under the balanced-MZI model.
+
+    ``decomp`` holds the design-wavelength angles. Every phase (``phi``,
+    ``alpha``, and the internal phase ``delta`` derived from ``theta``)
+    scales by ``phase_scale``; every coupler sits at ``kappa_rad``. Each
+    cell is ``physical_mzi_cell(theta, phi) @ diag(e^{-i phi s}, 1)``, the
+    same phase placement :func:`reconstruct_clements` uses, so
+    ``phase_scale = 1``, ``kappa_rad = pi/4`` reproduces
+    :func:`reconstruct_clements` to rounding.
+    """
+    _validate_decomposition(decomp)
+    scale = float(phase_scale)
+    matrix = np.diag(np.exp(1j * decomp.alpha * scale)).astype(np.complex128)
+    for theta_rad, phi_rad, (upper_row, lower_row) in reversed(
+        list(zip(decomp.theta, decomp.phi, decomp.order, strict=True))
+    ):
+        cell = physical_mzi_cell(
+            theta_rad, phi_rad, phase_scale=scale, kappa_rad=kappa_rad
+        )
+        cell[:, 0] *= np.exp(-1j * phi_rad * scale)
+        matrix[[upper_row, lower_row], :] = cell @ matrix[[upper_row, lower_row], :]
+    return matrix
+
+
+def fixed_opd_phase_scale(
+    wavelengths: np.ndarray,
+    wl_design: float,
+    *,
+    neff_ref: float | None = None,
+    group_index: float | None = None,
+) -> NDArray[np.float64]:
+    """Return ``phase(lambda) / phase(lambda0)`` for a fixed waveguide path.
+
+    With ``neff_ref`` unset this is the inverse-wavelength rule
+    ``lambda0 / lambda``. Otherwise the effective index is first order in
+    detuning, ``n_eff = n0 + (n0 - n_g) (lambda/lambda0 - 1)``, and the
+    scale is ``(lambda0/lambda) n_eff / n0``.
+    """
+    wavelengths = np.asarray(wavelengths, dtype=np.float64)
+    legacy_scale = float(wl_design) / wavelengths
+    if neff_ref is None:
+        return legacy_scale
+    n_eff_ref = float(neff_ref)
+    detuning = wavelengths / float(wl_design) - 1.0
+    n_eff = n_eff_ref + (n_eff_ref - float(group_index)) * detuning
+    if np.any(n_eff <= 0.0):
+        raise ValueError(
+            "fixed_opd_neff produced non-positive effective index over "
+            "the wavelength grid; reduce phase_group_index or bandwidth."
+        )
+    return legacy_scale * (n_eff / n_eff_ref)
+
+
+@dataclass(frozen=True)
+class PhysicalMZIChromaticity:
+    """Wavelength dependence of a mesh of balanced MZIs.
+
+    Attributes:
+        coupler_kappa_slope_rad_per_frac: ``a`` in
+            ``kappa = pi/4 + a x + b x^2``, ``x = lambda/lambda0 - 1``.
+        coupler_kappa_quadratic_rad_per_frac2: ``b`` in the same polynomial.
+        phase_neff_ref: Effective index at design for the fixed-OPD phase
+            scale; ``None`` selects the inverse-wavelength rule.
+        phase_group_index: Group index paired with ``phase_neff_ref``.
+    """
+
+    coupler_kappa_slope_rad_per_frac: float = 0.0
+    coupler_kappa_quadratic_rad_per_frac2: float = 0.0
+    phase_neff_ref: float | None = None
+    phase_group_index: float | None = None
+
+    def phase_scale(self, wavelengths: np.ndarray, wl_design: float) -> NDArray[np.float64]:
+        return fixed_opd_phase_scale(
+            wavelengths,
+            wl_design,
+            neff_ref=self.phase_neff_ref,
+            group_index=self.phase_group_index,
+        )
+
+    def coupler_kappa(self, wavelengths: np.ndarray, wl_design: float) -> NDArray[np.float64]:
+        detuning = np.asarray(wavelengths, dtype=np.float64) / float(wl_design) - 1.0
+        return (
+            np.pi / 4.0
+            + self.coupler_kappa_slope_rad_per_frac * detuning
+            + self.coupler_kappa_quadratic_rad_per_frac2 * detuning * detuning
+        )
+
+
 def _as_unitary_matrix(U: np.ndarray, atol: float) -> NDArray[np.complex128]:
     """Validate and coerce an input unitary matrix."""
     atol_value = _as_nonnegative_finite_scalar(atol, "atol")
@@ -223,6 +376,11 @@ def _validate_decomposition(decomp: ClementsDecomposition) -> None:
 
 __all__ = [
     "ClementsDecomposition",
+    "PhysicalMZIChromaticity",
+    "balanced_mzi_transfer",
     "decompose_clements",
+    "fixed_opd_phase_scale",
+    "physical_mzi_cell",
     "reconstruct_clements",
+    "reconstruct_clements_physical_mzi",
 ]

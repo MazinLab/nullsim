@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 import numpy as np
 from numpy.typing import NDArray
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import ConfigDict, model_validator
 from pydantic import Field as PydanticField
 
 from nullsim.physics.characterization import (
@@ -21,6 +21,7 @@ from nullsim.physics.characterization import (
     spectro_disk_leak,
     spectro_disk_leak_from_stack,
 )
+from nullsim.physics.clements import PhysicalMZIChromaticity
 from nullsim.physics.mkid import mkid_resolving_power
 from nullsim.physics.photometry import photon_rate_per_m2_per_bin
 from nullsim.physics.planet_throughput import planet_input_field
@@ -41,7 +42,11 @@ from nullsim.stages._utils import (
     torch_compile_env_enabled,
     unique_component_name,
 )
-from nullsim.stages.chip_optimization import _tracker_piston_basis_from_state
+from nullsim.stages.chip_optimization import (
+    PhysicalMZIChromaticityParams,
+    _physical_mzi_chromaticity,
+    _tracker_piston_basis_from_state,
+)
 from nullsim.stages.performance.standard import (
     DEFAULT_LEAKAGE_DRIFT_CORRELATION_TIME_S,
     _combined_systematic_eps,
@@ -73,8 +78,12 @@ class SpectroCharacterization(BaseStage):
     consumes = frozenset({"results", "geometry", "scene", "throughput", "field"})
     produces = frozenset({"results"})
 
-    class Params(BaseModel):
-        """Validated parameters for spectro-port characterization."""
+    class Params(PhysicalMZIChromaticityParams):
+        """Validated parameters for spectro-port characterization.
+
+        The inherited chip-chromaticity fields must match the detection
+        chip stages: this stage retunes the same physical mesh.
+        """
 
         model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
@@ -483,6 +492,7 @@ class SpectroCharacterization(BaseStage):
             preserve_bright_rows=params.preserve_bright_rows,
             enforce_null_constraint=params.enforce_null_constraint,
             deployment_wavelengths_m=wavelengths_m,
+            chromaticity=_physical_mzi_chromaticity(params),
             **selection_kwargs,
             **broadband_kwargs,
         )
@@ -492,6 +502,7 @@ class SpectroCharacterization(BaseStage):
             n_modes=params.n_modes,
             wavelengths_m=wavelengths_m,
             wl_design_m=wl_design_m,
+            chromaticity=_physical_mzi_chromaticity(params),
         )
         planet_contrast = _require_scene_float(
             state.scene.planet_contrast,
@@ -1052,6 +1063,7 @@ def _result_u_stack_or_build(
     n_modes: int,
     wavelengths_m: NDArray[np.float64],
     wl_design_m: float,
+    chromaticity: PhysicalMZIChromaticity | None = None,
 ) -> NDArray[np.complex128]:
     raw_stack = getattr(result, "optimal_u_stack", None)
     raw_wavelengths = getattr(result, "optimal_u_stack_wavelengths_m", None)
@@ -1071,6 +1083,7 @@ def _result_u_stack_or_build(
         wavelengths_m=wavelengths_m,
         wl_design_m=wl_design_m,
         dac_bits=None,
+        chromaticity=chromaticity,
     )
 
 

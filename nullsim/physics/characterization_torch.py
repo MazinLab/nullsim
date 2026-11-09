@@ -17,7 +17,7 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import minimize
 
-from nullsim.physics.clements import decompose_clements
+from nullsim.physics.clements import PhysicalMZIChromaticity, decompose_clements
 from nullsim.stages.chip_optimization import _canonicalize_clements_params
 from nullsim.stages.chip_optimization.torch import (
     _clements_unitary_ri,
@@ -80,6 +80,7 @@ def optimize_torch(
     enforce_null_constraint: bool = True,
     n_workers: int = 1,
     compile_objective: bool = False,
+    chromaticity: PhysicalMZIChromaticity | None = None,
 ) -> Any:
     """Drive scipy SLSQP with torch-autograd objective/constraint Jacobians.
 
@@ -121,7 +122,9 @@ def optimize_torch(
         wavelengths_np = np.asarray(wavelengths_m, dtype=np.float64)
         if np.any(~np.isfinite(wavelengths_np)) or np.any(wavelengths_np <= 0.0):
             raise ValueError("wavelengths_m must contain positive finite values.")
-        wl_scales_np = float(wl_design_m) / wavelengths_np
+        wl_scales_np, wl_kappas_np = _chromatic_factors_np(
+            wavelengths_np, float(wl_design_m), chromaticity
+        )
         star_fields_bb = [
             np.atleast_2d(np.asarray(field, dtype=np.complex128))
             for field in stellar_fields_per_wl or ()
@@ -173,6 +176,7 @@ def optimize_torch(
             )
         ).to(torch.float64)
         wl_scales_t = torch.from_numpy(wl_scales_np).to(torch.float64)
+        wl_kappas_t = _optional_tensor(wl_kappas_np, torch)
     else:
         star_r_wl_t = []
         star_i_wl_t = []
@@ -183,6 +187,7 @@ def optimize_torch(
         stellar_weights_t = torch.empty((0,), dtype=torch.float64)
         planet_weights_t = torch.empty((0,), dtype=torch.float64)
         wl_scales_t = torch.empty((0,), dtype=torch.float64)
+        wl_kappas_t = None
 
     selection_args = (
         selection_wavelengths_m,
@@ -271,9 +276,13 @@ def optimize_torch(
                 name="selection_planet_weights_per_wl",
             )
         ).to(torch.float64)
+        selection_scales_np, selection_kappas_np = _chromatic_factors_np(
+            selection_wavelengths_np, float(wl_design_m), chromaticity
+        )
         selection_wl_scales_t = torch.from_numpy(
-            (float(wl_design_m) / selection_wavelengths_np).astype(np.float64),
+            selection_scales_np.astype(np.float64),
         ).to(torch.float64)
+        selection_wl_kappas_t = _optional_tensor(selection_kappas_np, torch)
     else:
         selection_star_r_wl_t = []
         selection_star_i_wl_t = []
@@ -284,6 +293,7 @@ def optimize_torch(
         selection_stellar_weights_t = torch.empty((0,), dtype=torch.float64)
         selection_planet_weights_t = torch.empty((0,), dtype=torch.float64)
         selection_wl_scales_t = torch.empty((0,), dtype=torch.float64)
+        selection_wl_kappas_t = None
     tracker_active = (
         tracker_observability_weight > 0.0
         or tracker_observability_crlb_weight > 0.0
@@ -349,6 +359,7 @@ def optimize_torch(
                 n_modes,
                 wl_scales_t,
                 torch_mod=torch,
+                kappa_t=wl_kappas_t,
             )
             t_planet = _t_weighted_throughput_stack(
                 u_r_wl,
@@ -444,6 +455,7 @@ def optimize_torch(
                 n_modes,
                 wl_scales_t,
                 torch_mod=torch,
+                kappa_t=wl_kappas_t,
             )
             null = _t_weighted_throughput_stack(
                 u_r_wl,
@@ -708,6 +720,7 @@ def optimize_torch(
                     n_modes,
                     selection_wl_scales_t,
                     torch_mod=torch,
+                    kappa_t=selection_wl_kappas_t,
                 )
                 t_planet = _t_weighted_throughput_stack(
                     u_r_wl,
@@ -733,6 +746,7 @@ def optimize_torch(
                     n_modes,
                     wl_scales_t,
                     torch_mod=torch,
+                    kappa_t=wl_kappas_t,
                 )
                 t_planet = _t_weighted_throughput_stack(
                     u_r_wl,
@@ -1074,6 +1088,7 @@ def optimize_torch(
         stack_wavelengths,
         wl_design_m=wl_design_m,
         torch_mod=torch,
+        chromaticity=chromaticity,
     )
 
     return result_cls(
@@ -1104,14 +1119,46 @@ def _native_clements_unitary_stack_ri(
     wl_scales_t: Any,
     *,
     torch_mod: Any,
+    kappa_t: Any | None = None,
 ) -> tuple[Any, Any]:
-    """Build native torch Clements unitaries after chromatic phase scaling."""
+    """Build native torch Clements unitaries after chromatic phase scaling.
+
+    ``kappa_t`` selects the balanced-MZI cell model, whose internal phase
+    also scales by ``wl_scales_t``.
+    """
 
     n_mzi = n_modes * (n_modes - 1) // 2
     batch = params_t.unsqueeze(0).repeat(int(wl_scales_t.numel()), 1).clone()
     batch[:, n_mzi : 2 * n_mzi] *= wl_scales_t.unsqueeze(1)
     batch[:, 2 * n_mzi : 2 * n_mzi + n_modes] *= wl_scales_t.unsqueeze(1)
-    return _clements_unitary_ri_batched(batch, n_modes, torch_mod=torch_mod)
+    return _clements_unitary_ri_batched(
+        batch,
+        n_modes,
+        torch_mod=torch_mod,
+        delta_scale=wl_scales_t if kappa_t is not None else None,
+        kappa=kappa_t,
+    )
+
+
+def _chromatic_factors_np(
+    wavelengths_m: NDArray[np.float64],
+    wl_design_m: float,
+    chromaticity: PhysicalMZIChromaticity | None,
+) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]:
+    """Return per-wavelength ``(phase_scale, coupler_kappa or None)``."""
+
+    if chromaticity is None:
+        return wl_design_m / wavelengths_m, None
+    return (
+        chromaticity.phase_scale(wavelengths_m, wl_design_m),
+        chromaticity.coupler_kappa(wavelengths_m, wl_design_m),
+    )
+
+
+def _optional_tensor(values: NDArray[np.float64] | None, torch_mod: Any) -> Any | None:
+    if values is None:
+        return None
+    return torch_mod.from_numpy(np.ascontiguousarray(values, dtype=np.float64))
 
 
 def _native_unitary_numpy(
@@ -1135,9 +1182,12 @@ def _native_u_stack_numpy(
     *,
     wl_design_m: float | None,
     torch_mod: Any,
+    chromaticity: PhysicalMZIChromaticity | None = None,
 ) -> NDArray[np.complex128]:
     design_m = float(wl_design_m) if wl_design_m is not None else float(wavelengths_m[0])
-    scales = design_m / np.asarray(wavelengths_m, dtype=np.float64)
+    scales, kappas = _chromatic_factors_np(
+        np.asarray(wavelengths_m, dtype=np.float64), design_m, chromaticity
+    )
     with torch_mod.no_grad():
         p_t = torch_mod.from_numpy(np.asarray(params, dtype=np.float64)).to(
             torch_mod.float64
@@ -1148,6 +1198,7 @@ def _native_u_stack_numpy(
             n_modes,
             s_t,
             torch_mod=torch_mod,
+            kappa_t=_optional_tensor(kappas, torch_mod),
         )
     return (u_r.numpy() + 1j * u_i.numpy()).transpose(1, 2, 0).astype(
         np.complex128,

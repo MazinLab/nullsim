@@ -69,7 +69,11 @@ import numpy as np
 from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict, Field as PydanticField, model_validator
 
-from nullsim.physics.clements import ClementsDecomposition, reconstruct_clements
+from nullsim.physics.clements import (
+    ClementsDecomposition,
+    reconstruct_clements,
+    reconstruct_clements_physical_mzi,
+)
 from nullsim.pipeline import (
     BaseStage,
     SimulationState,
@@ -79,6 +83,7 @@ from nullsim.pipeline import (
 from nullsim.stages._utils import unique_component_name
 from nullsim.stages.chip_optimization import (
     _chip_chromaticity_metadata,
+    _coupler_kappa_numpy,
     _phase_scale_factors_numpy,
     _theta_offsets_numpy,
     _validate_chip_chromaticity_params,
@@ -131,9 +136,13 @@ class KernelMZIMesh(BaseStage):
         dac_bits: int | None = None
         insertion_loss_db: float = PydanticField(default=-2.0, le=0.0)
         deployment_mode: Literal["shared", "per_pol_arm"] = "shared"
-        chip_chromaticity_model: Literal["legacy", "parametric"] = "legacy"
+        chip_chromaticity_model: Literal[
+            "legacy", "parametric", "physical_mzi"
+        ] = "legacy"
         theta_chromaticity_slope_rad_per_frac: float = 0.0
         theta_chromaticity_quadratic_rad_per_frac2: float = 0.0
+        coupler_kappa_slope_rad_per_frac: float = 0.0
+        coupler_kappa_quadratic_rad_per_frac2: float = 0.0
         phase_chromaticity_model: Literal[
             "legacy_inverse_lambda",
             "fixed_opd_neff",
@@ -644,7 +653,10 @@ def _build_unitary_stack(
 
     Returns an array of shape ``(n_modes, n_modes, n_wavelength_bins)``.
     Per notes file §4: ``phi`` and ``alpha`` rescale by
-    ``wl_design / wl_target``; ``theta`` is left alone.
+    ``wl_design / wl_target``; ``theta`` is left alone, except under
+    ``chip_chromaticity_model='physical_mzi'``, where each cell is a
+    balanced MZI whose internal phase scales too and whose couplers
+    disperse (``physics.clements.reconstruct_clements_physical_mzi``).
 
     When ``rescale_per_wavelength=False`` (consumer of torch
     backend output, whose canonical params from
@@ -667,7 +679,22 @@ def _build_unitary_stack(
         chromaticity_params=chromaticity_params,
         apply_chromaticity=rescale_per_wavelength,
     )
+    kappas = _coupler_kappa_numpy(
+        wavelength_grid_um=wavelength_grid_um,
+        wl_design_um=wl_design_um,
+        chromaticity_params=chromaticity_params,
+        apply_chromaticity=rescale_per_wavelength,
+    )
     stack = np.empty((n_modes, n_modes, n_wl), dtype=np.complex128)
+    if kappas is not None:
+        design = ClementsDecomposition(
+            theta=theta, phi=phi, alpha=alpha, order=order, n_modes=n_modes
+        )
+        for k, scale in enumerate(phase_scales):
+            stack[:, :, k] = reconstruct_clements_physical_mzi(
+                design, phase_scale=float(scale), kappa_rad=float(kappas[k])
+            )
+        return stack
     for k, scale in enumerate(phase_scales):
         decomp = ClementsDecomposition(
             theta=theta + theta_offsets[k],

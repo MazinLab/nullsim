@@ -16,8 +16,10 @@ from scipy.optimize import minimize
 
 from nullsim.physics.clements import (
     ClementsDecomposition,
+    PhysicalMZIChromaticity,
     decompose_clements,
     reconstruct_clements,
+    reconstruct_clements_physical_mzi,
 )
 from nullsim.physics.fringe_observability import intensity_response_matrix
 from nullsim.physics.realized_null import (
@@ -93,8 +95,13 @@ def build_unitary_stack_from_params(
     wavelengths_m: Sequence[float],
     wl_design_m: float,
     dac_bits: int | None = None,
+    chromaticity: PhysicalMZIChromaticity | None = None,
 ) -> NDArray[np.complex128]:
-    """Build ``(n_modes, n_modes, n_wl)`` with KILO phase rescaling."""
+    """Build ``(n_modes, n_modes, n_wl)`` with KILO phase rescaling.
+
+    ``chromaticity`` switches to the balanced-MZI cell model
+    (``physics.clements.reconstruct_clements_physical_mzi``).
+    """
 
     raw = np.asarray(params, dtype=np.float64)
     if dac_bits is not None:
@@ -104,6 +111,12 @@ def build_unitary_stack_from_params(
 
     wavelengths = np.asarray(wavelengths_m, dtype=np.float64)
     stack = np.empty((n_modes, n_modes, wavelengths.size), dtype=np.complex128)
+    if chromaticity is not None:
+        for index, (scale, kappa) in enumerate(
+            zip(*_chromatic_factors(wavelengths, wl_design_m, chromaticity), strict=True)
+        ):
+            stack[:, :, index] = _unitary_at_scale(raw, n_modes, scale, kappa)
+        return stack
     for index, wavelength_m in enumerate(wavelengths):
         scale = float(wl_design_m) / float(wavelength_m)
         decomp = ClementsDecomposition(
@@ -379,6 +392,7 @@ def optimize_characterization(
     enforce_null_constraint: bool = True,
     n_workers: int = 1,
     compile_objective: bool = False,
+    chromaticity: PhysicalMZIChromaticity | None = None,
 ) -> CharacterizationResult:
     """Optimize a known-position spectro-port chip solution.
 
@@ -406,6 +420,9 @@ def optimize_characterization(
     bright-port piston-sensing subspace usable while retuning the deployed mesh;
     it may use either supplied initial params or fresh random starts. The exact
     row-copying implementation is retained only for the scipy fallback path.
+
+    ``chromaticity`` evaluates every off-design wavelength with the
+    balanced-MZI cell model; ``None`` keeps the legacy achromatic splitter.
     """
 
     if null_floor <= 0.0:
@@ -523,6 +540,7 @@ def optimize_characterization(
                 tracker_observability_crlb_constraint_nm
             ),
             tracker_observability_eps=tracker_observability_eps,
+            chromaticity=chromaticity,
         )
 
     if use_torch:
@@ -577,6 +595,7 @@ def optimize_characterization(
             enforce_null_constraint=enforce_null_constraint,
             n_workers=n_workers,
             compile_objective=compile_objective,
+            chromaticity=chromaticity,
         )
     star_fields = np.atleast_2d(np.asarray(stellar_field, dtype=np.complex128))
     planet_fields = np.atleast_2d(np.asarray(planet_field, dtype=np.complex128))
@@ -587,7 +606,9 @@ def optimize_characterization(
 
     if broadband_mode:
         wavelengths = np.asarray(wavelengths_m, dtype=np.float64)
-        wl_scales = float(wl_design_m) / wavelengths
+        wl_scales, wl_kappas = _chromatic_factors(
+            wavelengths, wl_design_m, chromaticity
+        )
         star_fields_bb = [
             np.atleast_2d(np.asarray(field, dtype=np.complex128))
             for field in stellar_fields_per_wl or ()
@@ -624,7 +645,7 @@ def optimize_characterization(
                 x, n_modes, planet_fields_bb, star_fields_bb, wl_scales,
                 spectro_idx, bright_idx, total_planet_bb, total_stellar_bb,
                 throughput_weight, bright_weight, snr_proxy_weight, null_floor,
-                planet_weights, stellar_weights,
+                planet_weights, stellar_weights, wl_kappas,
             )
             return base + _tracker_observability_penalty_numpy(
                 x,
@@ -649,7 +670,7 @@ def optimize_characterization(
         def constraint(x: NDArray[np.float64]) -> float:
             return _null_constraint_broadband(
                 x, n_modes, star_fields_bb, wl_scales, spectro_idx,
-                total_stellar_bb, stellar_weights, null_floor,
+                total_stellar_bb, stellar_weights, null_floor, wl_kappas,
             )
 
     else:
@@ -708,7 +729,9 @@ def optimize_characterization(
             or np.any(selection_wavelengths <= 0.0)
         ):
             raise ValueError("selection_wavelengths_m must be a positive 1-D array.")
-        selection_wl_scales = float(wl_design_m) / selection_wavelengths
+        selection_wl_scales, selection_wl_kappas = _chromatic_factors(
+            selection_wavelengths, wl_design_m, chromaticity
+        )
         selection_star_fields = [
             np.atleast_2d(np.asarray(field, dtype=np.complex128))
             for field in selection_stellar_fields_per_wl or ()
@@ -753,6 +776,7 @@ def optimize_characterization(
         )
     else:
         selection_wl_scales = np.empty(0, dtype=np.float64)
+        selection_wl_kappas = None
         selection_star_fields = []
         selection_planet_fields = []
         selection_total_stellar = np.empty(0, dtype=np.float64)
@@ -769,6 +793,7 @@ def optimize_characterization(
             planet_fields_per_wl=selection_planet_fields,
             stellar_fields_per_wl=selection_star_fields,
             wl_scales=selection_wl_scales,
+            wl_kappas=selection_wl_kappas,
             spectro_idx=spectro_idx,
             total_planet_per_wl=selection_total_planet,
             total_stellar_per_wl=selection_total_stellar,
@@ -962,6 +987,7 @@ def _optimize_preserving_bright_rows(
     tracker_observability_crlb_target_nm: float,
     tracker_observability_crlb_constraint_nm: float | None,
     tracker_observability_eps: float,
+    chromaticity: PhysicalMZIChromaticity | None = None,
 ) -> CharacterizationResult:
     if spectro_idx.size != 1:
         raise ValueError("preserve_bright_rows currently supports one spectro port.")
@@ -997,6 +1023,7 @@ def _optimize_preserving_bright_rows(
             wavelengths_m=wavelengths,
             wl_design_m=float(wl_design_m),
             dac_bits=None,
+            chromaticity=chromaticity,
         )
         null_rows_per_wl = [stack0[null_idx, :, i] for i in range(wavelengths.size)]
         star_fields_bb = [
@@ -1193,6 +1220,7 @@ def _optimize_preserving_bright_rows(
         wavelengths_m=stack_wavelengths,
         wl_design_m=stack_design_m,
         dac_bits=None,
+        chromaticity=chromaticity,
     )
     if broadband_mode:
         constraint_wavelengths = wavelengths
@@ -1216,6 +1244,7 @@ def _optimize_preserving_bright_rows(
         wavelengths_m=constraint_wavelengths,
         wl_design_m=stack_design_m,
         dac_bits=None,
+        chromaticity=chromaticity,
     )
     deployed_leak = stack_port_power_fraction(
         constraint_stack,
@@ -1393,13 +1422,15 @@ def _throughput_objective_broadband(
     null_floor: float,
     planet_weights: NDArray[np.float64],
     stellar_weights: NDArray[np.float64],
+    wl_kappas: NDArray[np.float64] | None = None,
 ) -> float:
     total = 0.0
     weighted_planet = 0.0
     weighted_leak = 0.0
     for index, scale in enumerate(wl_scales):
-        scaled = _apply_wavelength_scale(params, n_modes, float(scale))
-        unitary = build_unitary_from_params(scaled, n_modes)
+        unitary = _unitary_at_scale(
+            params, n_modes, scale, None if wl_kappas is None else wl_kappas[index]
+        )
         planet_throughput = _throughput(
             unitary, planet_fields_per_wl[index], spectro_idx,
             total_planet_per_wl[index],
@@ -1469,12 +1500,14 @@ def _weighted_science_metrics_broadband(
     total_stellar_per_wl: NDArray[np.float64],
     planet_weights: NDArray[np.float64],
     stellar_weights: NDArray[np.float64],
+    wl_kappas: NDArray[np.float64] | None = None,
 ) -> tuple[float, float]:
     weighted_planet = 0.0
     weighted_leak = 0.0
     for index, scale in enumerate(wl_scales):
-        scaled = _apply_wavelength_scale(params, n_modes, float(scale))
-        unitary = build_unitary_from_params(scaled, n_modes)
+        unitary = _unitary_at_scale(
+            params, n_modes, scale, None if wl_kappas is None else wl_kappas[index]
+        )
         weighted_planet += float(planet_weights[index]) * _throughput(
             unitary,
             planet_fields_per_wl[index],
@@ -1499,11 +1532,13 @@ def _null_constraint_broadband(
     total_stellar_per_wl: NDArray[np.float64],
     stellar_weights: NDArray[np.float64],
     threshold: float,
+    wl_kappas: NDArray[np.float64] | None = None,
 ) -> float:
     mean_null = 0.0
     for index, scale in enumerate(wl_scales):
-        scaled = _apply_wavelength_scale(params, n_modes, float(scale))
-        unitary = build_unitary_from_params(scaled, n_modes)
+        unitary = _unitary_at_scale(
+            params, n_modes, scale, None if wl_kappas is None else wl_kappas[index]
+        )
         mean_null += float(stellar_weights[index]) * _null_depth(
             unitary, stellar_fields_per_wl[index], spectro_idx,
             total_stellar_per_wl[index],
@@ -1768,6 +1803,47 @@ def _clements_order(n_modes: int) -> list[tuple[int, int]]:
         for column_index in range(n_modes - 1)
         for lower_row in range(n_modes - 1, column_index, -1)
     ]
+
+
+def _chromatic_factors(
+    wavelengths: NDArray[np.float64],
+    wl_design_m: float,
+    chromaticity: PhysicalMZIChromaticity | None,
+) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]:
+    """Return per-wavelength ``(phase_scale, coupler_kappa or None)``."""
+
+    if chromaticity is None:
+        return float(wl_design_m) / wavelengths, None
+    return (
+        chromaticity.phase_scale(wavelengths, wl_design_m),
+        chromaticity.coupler_kappa(wavelengths, wl_design_m),
+    )
+
+
+def _unitary_at_scale(
+    params: NDArray[np.float64],
+    n_modes: int,
+    scale: float,
+    kappa: float | None,
+) -> NDArray[np.complex128]:
+    """Mesh unitary at one wavelength; ``kappa`` selects the balanced-MZI model."""
+
+    if kappa is None:
+        return build_unitary_from_params(
+            _apply_wavelength_scale(params, n_modes, float(scale)), n_modes
+        )
+    theta, phi, alpha = _split_params(np.asarray(params, dtype=np.float64), n_modes)
+    return reconstruct_clements_physical_mzi(
+        ClementsDecomposition(
+            theta=theta,
+            phi=phi,
+            alpha=alpha,
+            order=_clements_order(n_modes),
+            n_modes=n_modes,
+        ),
+        phase_scale=float(scale),
+        kappa_rad=float(kappa),
+    )
 
 
 def _apply_wavelength_scale(

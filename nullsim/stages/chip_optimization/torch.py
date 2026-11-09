@@ -42,6 +42,7 @@ from nullsim.stages.chip_optimization import (
     ChipOptimizationParams,
     _canonicalize_clements_params,
     _chip_chromaticity_metadata,
+    _coupler_kappa_numpy,
     _dark_indices,
     _delay_state_current_transport_scale_from_state,
     _delay_state_fields_from_state,
@@ -217,12 +218,21 @@ def _clements_unitary_ri_batched(
     n_modes: int,
     *,
     torch_mod: Any,
+    delta_scale: Any | None = None,
+    kappa: Any | None = None,
 ) -> tuple[Any, Any]:
     """Build a batch of Clements unitaries as real/imag tensors.
 
     ``params_t`` has shape ``(batch, 2*n_mzi + n_modes)``. The Clements
     column loop is still explicit, but every active MZI in every batch element
     is updated by one broadcasted tensor operation.
+
+    With ``kappa`` (shape ``(batch,)``) each cell is the balanced MZI of
+    ``physics.clements.balanced_mzi_transfer``: the native core
+    ``[[sin t, cos t], [cos t, -sin t]]`` is ``M(delta = 2 t, pi/4)``, so the
+    internal phase is ``2 theta * delta_scale`` and the couplers
+    sit at ``kappa``. ``params_t`` then holds design theta and already-scaled
+    phi/alpha.
     """
 
     if params_t.dim() != 2:
@@ -253,6 +263,13 @@ def _clements_unitary_ri_batched(
         dtype=dtype,
     )
 
+    if kappa is not None:
+        # Internal half-phase delta/2 = theta * s, on the branch of the stored
+        # (unwrapped) theta, as phi is.
+        half_internal = delta_scale.unsqueeze(1) * thetas
+        bar_leak = torch_mod.cos(2.0 * kappa).view(-1, 1, 1)
+        cross_amp = torch_mod.sin(2.0 * kappa).view(-1, 1, 1)
+
     idx = 0
     for col in range(n_modes):
         start_row = col % 2
@@ -262,19 +279,33 @@ def _clements_unitary_ri_batched(
 
         theta = thetas[:, idx : idx + n_active]
         phi = phis[:, idx : idx + n_active]
-        idx += n_active
-
-        ct = torch_mod.cos(theta).unsqueeze(2)
-        st = torch_mod.sin(theta).unsqueeze(2)
         cp = torch_mod.cos(phi).unsqueeze(2)
         sp = torch_mod.sin(phi).unsqueeze(2)
 
-        t00_r = cp * st
-        t00_i = sp * st
-        t01_r = ct
-        t10_r = cp * ct
-        t10_i = sp * ct
-        t11_r = -st
+        t11_i = None
+        if kappa is None:
+            ct = torch_mod.cos(theta).unsqueeze(2)
+            st = torch_mod.sin(theta).unsqueeze(2)
+            t00_r = cp * st
+            t00_i = sp * st
+            t01_r = ct
+            t10_r = cp * ct
+            t10_i = sp * ct
+            t11_r = -st
+        else:
+            half = half_internal[:, idx : idx + n_active]
+            sh = torch_mod.sin(half).unsqueeze(2)
+            imag_bar = -bar_leak * torch_mod.cos(half).unsqueeze(2)
+            cross = cross_amp * torch_mod.cos(half).unsqueeze(2)
+            # M(delta, kappa) @ diag(exp(i phi), 1)
+            t00_r = sh * cp - imag_bar * sp
+            t00_i = sh * sp + imag_bar * cp
+            t01_r = cross
+            t10_r = cross * cp
+            t10_i = cross * sp
+            t11_r = -sh
+            t11_i = imag_bar
+        idx += n_active
 
         end_row = start_row + 2 * n_active
         rows_r = u_r[:, start_row:end_row, :].view(
@@ -298,6 +329,9 @@ def _clements_unitary_ri_batched(
         ni0 = t00_r * i0 + t00_i * r0 + t01_r * i1
         nr1 = t10_r * r0 - t10_i * i0 + t11_r * r1
         ni1 = t10_r * i0 + t10_i * r0 + t11_r * i1
+        if t11_i is not None:
+            nr1 = nr1 - t11_i * i1
+            ni1 = ni1 + t11_i * r1
 
         new_r = torch_mod.stack([nr0, nr1], dim=2).reshape(
             batch_size,
@@ -324,6 +358,39 @@ def _clements_unitary_ri_batched(
     new_u_r = cp_d * u_r - sp_d * u_i
     new_u_i = cp_d * u_i + sp_d * u_r
     return new_u_r, new_u_i
+
+
+def _chromatic_clements_unitary_ri_batched(
+    params_t: Any,
+    n_modes: int,
+    *,
+    phase_scales_t: Any,
+    theta_offsets_t: Any,
+    kappa_t: Any | None,
+    torch_mod: Any,
+) -> tuple[Any, Any]:
+    """Build ``U(lambda)`` for each wavelength from one design param vector.
+
+    phi and alpha scale by ``phase_scales_t``; theta takes the parametric
+    ``theta_offsets_t``; ``kappa_t`` (``physical_mzi`` only, else ``None``)
+    switches every cell to the balanced-MZI model, whose internal phase
+    also scales by ``phase_scales_t``.
+    """
+
+    n_mzi = n_modes * (n_modes - 1) // 2
+    scaled = params_t.unsqueeze(0).expand(int(phase_scales_t.shape[0]), -1).clone()
+    scaled[:, :n_mzi] = scaled[:, :n_mzi] + theta_offsets_t[:, None]
+    scaled[:, n_mzi : 2 * n_mzi] = scaled[:, n_mzi : 2 * n_mzi] * phase_scales_t[:, None]
+    scaled[:, 2 * n_mzi : 2 * n_mzi + n_modes] = (
+        scaled[:, 2 * n_mzi : 2 * n_mzi + n_modes] * phase_scales_t[:, None]
+    )
+    return _clements_unitary_ri_batched(
+        scaled,
+        n_modes,
+        torch_mod=torch_mod,
+        delta_scale=phase_scales_t if kappa_t is not None else None,
+        kappa=kappa_t,
+    )
 
 
 @register_stage
@@ -517,6 +584,15 @@ class ChipOptimizationTorch(BaseStage):
             )
         ).to(device)
         theta_offsets_t = torch_mod.from_numpy(theta_offsets_np).to(device)
+        kappas_np = _coupler_kappa_numpy(
+            wavelength_grid_um=wavelength_grid_um,
+            wl_design_um=params.wl_design_um,
+            chromaticity_params=params,
+            apply_chromaticity=True,
+        )
+        kappas_t = (
+            None if kappas_np is None else torch_mod.from_numpy(kappas_np).to(device)
+        )
         idx_null_t = torch_mod.from_numpy(
             np.ascontiguousarray(null_idx),
         ).to(device)
@@ -1011,18 +1087,12 @@ class ChipOptimizationTorch(BaseStage):
             # objective (single-wavelength); broadband_refine basins then
             # drifted toward narrow-band null-only solutions that lost
             # the kernel-null r^6 throughput rolloff at the band edges.
-            scaled = params_t.unsqueeze(0).expand(n_wl, -1).clone()
-            scaled[:, :n_mzi] = scaled[:, :n_mzi] + theta_offsets_t[:, None]
-            scaled[:, n_mzi : 2 * n_mzi] = (
-                scaled[:, n_mzi : 2 * n_mzi] * phase_scales_t[:, None]
-            )
-            scaled[:, 2 * n_mzi : 2 * n_mzi + params.n_modes] = (
-                scaled[:, 2 * n_mzi : 2 * n_mzi + params.n_modes]
-                * phase_scales_t[:, None]
-            )
-            u_r, u_i = _clements_unitary_ri_batched(
-                scaled,
+            u_r, u_i = _chromatic_clements_unitary_ri_batched(
+                params_t,
                 params.n_modes,
+                phase_scales_t=phase_scales_t,
+                theta_offsets_t=theta_offsets_t,
+                kappa_t=kappas_t,
                 torch_mod=torch_mod,
             )
             out_r = torch_mod.einsum(
@@ -1352,18 +1422,12 @@ class ChipOptimizationTorch(BaseStage):
                 return np.empty(0, dtype=np.float64)
             with torch_mod.no_grad():
                 p_t = torch_mod.from_numpy(np.asarray(x, dtype=np.float64)).to(device)
-                scaled = p_t.unsqueeze(0).expand(n_wl, -1).clone()
-                scaled[:, :n_mzi] = scaled[:, :n_mzi] + theta_offsets_t[:, None]
-                scaled[:, n_mzi : 2 * n_mzi] = (
-                    scaled[:, n_mzi : 2 * n_mzi] * phase_scales_t[:, None]
-                )
-                scaled[:, 2 * n_mzi : 2 * n_mzi + params.n_modes] = (
-                    scaled[:, 2 * n_mzi : 2 * n_mzi + params.n_modes]
-                    * phase_scales_t[:, None]
-                )
-                u_r_eval, u_i_eval = _clements_unitary_ri_batched(
-                    scaled,
+                u_r_eval, u_i_eval = _chromatic_clements_unitary_ri_batched(
+                    p_t,
                     params.n_modes,
+                    phase_scales_t=phase_scales_t,
+                    theta_offsets_t=theta_offsets_t,
+                    kappa_t=kappas_t,
                     torch_mod=torch_mod,
                 )
                 singular_t = _tracker_per_state_singular_values_torch(
@@ -2214,18 +2278,12 @@ class ChipOptimizationTorch(BaseStage):
                 p_t = torch_mod.from_numpy(
                     np.asarray(optimal_params, dtype=np.float64),
                 ).to(device)
-                scaled = p_t.unsqueeze(0).expand(n_wl, -1).clone()
-                scaled[:, :n_mzi] = scaled[:, :n_mzi] + theta_offsets_t[:, None]
-                scaled[:, n_mzi : 2 * n_mzi] = (
-                    scaled[:, n_mzi : 2 * n_mzi] * phase_scales_t[:, None]
-                )
-                scaled[:, 2 * n_mzi : 2 * n_mzi + params.n_modes] = (
-                    scaled[:, 2 * n_mzi : 2 * n_mzi + params.n_modes]
-                    * phase_scales_t[:, None]
-                )
-                u_r_opt, u_i_opt = _clements_unitary_ri_batched(
-                    scaled,
+                u_r_opt, u_i_opt = _chromatic_clements_unitary_ri_batched(
+                    p_t,
                     params.n_modes,
+                    phase_scales_t=phase_scales_t,
+                    theta_offsets_t=theta_offsets_t,
+                    kappa_t=kappas_t,
                     torch_mod=torch_mod,
                 )
                 u_r_opt_diag = u_r_opt
@@ -2488,21 +2546,25 @@ class ChipOptimizationTorch(BaseStage):
             chromaticity_params=params,
             apply_chromaticity=True,
         )
-        scaled_full = np.repeat(
-            optimal_params[np.newaxis, :],
-            n_wl_full,
-            axis=0,
-        )
-        scaled_full[:, :n_mzi] += full_theta_offsets[:, np.newaxis]
-        scaled_full[:, n_mzi : 2 * n_mzi] *= full_phase_scales[:, np.newaxis]
-        scaled_full[:, 2 * n_mzi : 2 * n_mzi + params.n_modes] *= (
-            full_phase_scales[:, np.newaxis]
+        full_kappas = _coupler_kappa_numpy(
+            wavelength_grid_um=full_wavelength_grid_um,
+            wl_design_um=params.wl_design_um,
+            chromaticity_params=params,
+            apply_chromaticity=True,
         )
         with torch_mod.no_grad():
-            scaled_t = torch_mod.from_numpy(scaled_full).to(device)
-            u_r_full, u_i_full = _clements_unitary_ri_batched(
-                scaled_t,
+            u_r_full, u_i_full = _chromatic_clements_unitary_ri_batched(
+                torch_mod.from_numpy(
+                    np.asarray(optimal_params, dtype=np.float64)
+                ).to(device),
                 params.n_modes,
+                phase_scales_t=torch_mod.from_numpy(full_phase_scales).to(device),
+                theta_offsets_t=torch_mod.from_numpy(full_theta_offsets).to(device),
+                kappa_t=(
+                    None
+                    if full_kappas is None
+                    else torch_mod.from_numpy(full_kappas).to(device)
+                ),
                 torch_mod=torch_mod,
             )
             u_stack = (
@@ -2736,6 +2798,7 @@ __all__ = [
     "ChipOptimizationTorch",
     "_clements_unitary_ri",
     "_clements_unitary_ri_batched",
+    "_chromatic_clements_unitary_ri_batched",
     "_amplitude_mismatch_fractions_torch",
     "_amplitude_mismatch_loss_torch",
     "_amplitude_observability_loss_torch",

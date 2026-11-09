@@ -1302,3 +1302,61 @@ def test_spectro_combines_arm_leaks_instead_of_averaging_arm_fields(
     )
     # No shared chip nulls both arms: (1 - 0.8)^2 / (2 (1 + 0.8^2)) = 0.0122 each.
     assert np.all(expected > 0.01)
+
+
+def test_spectro_physical_mzi_null_is_chromatic_mesh_on_static_factor_field(
+    tmp_path: Path,
+) -> None:
+    """physical_mzi composes with the static fiber factors: the reported null is
+    |U_phys(l) diag(f(l)) a|^2 with U_phys rebuilt independently from the
+    published params by the balanced-MZI primitive."""
+
+    from nullsim.physics.clements import (
+        ClementsDecomposition,
+        reconstruct_clements,
+        reconstruct_clements_physical_mzi,
+    )
+
+    slope = 0.5
+    factors = np.ones((1, 3, 2), dtype=np.complex128)
+    factors[0, :, 1] = np.exp(1j * np.array([-0.3, 0.0, 0.4]))
+    state = _with_sensitivity(
+        _state(), static_field_factors=factors, unitary_arm_weights=np.ones(1),
+    )
+    payload = _spectro_stage(
+        tmp_path,
+        backend="scipy",
+        chip_chromaticity_model="physical_mzi",
+        coupler_kappa_slope_rad_per_frac=slope,
+    ).apply(state).results.components["characterization.spectro"]
+
+    theta, phi, alpha = (np.asarray(v) for v in np.split(payload["optimal_chip_params"], [1, 2]))
+    decomp = ClementsDecomposition(
+        theta=theta, phi=phi, alpha=alpha, order=[(0, 1)], n_modes=2
+    )
+    wavelengths = np.asarray(payload["wavelengths_m"])
+    wl_design = float(payload["band_lambda_m"])
+    field = factors[0].T  # (n_modes, n_wl), unit base amplitudes
+
+    def null(unitaries: list[np.ndarray]) -> np.ndarray:
+        out = np.stack([u @ field[:, k] for k, u in enumerate(unitaries)], axis=1)
+        return np.abs(out[1]) ** 2 / np.sum(np.abs(field) ** 2, axis=0)
+
+    physical = null([
+        reconstruct_clements_physical_mzi(
+            decomp,
+            phase_scale=wl_design / wl,
+            kappa_rad=np.pi / 4 + slope * (wl / wl_design - 1.0),
+        )
+        for wl in wavelengths
+    ])
+    np.testing.assert_allclose(
+        payload["spectro_on_axis_null_depth_per_wavelength"], physical, rtol=1e-9, atol=1e-15,
+    )
+    legacy = null([
+        reconstruct_clements(replace(
+            decomp, phi=phi * wl_design / wl, alpha=alpha * wl_design / wl,
+        ))
+        for wl in wavelengths
+    ])
+    assert np.max(np.abs(physical - legacy)) > 1e-4  # the model is in play
