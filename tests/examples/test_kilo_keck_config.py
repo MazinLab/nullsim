@@ -75,10 +75,11 @@ def test_kilo_keck_6_drops_pre_sensitivity_observability_stage() -> None:
     raw_config = tomllib.loads(KILO_KECK_6_CONFIG_PATH.read_text(encoding="utf-8"))
     raw_stage_ids = [stage["id"] for stage in raw_config["pipeline"]["stages"]]
 
-    # 6 inherited-stage overrides plus the dual-pol chain (hwp, pbs,
-    # pm_fiber_jones), the chip deployment_mode override, and the
+    # 7 inherited-stage overrides (the fringe_tracking one carries the fiber
+    # phase noise of the 2026-11 paper baseline) plus the dual-pol chain (hwp,
+    # pbs, pm_fiber_jones), the chip deployment_mode override, and the
     # background n_polarizations override.
-    assert len(raw_stage_ids) == 11
+    assert len(raw_stage_ids) == 12
     assert "fringe_observability_pre_sensitivity" not in raw_stage_ids
 
     resolved_config = load_config(str(KILO_KECK_6_CONFIG_PATH))
