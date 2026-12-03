@@ -2171,3 +2171,40 @@ def test_torch_grouped_awg_with_delay_states_and_separate_pbs_arms(
     )
     assert payload["delay_state_n_azimuths"] == 3
     assert np.all(np.isfinite(payload["optimal_u_stack"]))
+
+
+def test_torch_joint_observability_aligns_dual_pol_rows(tmp_path: Path) -> None:
+    """Joint phase+amplitude observability keeps polarization arms aligned."""
+
+    if not _torch_available():
+        pytest.skip("torch unavailable")
+
+    from nullsim.stages.chip_optimization.torch import ChipOptimizationTorch
+
+    base = _broadband_kernel_state()
+    amp = np.asarray(base.field.amplitudes, dtype=np.complex128)
+    dual_amp = np.concatenate([amp, amp * np.exp(0.15j)], axis=2)
+    state = replace(base, field=replace(base.field, amplitudes=dual_amp))
+    stage = ChipOptimizationTorch(
+        {
+            "n_modes": 4,
+            "n_bright_ports": 2,
+            "n_dark_ports": 2,
+            "wl_design_um": 1.25,
+            "max_iter": 2,
+            "n_restarts": 1,
+            "single_lambda_bootstrap": False,
+            "joint_observability_weight": 0.05,
+            "joint_observability_crlb_weight": 0.01,
+            "joint_observability_port_set": "bright_dark",
+            "joint_observability_n_spectral_channels": 2,
+        },
+        _context(tmp_path, instance_id="chip_opt_dual_pol_joint"),
+    )
+    out = stage.apply(state)
+    payload = next(
+        p for k, p in out.results.components.items() if k.startswith("chip_optimization")
+    )
+    assert np.isfinite(payload["optimization_joint_observability_loss_final"])
+    assert np.isfinite(payload["optimization_joint_observability_crlb_loss_final"])
+    assert np.all(np.isfinite(payload["optimal_u_stack"]))

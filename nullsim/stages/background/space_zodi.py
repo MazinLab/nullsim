@@ -193,7 +193,6 @@ class SpaceZodiBackground(BaseStage):
             _diffuse_port_routing_with_arms(state, n_bins)
         )
         route_dark = np.mean(routing[dark_indices], axis=0)
-        route_all = np.mean(routing, axis=0)
         n_dark_ports, _n_total_ports = _detector_port_counts(state)
 
         local_mag = _surface_brightness_in_band(params.local_zodi_v_mag_arcsec2, band)

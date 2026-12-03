@@ -63,6 +63,7 @@ path as the default.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import math
 from typing import Literal
 
 import numpy as np

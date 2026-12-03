@@ -3733,18 +3733,20 @@ def _amplitude_observability_matrix_torch(
         torch_mod.einsum("wom,wmpc->wopc", u_sel_i, d_field_r)
     )
 
-    response_per_fraction = 2.0 * torch_mod.sum(
-        out_r.unsqueeze(3) * d_out_r + out_i.unsqueeze(3) * d_out_i,
-        dim=2,
-    )
-    reference_power = torch_mod.sum(out_r**2 + out_i**2, dim=2)
+    # Keep polarization arms separately detected per port and wavelength,
+    # matching _tracker_observability_matrix_torch so joint phase+amplitude
+    # stacking aligns rows across PBS arms and opposite-slope arms never cancel.
+    response_per_fraction = 2.0 * (
+        out_r.unsqueeze(3) * d_out_r + out_i.unsqueeze(3) * d_out_i
+    )  # (W, O, P, C)
+    reference_power = out_r**2 + out_i**2  # (W, O, P)
     tiny = torch_mod.tensor(
         float(eps),
         device=reference_power.device,
         dtype=reference_power.dtype,
     )
     response_per_fraction = response_per_fraction / torch_mod.sqrt(
-        torch_mod.clamp(reference_power.unsqueeze(2), min=tiny)
+        torch_mod.clamp(reference_power.unsqueeze(3), min=tiny)
     )
     return response_per_fraction.reshape(-1, amplitude_basis.shape[1])
 
