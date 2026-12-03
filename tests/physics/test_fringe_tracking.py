@@ -672,3 +672,134 @@ def test_setpoint_trim_zero_floor_returns_zero_budget():
     )
     assert out.total_leakage == 0.0
     assert out.dither_amplitude_rad == 0.0
+
+
+def test_fiber_drift_kalman_bucy_riccati_and_delay_pins() -> None:
+    """Exact delayed continuous-time OU Kalman-Bucy residual beats boxcar
+    and pins steady-state Riccati P_0 and delayed P(Delta)."""
+
+    from nullsim.physics.fringe_tracking import (
+        fiber_drift_kalman_bucy_residual,
+        fiber_drift_tracking_residual,
+    )
+
+    # KILO J=4 nominal fiber scale: sigma_f=50 nm, tau_f=1 s, s_1s=0.1414 nm*sqrt(s)
+    sigma_f = 50.0e-9
+    tau_f = 1.0
+    s_1s = 0.1414e-9
+    delay = 5.0e-5
+
+    kb_zero = fiber_drift_kalman_bucy_residual(
+        sigma2_m2=sigma_f**2,
+        correlation_time_s=tau_f,
+        crlb_m_sqrt_s=s_1s,
+        latency_s=0.0,
+    )
+    kb_del = fiber_drift_kalman_bucy_residual(
+        sigma2_m2=sigma_f**2,
+        correlation_time_s=tau_f,
+        crlb_m_sqrt_s=s_1s,
+        latency_s=delay,
+    )
+    box = fiber_drift_tracking_residual(
+        sigma2_m2=sigma_f**2,
+        correlation_time_s=tau_f,
+        crlb_m_sqrt_s=s_1s,
+        latency_s=delay,
+    )
+
+    # Analytic Riccati: P0 = R/tau * (sqrt(1 + 2*sigma_f^2*tau / R) - 1)
+    r_meas = s_1s**2
+    p0_exact = (r_meas / tau_f) * (math.sqrt(1.0 + 2.0 * sigma_f**2 * tau_f / r_meas) - 1.0)
+    assert kb_zero.total_m2 == pytest.approx(p0_exact, rel=1.0e-12, abs=0.0)
+    assert kb_del.estimation_m2 == pytest.approx(
+        math.exp(-2.0 * delay / tau_f) * p0_exact, rel=1.0e-12, abs=0.0
+    )
+    assert kb_del.prediction_m2 == pytest.approx(
+        sigma_f**2 * (1.0 - math.exp(-2.0 * delay / tau_f)), rel=1.0e-12, abs=0.0
+    )
+    assert kb_del.total_m2 > kb_zero.total_m2
+    assert kb_del.total_m2 < box.total_m2
+    # Exact delayed OU autocovariance integral gives f_eff -> (a/4) coth(a d / 2)
+    # as measurement noise vanishes, and a_cl / 4 at zero delay.
+    kb_tiny = fiber_drift_kalman_bucy_residual(
+        sigma2_m2=sigma_f**2,
+        correlation_time_s=tau_f,
+        crlb_m_sqrt_s=1.0e-18,
+        latency_s=delay,
+    )
+    kb_zero_c = fiber_drift_kalman_bucy_residual(
+        sigma2_m2=sigma_f**2,
+        correlation_time_s=tau_f,
+        crlb_m_sqrt_s=0.0,
+        latency_s=delay,
+    )
+    exact_zero_c_hz = (1.0 / (4.0 * tau_f)) / math.tanh(delay / (2.0 * tau_f))
+    assert kb_tiny.f_3db_equiv_hz <= kb_zero_c.f_3db_equiv_hz == pytest.approx(
+        exact_zero_c_hz, rel=1.0e-12, abs=0.0
+    )
+    # Zero-delay exponential error autocorrelation gives f_eff = a_cl / 4.
+    a_cl = math.sqrt(1.0 + 2.0 * sigma_f**2 * tau_f / r_meas) / tau_f
+    assert kb_zero.f_3db_equiv_hz == pytest.approx(a_cl / 4.0, rel=1.0e-12, abs=0.0)
+    # Delayed OU benchmark (100 nm RMS, 1 s tau_c, 1 ms delay, 0.1 nm sqrt(s)) -> 250.0001 Hz.
+    kb_ref = fiber_drift_kalman_bucy_residual(
+        sigma2_m2=(100.0e-9) ** 2,
+        correlation_time_s=1.0,
+        crlb_m_sqrt_s=0.1e-9,
+        latency_s=1.0e-3,
+    )
+    assert kb_ref.f_3db_equiv_hz == pytest.approx(250.000104, rel=1.0e-5, abs=0.0)
+
+
+def test_projected_within_telescope_covariance_has_zero_telescope_mean() -> None:
+    """Projected within-telescope covariance is rank (N-1) per telescope
+    with zero common-mode variance and trace sigma^2 * (N-1)/N * N."""
+
+    from nullsim.physics.fringe_tracking import projected_within_telescope_covariance_m2
+
+    sigma = 2.0e-9
+    cov = projected_within_telescope_covariance_m2(
+        mode_variance_m2=sigma**2,
+        telescope_indices=[0] * 6 + [1] * 6,
+    )
+    assert cov.shape == (12, 12)
+    # Telescope mean vectors lie in the exact null space.
+    v0 = np.array([1.0] * 6 + [0.0] * 6)
+    v1 = np.array([0.0] * 6 + [1.0] * 6)
+    assert float(v0 @ cov @ v0) == pytest.approx(0.0, abs=1.0e-30)
+    assert float(v1 @ cov @ v1) == pytest.approx(0.0, abs=1.0e-30)
+    # Cross-telescope blocks are identically zero.
+    np.testing.assert_allclose(cov[:6, 6:], 0.0, atol=1.0e-30)
+    # Diagonal entries are sigma^2 * (5/6).
+    np.testing.assert_allclose(np.diag(cov), sigma**2 * (5.0 / 6.0), rtol=1.0e-12)
+
+
+def test_delayed_ou_quadratic_bandwidth_matches_triangle_and_exponential_limits() -> None:
+    """Quadratic bandwidth gives 3/(4d) in the latency-dominated triangle limit
+    and f_j + f_k in the zero-delay exponential limit (#45)."""
+
+    from nullsim.physics.fringe_tracking import (
+        delayed_ou_quadratic_bandwidth_matrix_hz,
+    )
+
+    # Bright latency-dominated limit (d = 1 ms): linear = 500 Hz, quadratic = 750 Hz.
+    bw_lat = delayed_ou_quadratic_bandwidth_matrix_hz(
+        sigma2_m2=np.array([(100.0e-9) ** 2]),
+        p0_m2=np.array([0.0]),
+        a_s_inv=np.array([1.0]),
+        a_cl_s_inv=np.array([math.inf]),
+        latency_s=np.array([1.0e-3]),
+    )
+    assert bw_lat[0, 0] == pytest.approx(750.0, rel=1.0e-4)
+
+    # Zero-delay exponential limit: f_jk = (a_cl_j + a_cl_k) / 4 = f_j + f_k.
+    bw_exp = delayed_ou_quadratic_bandwidth_matrix_hz(
+        sigma2_m2=np.array([1.0, 1.0]),
+        p0_m2=np.array([0.5, 0.25]),
+        a_s_inv=np.array([1.0, 1.0]),
+        a_cl_s_inv=np.array([40.0, 120.0]),
+        latency_s=np.array([0.0, 0.0]),
+    )
+    np.testing.assert_allclose(
+        bw_exp, np.array([[20.0, 40.0], [40.0, 60.0]]), rtol=1.0e-12,
+    )

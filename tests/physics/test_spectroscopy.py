@@ -181,3 +181,39 @@ def test_per_bin_snr_charges_wavelength_common_drift_on_the_bin_leak() -> None:
     )
     assert snr == pytest.approx(signal / variance**0.5, rel=1e-12)
     assert snr < per_bin_snr(**common)
+
+
+def test_per_bin_snr_clamps_bin_fraction_when_n_bins_below_one() -> None:
+    """When R * dlam / lam < 1, one bin cannot collect more than 100% of the band."""
+
+    common = dict(
+        planet_rate_total_hz=10.0,
+        leakage_rate_total_hz=100.0,
+        spectro_throughput=1.0,
+        band_lambda_m=1.25e-6,
+        band_bandwidth_m=0.15e-6,
+        integration_time_s=3600.0,
+        pixels_per_resolution_element=1,
+    )
+    import math
+
+    snr_r1 = per_bin_snr(resolving_power=1.0, **common)
+    snr_r5 = per_bin_snr(resolving_power=5.0, **common)
+    # Full bandpass SNR: 36000 / sqrt(36000 + 360000)
+    full_band_snr = (10.0 * 3600.0) / math.sqrt((10.0 + 100.0) * 3600.0)
+    assert snr_r1 == pytest.approx(full_band_snr, rel=1.0e-12)
+    assert snr_r5 == pytest.approx(full_band_snr, rel=1.0e-12)
+    # Exact boundary SNR(R_floor) == snr_min returns the single-bin upper edge.
+    r_edge = max_spectral_resolution(
+        planet_rate_total_hz=9.0,
+        leakage_rate_total_hz=0.0,
+        spectro_throughput=1.0,
+        band_lambda_m=1.25e-6,
+        band_bandwidth_m=0.15e-6,
+        integration_time_s=1.0,
+        pixels_per_resolution_element=1,
+        snr_min=3.0,
+        resolving_power_floor=1.0,
+        resolving_power_cap=100.0,
+    )
+    assert r_edge == pytest.approx(1.25 / 0.15, rel=1.0e-12)

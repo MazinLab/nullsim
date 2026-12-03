@@ -81,6 +81,7 @@ def optimize_torch(
     n_workers: int = 1,
     compile_objective: bool = False,
     chromaticity: PhysicalMZIChromaticity | None = None,
+    stellar_reference_power: float | None = None,
 ) -> Any:
     """Drive scipy SLSQP with torch-autograd objective/constraint Jacobians.
 
@@ -101,7 +102,16 @@ def optimize_torch(
 
     star_fields = np.atleast_2d(np.asarray(stellar_field, dtype=np.complex128))
     planet_fields = np.atleast_2d(np.asarray(planet_field, dtype=np.complex128))
-    total_stellar = total_power_fn(star_fields, "stellar_field")
+    ref_stellar_power = (
+        float(stellar_reference_power)
+        if stellar_reference_power is not None and float(stellar_reference_power) > 0.0
+        else None
+    )
+    total_stellar = (
+        ref_stellar_power
+        if ref_stellar_power is not None
+        else total_power_fn(star_fields, "stellar_field")
+    )
     total_planet = total_power_fn(planet_fields, "planet_field")
     broadband_mode = (
         wl_design_m is not None
@@ -154,7 +164,12 @@ def optimize_torch(
             for field in planet_fields_bb
         ]
         total_stellar_wl_t = torch.tensor(
-            [total_power_fn(field, "stellar_fields_per_wl") for field in star_fields_bb],
+            [
+                ref_stellar_power
+                if ref_stellar_power is not None
+                else total_power_fn(field, "stellar_fields_per_wl")
+                for field in star_fields_bb
+            ],
             dtype=torch.float64,
         )
         total_planet_wl_t = torch.tensor(
@@ -250,7 +265,9 @@ def optimize_torch(
         ]
         selection_total_stellar_wl_t = torch.tensor(
             [
-                total_power_fn(field, "selection_stellar_fields_per_wl")
+                ref_stellar_power
+                if ref_stellar_power is not None
+                else total_power_fn(field, "selection_stellar_fields_per_wl")
                 for field in selection_star_fields
             ],
             dtype=torch.float64,
@@ -316,29 +333,47 @@ def optimize_torch(
             if tracker_field is not None
             else np.asarray(star_fields[0], dtype=np.complex128)
         )
-        if field_np.ndim == 1:
-            field_np = field_np[:, np.newaxis]
-        if field_np.ndim != 2 or field_np.shape[0] != n_modes:
+        if field_np.ndim == 1 and field_np.shape[0] == n_modes:
+            field_3d = field_np[np.newaxis, np.newaxis, :]
+        elif field_np.ndim == 2 and field_np.shape[0] == n_modes:
+            field_3d = field_np.T[np.newaxis, :, :]
+        elif (
+            field_np.ndim == 3
+            and field_np.shape[2] == n_modes
+            and field_np.shape[0] >= 1
+            and field_np.shape[1] >= 1
+        ):
+            field_3d = field_np
+        else:
             raise ValueError(
-                "tracker_field must have shape (n_modes,) or "
-                f"({n_modes}, n_states)."
+                "tracker_field must have shape (n_modes,), "
+                f"({n_modes}, n_arms), or (n_az, n_arms, {n_modes})."
             )
-        tracker_field_r_t = torch.from_numpy(
-            np.ascontiguousarray(field_np.real[np.newaxis, :, :], dtype=np.float64)
-        )
-        tracker_field_i_t = torch.from_numpy(
-            np.ascontiguousarray(field_np.imag[np.newaxis, :, :], dtype=np.float64)
-        )
+        n_tracker_arms = int(field_3d.shape[1])
+        tracker_field_r_by_az = [
+            torch.from_numpy(
+                np.ascontiguousarray(field_3d[az_idx].real[:, :, np.newaxis], dtype=np.float64)
+            )
+            for az_idx in range(field_3d.shape[0])
+        ]
+        tracker_field_i_by_az = [
+            torch.from_numpy(
+                np.ascontiguousarray(field_3d[az_idx].imag[:, :, np.newaxis], dtype=np.float64)
+            )
+            for az_idx in range(field_3d.shape[0])
+        ]
         tracker_basis_t = torch.from_numpy(np.ascontiguousarray(basis_np)).to(
             torch.float64
         )
-        tracker_wavelengths_m_t = torch.tensor(
-            [float(tracker_wavelength_m)],
+        tracker_wavelengths_m_t = torch.full(
+            (n_tracker_arms,),
+            float(tracker_wavelength_m),
             dtype=torch.float64,
         )
     else:
-        tracker_field_r_t = None
-        tracker_field_i_t = None
+        n_tracker_arms = 0
+        tracker_field_r_by_az = []
+        tracker_field_i_by_az = []
         tracker_basis_t = None
         tracker_wavelengths_m_t = None
 
@@ -411,35 +446,43 @@ def optimize_torch(
                 n_modes,
                 torch_mod=torch,
             )
-            u_r_tracker = u_r_design.unsqueeze(0)
-            u_i_tracker = u_i_design.unsqueeze(0)
-            tracker_loss = _tracker_observability_loss_torch(
-                u_r=u_r_tracker,
-                u_i=u_i_tracker,
-                field_r_by_wl=tracker_field_r_t,
-                field_i_by_wl=tracker_field_i_t,
-                wavelengths_m=tracker_wavelengths_m_t,
-                bright_indices=bright_t,
-                piston_basis=tracker_basis_t,
-                min_singular_per_nm=float(
-                    tracker_observability_min_singular_per_nm
-                ),
-                eps=float(tracker_observability_eps),
-                torch_mod=torch,
-            )
-            if tracker_observability_crlb_weight > 0.0:
-                tracker_crlb_loss = _tracker_observability_crlb_loss_torch(
+            u_r_tracker = u_r_design.unsqueeze(0).expand(n_tracker_arms, -1, -1)
+            u_i_tracker = u_i_design.unsqueeze(0).expand(n_tracker_arms, -1, -1)
+            n_az_tracker = float(len(tracker_field_r_by_az))
+            for field_r_az, field_i_az in zip(
+                tracker_field_r_by_az, tracker_field_i_by_az, strict=True
+            ):
+                tracker_loss = tracker_loss + _tracker_observability_loss_torch(
                     u_r=u_r_tracker,
                     u_i=u_i_tracker,
-                    field_r_by_wl=tracker_field_r_t,
-                    field_i_by_wl=tracker_field_i_t,
+                    field_r_by_wl=field_r_az,
+                    field_i_by_wl=field_i_az,
                     wavelengths_m=tracker_wavelengths_m_t,
                     bright_indices=bright_t,
                     piston_basis=tracker_basis_t,
-                    target_rms_nm=float(tracker_observability_crlb_target_nm),
+                    min_singular_per_nm=float(
+                        tracker_observability_min_singular_per_nm
+                    ),
                     eps=float(tracker_observability_eps),
                     torch_mod=torch,
-                )
+                ) / n_az_tracker
+                if tracker_observability_crlb_weight > 0.0:
+                    tracker_crlb_loss = (
+                        tracker_crlb_loss
+                        + _tracker_observability_crlb_loss_torch(
+                            u_r=u_r_tracker,
+                            u_i=u_i_tracker,
+                            field_r_by_wl=field_r_az,
+                            field_i_by_wl=field_i_az,
+                            wavelengths_m=tracker_wavelengths_m_t,
+                            bright_indices=bright_t,
+                            piston_basis=tracker_basis_t,
+                            target_rms_nm=float(tracker_observability_crlb_target_nm),
+                            eps=float(tracker_observability_eps),
+                            torch_mod=torch,
+                        )
+                        / n_az_tracker
+                    )
         return (
             -(throughput_weight * t_planet + bright_weight * f_bright)
             - float(snr_proxy_weight)
@@ -495,35 +538,43 @@ def optimize_torch(
         tracker_loss = torch.zeros((), dtype=torch.float64)
         tracker_crlb_loss = torch.zeros((), dtype=torch.float64)
         if tracker_active:
-            u_r_tracker = U_r.unsqueeze(0)
-            u_i_tracker = U_i.unsqueeze(0)
-            tracker_loss = _tracker_observability_loss_torch(
-                u_r=u_r_tracker,
-                u_i=u_i_tracker,
-                field_r_by_wl=tracker_field_r_t,
-                field_i_by_wl=tracker_field_i_t,
-                wavelengths_m=tracker_wavelengths_m_t,
-                bright_indices=bright_t,
-                piston_basis=tracker_basis_t,
-                min_singular_per_nm=float(
-                    tracker_observability_min_singular_per_nm
-                ),
-                eps=float(tracker_observability_eps),
-                torch_mod=torch,
-            )
-            if tracker_observability_crlb_weight > 0.0:
-                tracker_crlb_loss = _tracker_observability_crlb_loss_torch(
+            u_r_tracker = U_r.unsqueeze(0).expand(n_tracker_arms, -1, -1)
+            u_i_tracker = U_i.unsqueeze(0).expand(n_tracker_arms, -1, -1)
+            n_az_tracker = float(len(tracker_field_r_by_az))
+            for field_r_az, field_i_az in zip(
+                tracker_field_r_by_az, tracker_field_i_by_az, strict=True
+            ):
+                tracker_loss = tracker_loss + _tracker_observability_loss_torch(
                     u_r=u_r_tracker,
                     u_i=u_i_tracker,
-                    field_r_by_wl=tracker_field_r_t,
-                    field_i_by_wl=tracker_field_i_t,
+                    field_r_by_wl=field_r_az,
+                    field_i_by_wl=field_i_az,
                     wavelengths_m=tracker_wavelengths_m_t,
                     bright_indices=bright_t,
                     piston_basis=tracker_basis_t,
-                    target_rms_nm=float(tracker_observability_crlb_target_nm),
+                    min_singular_per_nm=float(
+                        tracker_observability_min_singular_per_nm
+                    ),
                     eps=float(tracker_observability_eps),
                     torch_mod=torch,
-                )
+                ) / n_az_tracker
+                if tracker_observability_crlb_weight > 0.0:
+                    tracker_crlb_loss = (
+                        tracker_crlb_loss
+                        + _tracker_observability_crlb_loss_torch(
+                            u_r=u_r_tracker,
+                            u_i=u_i_tracker,
+                            field_r_by_wl=field_r_az,
+                            field_i_by_wl=field_i_az,
+                            wavelengths_m=tracker_wavelengths_m_t,
+                            bright_indices=bright_t,
+                            piston_basis=tracker_basis_t,
+                            target_rms_nm=float(tracker_observability_crlb_target_nm),
+                            eps=float(tracker_observability_eps),
+                            torch_mod=torch,
+                        )
+                        / n_az_tracker
+                    )
         return (
             -(throughput_weight * t_planet + bright_weight * f_bright)
             - float(snr_proxy_weight)
@@ -543,7 +594,7 @@ def optimize_torch(
         )
         return null_floor - null
 
-    def _tracker_constraint_t(params_t):
+    def _tracker_constraint_state_t(params_t, az_idx: int):
         if tracker_observability_crlb_constraint_nm is None:
             return torch.tensor(1.0, dtype=torch.float64)
         if not tracker_active:
@@ -556,11 +607,13 @@ def optimize_torch(
             n_modes,
             torch_mod=torch,
         )
+        u_r_tracker = u_r.unsqueeze(0).expand(n_tracker_arms, -1, -1)
+        u_i_tracker = u_i.unsqueeze(0).expand(n_tracker_arms, -1, -1)
         crlb_loss = _tracker_observability_crlb_loss_torch(
-            u_r=u_r.unsqueeze(0),
-            u_i=u_i.unsqueeze(0),
-            field_r_by_wl=tracker_field_r_t,
-            field_i_by_wl=tracker_field_i_t,
+            u_r=u_r_tracker,
+            u_i=u_i_tracker,
+            field_r_by_wl=tracker_field_r_by_az[az_idx],
+            field_i_by_wl=tracker_field_i_by_az[az_idx],
             wavelengths_m=tracker_wavelengths_m_t,
             bright_indices=bright_t,
             piston_basis=tracker_basis_t,
@@ -636,16 +689,28 @@ def optimize_torch(
         val.backward()
         return p_t.grad.detach().numpy().astype(np.float64)
 
-    def _tracker_cons_np(x: NDArray[np.float64]) -> float:
-        with torch.no_grad():
-            p_t = torch.from_numpy(np.asarray(x, dtype=np.float64))
-            return float(_tracker_constraint_t(p_t).item())
+    def _make_tracker_state_constraint_pair(az_idx: int):
+        def _fun(x: NDArray[np.float64]) -> float:
+            with torch.no_grad():
+                p_t = torch.from_numpy(np.asarray(x, dtype=np.float64))
+                return float(_tracker_constraint_state_t(p_t, az_idx).item())
 
-    def _tracker_cons_jac_np(x: NDArray[np.float64]) -> NDArray[np.float64]:
-        p_t = torch.from_numpy(np.asarray(x, dtype=np.float64)).requires_grad_(True)
-        val = _tracker_constraint_t(p_t)
-        val.backward()
-        return p_t.grad.detach().numpy().astype(np.float64)
+        def _jac(x: NDArray[np.float64]) -> NDArray[np.float64]:
+            p_t = torch.from_numpy(np.asarray(x, dtype=np.float64)).requires_grad_(True)
+            val = _tracker_constraint_state_t(p_t, az_idx)
+            val.backward()
+            return p_t.grad.detach().numpy().astype(np.float64)
+
+        return _fun, _jac
+
+    def _tracker_cons_np(x: NDArray[np.float64]) -> float:
+        if tracker_observability_crlb_constraint_nm is None:
+            return 1.0
+        _, worst_crlb_nm, _, _ = _tracker_metrics_np(x)
+        if worst_crlb_nm is None or not np.isfinite(worst_crlb_nm):
+            return -float("inf")
+        bound = float(tracker_observability_crlb_constraint_nm)
+        return float(1.0 - (float(worst_crlb_nm) / bound) ** 2)
 
     def _tracker_metrics_np(
         p_np: NDArray[np.float64],
@@ -659,56 +724,75 @@ def optimize_torch(
                 n_modes,
                 torch_mod=torch,
             )
-            u_r_tracker = u_r.unsqueeze(0)
-            u_i_tracker = u_i.unsqueeze(0)
-            singular_t = _tracker_observability_singular_values_torch(
-                u_r=u_r_tracker,
-                u_i=u_i_tracker,
-                field_r_by_wl=tracker_field_r_t,
-                field_i_by_wl=tracker_field_i_t,
-                wavelengths_m=tracker_wavelengths_m_t,
-                bright_indices=bright_t,
-                piston_basis=tracker_basis_t,
-                eps=float(tracker_observability_eps),
-                torch_mod=torch,
-            )
-            loss_t = _tracker_observability_loss_torch(
-                u_r=u_r_tracker,
-                u_i=u_i_tracker,
-                field_r_by_wl=tracker_field_r_t,
-                field_i_by_wl=tracker_field_i_t,
-                wavelengths_m=tracker_wavelengths_m_t,
-                bright_indices=bright_t,
-                piston_basis=tracker_basis_t,
-                min_singular_per_nm=float(
-                    tracker_observability_min_singular_per_nm
-                ),
-                eps=float(tracker_observability_eps),
-                torch_mod=torch,
-            )
-            crlb_loss_t = torch.zeros((), dtype=torch.float64)
-            if tracker_observability_crlb_weight > 0.0:
-                crlb_loss_t = _tracker_observability_crlb_loss_torch(
+            u_r_tracker = u_r.unsqueeze(0).expand(n_tracker_arms, -1, -1)
+            u_i_tracker = u_i.unsqueeze(0).expand(n_tracker_arms, -1, -1)
+            worst_singular: NDArray[np.float64] | None = None
+            worst_crlb = -1.0
+            worst_min_sv = float("inf")
+            losses: list[float] = []
+            crlb_losses: list[float] = []
+            for field_r_az, field_i_az in zip(
+                tracker_field_r_by_az, tracker_field_i_by_az, strict=True
+            ):
+                singular_t = _tracker_observability_singular_values_torch(
                     u_r=u_r_tracker,
                     u_i=u_i_tracker,
-                    field_r_by_wl=tracker_field_r_t,
-                    field_i_by_wl=tracker_field_i_t,
+                    field_r_by_wl=field_r_az,
+                    field_i_by_wl=field_i_az,
                     wavelengths_m=tracker_wavelengths_m_t,
                     bright_indices=bright_t,
                     piston_basis=tracker_basis_t,
-                    target_rms_nm=float(tracker_observability_crlb_target_nm),
                     eps=float(tracker_observability_eps),
                     torch_mod=torch,
                 )
-            singular = singular_t.detach().numpy().astype(np.float64, copy=False)
+                loss_t = _tracker_observability_loss_torch(
+                    u_r=u_r_tracker,
+                    u_i=u_i_tracker,
+                    field_r_by_wl=field_r_az,
+                    field_i_by_wl=field_i_az,
+                    wavelengths_m=tracker_wavelengths_m_t,
+                    bright_indices=bright_t,
+                    piston_basis=tracker_basis_t,
+                    min_singular_per_nm=float(
+                        tracker_observability_min_singular_per_nm
+                    ),
+                    eps=float(tracker_observability_eps),
+                    torch_mod=torch,
+                )
+                crlb_loss_t = torch.zeros((), dtype=torch.float64)
+                if tracker_observability_crlb_weight > 0.0:
+                    crlb_loss_t = _tracker_observability_crlb_loss_torch(
+                        u_r=u_r_tracker,
+                        u_i=u_i_tracker,
+                        field_r_by_wl=field_r_az,
+                        field_i_by_wl=field_i_az,
+                        wavelengths_m=tracker_wavelengths_m_t,
+                        bright_indices=bright_t,
+                        piston_basis=tracker_basis_t,
+                        target_rms_nm=float(tracker_observability_crlb_target_nm),
+                        eps=float(tracker_observability_eps),
+                        torch_mod=torch,
+                    )
+                singular = singular_t.detach().numpy().astype(np.float64, copy=False)
+                state_crlb = _tracker_crlb_rms_nm_from_singular_values(
+                    singular,
+                    eps=float(tracker_observability_eps),
+                )
+                state_min_sv = float(np.min(singular)) if singular.size else 0.0
+                if worst_singular is None or state_crlb > worst_crlb or (
+                    state_crlb == worst_crlb and state_min_sv < worst_min_sv
+                ):
+                    worst_singular = singular
+                    worst_crlb = state_crlb
+                    worst_min_sv = state_min_sv
+                losses.append(float(loss_t.item()))
+                crlb_losses.append(float(crlb_loss_t.item()))
+        assert worst_singular is not None
         return (
-            singular,
-            _tracker_crlb_rms_nm_from_singular_values(
-                singular,
-                eps=float(tracker_observability_eps),
-            ),
-            float(loss_t.item()),
-            float(crlb_loss_t.item()),
+            worst_singular,
+            float(worst_crlb),
+            float(np.mean(losses)),
+            float(np.mean(crlb_losses)),
         )
 
     def _science_metrics_np(p_np: NDArray[np.float64]) -> tuple[float, float]:
@@ -804,35 +888,51 @@ def optimize_torch(
         initial_params=provided_starts[0] if provided_starts else None,
         build_unitary_from_params=build_unitary_from_params,
     )
+    fitted_analytic: NDArray[np.float64] | None = (
+        _fit_native_params_to_canonical_start(
+            analytic_start,
+            n_modes,
+            torch_mod=torch,
+            build_unitary_from_params=build_unitary_from_params,
+            row_weights=_char_start_fit_row_weights(
+                n_modes=n_modes,
+                bright_idx=bright_idx,
+                spectro_idx=spectro_idx,
+            ),
+        )
+        if analytic_start is not None
+        else None
+    )
+    fitted_provided: list[NDArray[np.float64]] = [
+        _fit_native_params_to_canonical_start(
+            p,
+            n_modes,
+            torch_mod=torch,
+            build_unitary_from_params=build_unitary_from_params,
+        )
+        for p in provided_starts
+    ]
+    # Score every deterministic start (both analytic and provided warm starts)
+    # in the deployed candidate set before SLSQP so an already-feasible warm
+    # start is never discarded before ranking.
+    initial_candidates: list[NDArray[np.float64]] = []
+    if fitted_analytic is not None:
+        initial_candidates.append(fitted_analytic)
+    initial_candidates.extend(fitted_provided)
+
     starting_points: list[NDArray[np.float64]] = []
-    if analytic_start is not None:
-        starting_points.append(
-            _fit_native_params_to_canonical_start(
-                analytic_start,
-                n_modes,
-                torch_mod=torch,
-                build_unitary_from_params=build_unitary_from_params,
-                row_weights=_char_start_fit_row_weights(
-                    n_modes=n_modes,
-                    bright_idx=bright_idx,
-                    spectro_idx=spectro_idx,
-                ),
-            )
-        )
+    if fitted_analytic is not None:
+        starting_points.append(fitted_analytic)
+        if n_restarts > 0:
+            starting_points.extend(fitted_provided)
     else:
-        starting_points.extend(
-            _fit_native_params_to_canonical_start(
-                p,
-                n_modes,
-                torch_mod=torch,
-                build_unitary_from_params=build_unitary_from_params,
-            )
-            for p in provided_starts
-        )
+        starting_points.extend(fitted_provided)
     for _ in range(n_restarts):
         starting_points.append(rng.uniform(0.0, _TWO_PI, n_params))
     if not starting_points:
         starting_points.append(rng.uniform(0.0, _TWO_PI, n_params))
+    if not initial_candidates:
+        initial_candidates.append(starting_points[0])
 
     n_completed = 0
     feasibility_tol = 0.01 * null_floor
@@ -870,7 +970,9 @@ def optimize_torch(
     ) -> tuple[int, float, float, float, float]:
         score = float(science_score) if np.isfinite(science_score) else 0.0
         if _is_feasible(null_margin, tracker_margin):
-            return (0, -score, float(objective_value), 0.0, 0.0)
+            if selection_mode:
+                return (0, -score, float(objective_value), 0.0, 0.0)
+            return (0, float(objective_value), -score, 0.0, 0.0)
         null_deficit = (
             max(0.0, -float(null_margin))
             if enforce_null_constraint
@@ -895,31 +997,73 @@ def optimize_torch(
             float(objective_value),
         )
 
-    best_params = starting_points[0].copy()
-    best_objective = _obj_np(best_params)
-    best_margin, best_tracker_margin = _constraint_margins(best_params)
-    best_science_score = _candidate_science_score(best_params)
-    best_is_feasible = _is_feasible(best_margin, best_tracker_margin)
-    best_key = _selection_key(
-        objective_value=best_objective,
-        null_margin=best_margin,
-        tracker_margin=best_tracker_margin,
-        science_score=best_science_score,
-    )
-    n_feasible = 0
+    def _deployed_candidate(
+        raw_x: NDArray[np.float64],
+    ) -> tuple[
+        NDArray[np.float64],
+        float,
+        float,
+        float,
+        float,
+        bool,
+        tuple[int, float, float, float, float],
+    ]:
+        eval_x = (
+            _quantize_native_params(raw_x, dac_bits)
+            if dac_bits is not None
+            else np.asarray(raw_x, dtype=np.float64).copy()
+        )
+        fun_val = float(_obj_np(eval_x))
+        null_m, trk_m = _constraint_margins(eval_x)
+        sci_val = _candidate_science_score(eval_x)
+        is_feas = _is_feasible(null_m, trk_m)
+        key = _selection_key(
+            objective_value=fun_val,
+            null_margin=null_m,
+            tracker_margin=trk_m,
+            science_score=sci_val,
+        )
+        return eval_x, fun_val, null_m, trk_m, sci_val, is_feas, key
+
+    (
+        best_params,
+        best_objective,
+        best_margin,
+        _best_tracker_margin,
+        _best_science_score,
+        best_is_feasible,
+        best_key,
+    ) = _deployed_candidate(initial_candidates[0])
+    n_feasible = 1 if best_is_feasible else 0
+    for init_x in initial_candidates[1:]:
+        (
+            cand_x,
+            cand_fun,
+            cand_margin,
+            _cand_tracker_margin,
+            _cand_science_score,
+            cand_is_feasible,
+            cand_key,
+        ) = _deployed_candidate(init_x)
+        if cand_is_feasible:
+            n_feasible += 1
+        if cand_key < best_key:
+            best_key = cand_key
+            best_objective = cand_fun
+            best_margin = cand_margin
+            best_params = cand_x
+            best_is_feasible = cand_is_feasible
     constraints_list = []
     if enforce_null_constraint:
         constraints_list.append(
             {"type": "ineq", "fun": _cons_np, "jac": _cons_jac_np}
         )
     if tracker_observability_crlb_constraint_nm is not None:
-        constraints_list.append(
-            {
-                "type": "ineq",
-                "fun": _tracker_cons_np,
-                "jac": _tracker_cons_jac_np,
-            }
-        )
+        for az_idx in range(len(tracker_field_r_by_az)):
+            _t_fun, _t_jac = _make_tracker_state_constraint_pair(az_idx)
+            constraints_list.append(
+                {"type": "ineq", "fun": _t_fun, "jac": _t_jac}
+            )
     design_constraints_list = []
     if enforce_null_constraint:
         design_constraints_list.append(
@@ -930,13 +1074,11 @@ def optimize_torch(
             }
         )
     if tracker_observability_crlb_constraint_nm is not None:
-        design_constraints_list.append(
-            {
-                "type": "ineq",
-                "fun": _tracker_cons_np,
-                "jac": _tracker_cons_jac_np,
-            }
-        )
+        for az_idx in range(len(tracker_field_r_by_az)):
+            _t_fun, _t_jac = _make_tracker_state_constraint_pair(az_idx)
+            design_constraints_list.append(
+                {"type": "ineq", "fun": _t_fun, "jac": _t_jac}
+            )
     continuation_max_iter = min(max_iter, max(40, max_iter // 2))
 
     def _run_start(
@@ -971,10 +1113,16 @@ def optimize_torch(
             constraints=constraints_list,
             options={"maxiter": max_iter, "ftol": 1.0e-9},
         )
-        result_x = np.asarray(result.x, dtype=np.float64)
-        result_fun = float(_obj_np(result_x))
-        result_margin, result_tracker_margin = _constraint_margins(result_x)
-        result_science_score = _candidate_science_score(result_x)
+        result_x_raw = np.asarray(result.x, dtype=np.float64)
+        (
+            result_x,
+            result_fun,
+            result_margin,
+            result_tracker_margin,
+            result_science_score,
+            result_is_feasible,
+            result_key,
+        ) = _deployed_candidate(result_x_raw)
         if (
             not np.isfinite(result_fun)
             or not np.isfinite(result_margin)
@@ -985,13 +1133,6 @@ def optimize_torch(
             )
         ):
             return None
-        result_is_feasible = _is_feasible(result_margin, result_tracker_margin)
-        result_key = _selection_key(
-            objective_value=result_fun,
-            null_margin=result_margin,
-            tracker_margin=result_tracker_margin,
-            science_score=result_science_score,
-        )
         return (
             result_x,
             result_fun,
@@ -1021,8 +1162,8 @@ def optimize_torch(
             result_x,
             result_fun,
             result_margin,
-            result_tracker_margin,
-            result_science_score,
+            _result_tracker_margin,
+            _result_science_score,
             result_is_feasible,
             result_key,
         ) = restart_result
@@ -1032,16 +1173,8 @@ def optimize_torch(
             best_key = result_key
             best_objective = result_fun
             best_margin = result_margin
-            best_tracker_margin = result_tracker_margin
-            best_science_score = result_science_score
             best_params = result_x
             best_is_feasible = result_is_feasible
-
-    if dac_bits is not None:
-        best_params = _quantize_native_params(best_params, dac_bits)
-        best_margin, best_tracker_margin = _constraint_margins(best_params)
-        best_science_score = _candidate_science_score(best_params)
-        best_is_feasible = _is_feasible(best_margin, best_tracker_margin)
 
     native_unitary = _native_unitary_numpy(best_params, n_modes, torch_mod=torch)
     canonical_params = _canonicalize_clements_params(
@@ -1054,10 +1187,10 @@ def optimize_torch(
         ),
     )
 
-    spectro_null = null_depth_fn(native_unitary, star_fields, spectro_idx)
-    dark_null = null_depth_fn(native_unitary, star_fields, dark_idx)
+    spectro_null = null_depth_fn(native_unitary, star_fields, spectro_idx, total_stellar)
+    dark_null = null_depth_fn(native_unitary, star_fields, dark_idx, total_stellar)
     spectro_throughput = throughput_fn(native_unitary, planet_fields, spectro_idx)
-    bright_fraction = throughput_fn(native_unitary, star_fields, bright_idx)
+    bright_fraction = throughput_fn(native_unitary, star_fields, bright_idx, total_stellar)
     final_objective = -(
         throughput_weight * spectro_throughput + bright_weight * bright_fraction
     )
@@ -1091,6 +1224,11 @@ def optimize_torch(
         chromaticity=chromaticity,
     )
 
+    has_active_constraints = (
+        enforce_null_constraint
+        or tracker_observability_crlb_constraint_nm is not None
+    )
+
     return result_cls(
         params=canonical_params,
         spectro_null_depth=float(spectro_null),
@@ -1100,7 +1238,7 @@ def optimize_torch(
         objective_value=float(final_objective),
         n_restarts_completed=n_completed,
         optimization_success=bool(
-            (not enforce_null_constraint or (n_feasible > 0 and best_is_feasible))
+            not has_active_constraints or (n_feasible > 0 and best_is_feasible)
         ),
         constraint_margin=float(best_margin),
         tracker_singular_values_per_nm=tracker_singular_values,

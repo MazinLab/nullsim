@@ -6,6 +6,7 @@ import math
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -529,11 +530,18 @@ def test_characterization_curve_reports_full_band_leak_margin(
 
     floor_calls: list[object] = []
 
-    def fake_realized_spectro_floor_for_stack(
+    def fake_realized_spectro_floor_detail_for_stack(
         **kwargs: object,
-    ) -> tuple[float, str, float | None]:
+    ) -> dict[str, Any]:
         floor_calls.append(kwargs["u_stack"])
-        return 1.0e-6 * len(floor_calls), "fake retuned floor", None
+        return {
+            "floor": 1.0e-6 * len(floor_calls),
+            "model": "fake retuned floor",
+            "var_mc": None,
+            "cross_var": 0.0,
+            "band_samples": None,
+            "mc_result": None,
+        }
 
     monkeypatch.setattr(
         detection_curve_module,
@@ -552,8 +560,8 @@ def test_characterization_curve_reports_full_band_leak_margin(
     )
     monkeypatch.setattr(
         detection_curve_module,
-        "_realized_spectro_floor_for_stack",
-        fake_realized_spectro_floor_for_stack,
+        "_realized_spectro_floor_detail_for_stack",
+        fake_realized_spectro_floor_detail_for_stack,
     )
     stage = CharacterizationDetectionCurve(
         params={
@@ -1360,3 +1368,146 @@ def test_spectro_physical_mzi_null_is_chromatic_mesh_on_static_factor_field(
         for wl in wavelengths
     ])
     assert np.max(np.abs(physical - legacy)) > 1e-4  # the model is in play
+
+
+def test_band_metrics_applies_fiber_phase_noise_when_piston_mc_disabled() -> None:
+    """With n_realizations_per_azimuth=0 (piston_opd_covariance_m2=None) and
+    nonzero fiber_phase_noise_rms_rad, characterization matches detection (#30)."""
+
+    wavelength_m = 1.25e-6
+    baseline_m, separation_rad = 10.0, 30.0 / 206265e3
+    sigma_f = 0.25
+    metrics = _band_evaluated_spectro_metrics(
+        u_stack=_HADAMARD[:, :, None],
+        wavelengths_m=np.array([wavelength_m]),
+        detected_stellar_rate_by_wavelength_hz=np.array([1.0e6]),
+        positions_m=np.array([[0.0, 0.0], [baseline_m, 0.0]]),
+        coupling_per_sub=np.ones(2),
+        sub_areas_m2=np.ones(2),
+        sub_diameters_m=np.ones(2),
+        base_amplitudes=np.ones(2),
+        spectro_idx=np.array([1], dtype=np.intp),
+        separation_rad=separation_rad,
+        position_angle_rad=math.pi / 2.0,
+        planet_contrast=1.0,
+        disk_leak_per_wavelength=np.zeros(1),
+        stellar_angular_diameter_mas=0.0,
+        piston_opd_covariance_m2=None,
+        fiber_phase_noise_rms_rad=sigma_f,
+    )
+    psi = 2.0 * np.pi * baseline_m * separation_rad / wavelength_m
+    assert metrics["planet_throughput_per_wavelength"][0] == pytest.approx(
+        0.5 * (1.0 - np.exp(-sigma_f * sigma_f) * np.cos(psi))
+    )
+
+
+def test_retuned_servo_bw_tracks_spectro_port_fiber_eigenmode_coupling() -> None:
+    """Retuning the spectro port from a fast fiber eigenmode to a slow one
+    must change the retuned systematic bandwidth accordingly (#33)."""
+
+    from nullsim.stages.characterization.spectro import (
+        _realized_spectro_floor_detail_for_stack,
+        _retuned_servo_bw_split,
+    )
+
+    # 3-mode unitary: row 1 couples to mode [1,-1,0]/sqrt(2) (fast 100 Hz),
+    # row 2 couples to [1,1,-2]/sqrt(6) (slow 1 Hz).
+    v_bright = np.array([1.0, 1.0, 1.0]) / math.sqrt(3.0)
+    v_fast = np.array([1.0, -1.0, 0.0]) / math.sqrt(2.0)
+    v_slow = np.array([1.0, 1.0, -2.0]) / math.sqrt(6.0)
+    u = np.vstack([v_bright, v_fast, v_slow]).astype(np.complex128)
+    u_stack = u[:, :, np.newaxis]
+    basis = np.column_stack([v_fast, v_slow])
+    var_mode = (15.0e-9) ** 2
+    fiber_cov = var_mode * (basis @ basis.T)
+    state = replace(
+        SimulationState.empty(),
+        results=Results(
+            components={
+                "fringe_tracking.closed_loop": {
+                    "arm_local_fiber_eigenmodes_per_arm": [
+                        {
+                            "variances_m2": np.array([var_mode, var_mode]),
+                            "bandwidths_hz": np.array([100.0, 1.0]),
+                            "basis": basis,
+                        }
+                    ]
+                }
+            }
+        ),
+    )
+    sensitivity = {
+        "n_realizations_per_azimuth": 64,
+        "mc_seed": 7,
+        "shared_piston_opd_covariance_m2": np.zeros((3, 3), dtype=np.float64),
+        "arm_local_fiber_opd_covariance_m2": fiber_cov,
+        "ao_piston_opd_rms_per_sub_m": 0.0,
+        "scintillation_index_per_sub": 0.0,
+        "effective_systematic_bandwidth_hz": 50.0,
+        "effective_systematic_bandwidth_diagnostics": {
+            "source": "leakage_variance_weighted_piston_scintillation_blend",
+            "f_piston_hz": 500.0,
+            "resolved_amp_servo_bandwidth_hz": 500.0,
+            "fiber_leakage_variance": 1.0e-8,
+            "f_fiber_hz": 50.0,
+        },
+    }
+    params = SpectroCharacterization.Params(
+        n_modes=3, n_bright_ports=1, n_dark_ports=1, n_spectro_ports=1,
+    )
+    wls = np.array([1.25e-6])
+    rates = np.array([1.0e6])
+    base = np.ones(3, dtype=np.float64)
+
+    det_fast = _realized_spectro_floor_detail_for_stack(
+        sensitivity=sensitivity,
+        u_stack=u_stack,
+        base_amplitudes=base,
+        spectro_idx=np.array([1], dtype=np.intp),
+        wavelengths_m=wls,
+        stellar_rate_weights=rates,
+        n_dark_ports=1,
+        n_spectro_ports=1,
+    )
+    det_slow = _realized_spectro_floor_detail_for_stack(
+        sensitivity=sensitivity,
+        u_stack=u_stack,
+        base_amplitudes=base,
+        spectro_idx=np.array([2], dtype=np.intp),
+        wavelengths_m=wls,
+        stellar_rate_weights=rates,
+        n_dark_ports=1,
+        n_spectro_ports=1,
+    )
+    split_fast = _retuned_servo_bw_split(
+        state=state,
+        sensitivity=sensitivity,
+        params=params,
+        u_stack=u_stack,
+        arms=None,
+        base_amplitudes=base,
+        spectro_idx=np.array([1], dtype=np.intp),
+        wavelengths_m=wls,
+        detected_stellar_rate_by_wavelength_hz=rates,
+        realized_floor_details=[det_fast],
+    )
+    split_slow = _retuned_servo_bw_split(
+        state=state,
+        sensitivity=sensitivity,
+        params=params,
+        u_stack=u_stack,
+        arms=None,
+        base_amplitudes=base,
+        spectro_idx=np.array([2], dtype=np.intp),
+        wavelengths_m=wls,
+        detected_stellar_rate_by_wavelength_hz=rates,
+        realized_floor_details=[det_slow],
+    )
+    bw_fast = split_fast.effective_bandwidth_hz
+    bw_slow = split_slow.effective_bandwidth_hz
+    assert split_fast.fast_bandwidth_hz == pytest.approx(bw_fast, rel=1.0e-12)
+    assert split_slow.fast_bandwidth_hz == pytest.approx(bw_slow, rel=1.0e-12)
+    assert split_fast.static_variance_fraction == 0.0
+    assert split_slow.static_variance_fraction == 0.0
+    assert bw_fast == pytest.approx(200.0, rel=1.0e-6)
+    assert bw_slow == pytest.approx(2.0, rel=1.0e-6)

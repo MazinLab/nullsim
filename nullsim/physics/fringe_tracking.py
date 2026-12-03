@@ -23,6 +23,8 @@ __all__ = [
     "TemporalKalmanPistonCovariance",
     "VIBRATION_BROADBAND_CUTOFF_HZ",
     "VON_KARMAN_PISTON_COEFFICIENT",
+    "delayed_ou_quadratic_bandwidth_matrix_hz",
+    "fiber_drift_kalman_bucy_residual",
     "fiber_drift_tracking_residual",
     "fusion_effective_broadband_rms_m",
     "optimal_piston_servo_bandwidth",
@@ -30,6 +32,7 @@ __all__ = [
     "photon_kalman_residual_budget",
     "piston_psd_knee_hz",
     "piston_structure_function_m2",
+    "projected_within_telescope_covariance_m2",
     "servo_residual_variance_flat_knee",
     "temporal_kalman_piston_covariance",
     "vibration_residual_rms_nm",
@@ -700,6 +703,356 @@ def fiber_drift_tracking_residual(
         window_s=math.inf,
         f_3db_equiv_hz=0.0,
     )
+
+
+def fiber_drift_kalman_bucy_residual(
+    *,
+    sigma2_m2: float,
+    correlation_time_s: float,
+    crlb_m_sqrt_s: float,
+    latency_s: float,
+) -> PhotonKalmanResidual:
+    """Exact delayed continuous-time Kalman-Bucy residual for OU fiber OPD.
+
+    For the stationary Ornstein-Uhlenbeck process ``dx = -a x dt + sqrt(2 a sigma^2) dW``
+    (``a = 1 / tau_c``) observed through white measurement noise ``dy = x dt + c dV``,
+    the steady-state filtered variance solves the algebraic Riccati equation
+
+        P_0 = sqrt(a^2 c^4 + 2 a sigma^2 c^2) - a c^2
+            = 2 sigma^2 / (1 + sqrt(1 + 2 sigma^2 / (a c^2))),
+
+    and propagating across actuator/readout latency ``d`` adds unpredicted OU
+    innovations:
+
+        P_d = exp(-2 a d) P_0 + sigma^2 (1 - exp(-2 a d)).
+
+    In the photon-limited slow-drift regime (``sigma^2 >> a c^2``, ``a d << 1``),
+    ``P_d = sqrt(2) c sigma / sqrt(tau_c) + 2 sigma^2 d / tau_c``. The loop
+    never exceeds the open-loop variance ``sigma^2``.
+    """
+
+    _validate_ou(sigma2_m2, correlation_time_s)
+    sigma2 = float(sigma2_m2)
+    tau_c = float(correlation_time_s)
+    c = float(crlb_m_sqrt_s)
+    d = float(latency_s)
+    if not (math.isfinite(c) and c >= 0.0):
+        raise ValueError(f"crlb_m_sqrt_s must be finite and non-negative, got {crlb_m_sqrt_s!r}")
+    if not (math.isfinite(d) and d >= 0.0):
+        raise ValueError(f"latency_s must be finite and non-negative, got {latency_s!r}")
+    if sigma2 == 0.0:
+        return PhotonKalmanResidual(
+            total_m2=0.0,
+            estimation_m2=0.0,
+            prediction_m2=0.0,
+            line_floor_m2=0.0,
+            window_s=math.inf,
+            f_3db_equiv_hz=0.0,
+        )
+
+    a = 1.0 / tau_c
+    if c == 0.0:
+        p0 = 0.0
+        a_cl = math.inf
+    else:
+        snr_param = (2.0 * sigma2) / (a * c * c)
+        p0 = (2.0 * sigma2) / (1.0 + math.sqrt(1.0 + snr_param))
+        a_cl = math.sqrt(a * a + (2.0 * a * sigma2) / (c * c))
+
+    decay_factor = math.exp(-2.0 * a * d) if d > 0.0 else 1.0
+    decay_innov = -math.expm1(-2.0 * a * d) if d > 0.0 else 0.0
+    estimation_m2 = decay_factor * p0
+    prediction_m2 = sigma2 * decay_innov
+    pd = estimation_m2 + prediction_m2
+    if pd >= sigma2 or not math.isfinite(pd):
+        f_open = 1.0 / (4.0 * tau_c)
+        return PhotonKalmanResidual(
+            total_m2=sigma2,
+            estimation_m2=0.0,
+            prediction_m2=sigma2,
+            line_floor_m2=0.0,
+            window_s=math.inf,
+            f_3db_equiv_hz=f_open,
+        )
+
+    # Exact delayed-OU effective averaging bandwidth under the downstream
+    # N_eff = 2 * f_eff * T convention (Var(mean over T) = Var / (2 f_eff T)
+    # = (2 / T) * int_0^inf R_e(tau) dtau => f_eff = P_d / (4 * I_tot)):
+    #   I_1 = exp(-2 a d) P_0 / a_cl
+    #   I_2 = sigma^2 * (1 - exp(-a d))^2 / a
+    #   I_3 = (2 sigma^2 / a_cl) * exp(-a d) * (1 - exp(-a d))
+    # Uses only decaying exponentials and expm1; matches a_cl / 4 at d -> 0,
+    # 1 / (4 tau_c) as c -> inf, and (a/4) coth(a d / 2) -> 1/(2 d) as c -> 0.
+    one_minus_exp_ad = -math.expm1(-a * d) if d > 0.0 else 0.0
+    exp_neg_ad = math.exp(-a * d) if d > 0.0 else 1.0
+    i_2 = sigma2 * (one_minus_exp_ad * one_minus_exp_ad) / a
+    if math.isinf(a_cl):
+        i_1 = 0.0
+        i_3 = 0.0
+    else:
+        i_1 = estimation_m2 / a_cl
+        i_3 = (2.0 * sigma2 / a_cl) * exp_neg_ad * one_minus_exp_ad
+    i_tot = i_1 + i_2 + i_3
+    if i_tot > 0.0:
+        f_3db_hz = pd / (4.0 * i_tot)
+        window_s = 0.5 / f_3db_hz
+    else:
+        f_3db_hz = math.inf
+        window_s = 0.0
+    return PhotonKalmanResidual(
+        total_m2=float(pd),
+        estimation_m2=float(estimation_m2),
+        prediction_m2=float(prediction_m2),
+        line_floor_m2=0.0,
+        window_s=float(window_s),
+        f_3db_equiv_hz=float(f_3db_hz),
+    )
+
+
+def _delayed_ou_norm_autocorr(
+    tau: NDArray[np.float64],
+    *,
+    sigma2: float,
+    p0: float,
+    a: float,
+    a_cl: float,
+    d: float,
+) -> NDArray[np.float64]:
+    """Exact normalized autocorrelation rho(tau) = R_e(tau) / R_e(0) of a
+    delayed continuous-time Kalman-Bucy OU residual for tau >= 0."""
+
+    tau_arr = np.asarray(tau, dtype=np.float64)
+    if sigma2 <= 0.0:
+        return np.zeros_like(tau_arr)
+    if d <= 0.0:
+        if math.isinf(a_cl):
+            return np.where(tau_arr == 0.0, 1.0, 0.0)
+        return np.exp(-a_cl * tau_arr)
+    decay_factor = math.exp(-2.0 * a * d)
+    decay_innov = -math.expm1(-2.0 * a * d)
+    pd = decay_factor * p0 + sigma2 * decay_innov
+    if pd <= 0.0:
+        return np.zeros_like(tau_arr)
+    out = np.zeros_like(tau_arr)
+    in_delay = tau_arr <= d
+    if np.any(in_delay):
+        t_in = tau_arr[in_delay]
+        # R_e(t) = p0 * exp(-a*(2d - t)) + sigma2 * exp(-a*t) * (1 - exp(-2a(d-t)))
+        # Written with -expm1 so a*d << 1 has zero catastrophic cancellation.
+        r_in = p0 * np.exp(-a * (2.0 * d - t_in)) + sigma2 * np.exp(-a * t_in) * (
+            -np.expm1(-2.0 * a * (d - t_in))
+        )
+        out[in_delay] = r_in / pd
+    past_delay = ~in_delay
+    if np.any(past_delay) and p0 > 0.0 and not math.isinf(a_cl):
+        t_out = tau_arr[past_delay]
+        gamma = (p0 / pd) * math.exp(-a * d)
+        out[past_delay] = gamma * np.exp(-a_cl * (t_out - d))
+    return out
+
+
+def delayed_ou_quadratic_bandwidth_matrix_hz(
+    *,
+    sigma2_m2: NDArray[np.float64],
+    p0_m2: NDArray[np.float64],
+    a_s_inv: NDArray[np.float64],
+    a_cl_s_inv: NDArray[np.float64],
+    latency_s: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Exact quadratic-leakage effective bandwidth matrix f_{jk} = 1 / (4 I_{jk})
+    for pairs of independent delayed Kalman-Bucy OU residuals, where
+    ``I_{jk} = int_0^inf rho_j(tau) rho_k(tau) dtau``.
+
+    Matches ``f_j + f_k`` in the zero-delay and open-loop exponential limits
+    and ``3 / (4 d)`` in the bright latency-dominated limit ``p0 -> 0, a d << 1``.
+    """
+
+    s2 = np.asarray(sigma2_m2, dtype=np.float64)
+    p0 = np.asarray(p0_m2, dtype=np.float64)
+    a = np.asarray(a_s_inv, dtype=np.float64)
+    a_cl = np.asarray(a_cl_s_inv, dtype=np.float64)
+    d = np.asarray(latency_s, dtype=np.float64)
+    k_n = int(s2.size)
+    out = np.zeros((k_n, k_n), dtype=np.float64)
+    if k_n == 0:
+        return out
+    gl_x, gl_w = np.polynomial.legendre.leggauss(12)
+
+    def _gl_integral(lo: float, hi: float, i: int, j: int) -> float:
+        if hi <= lo:
+            return 0.0
+        half = 0.5 * (hi - lo)
+        mid = 0.5 * (hi + lo)
+        nodes = mid + half * gl_x
+        ri = _delayed_ou_norm_autocorr(
+            nodes,
+            sigma2=float(s2[i]),
+            p0=float(p0[i]),
+            a=float(a[i]),
+            a_cl=float(a_cl[i]),
+            d=float(d[i]),
+        )
+        rj = _delayed_ou_norm_autocorr(
+            nodes,
+            sigma2=float(s2[j]),
+            p0=float(p0[j]),
+            a=float(a[j]),
+            a_cl=float(a_cl[j]),
+            d=float(d[j]),
+        )
+        return float(half * np.dot(gl_w, ri * rj))
+
+    for i in range(k_n):
+        for j in range(i, k_n):
+            di = float(d[i])
+            dj = float(d[j])
+            d_min = min(di, dj)
+            d_max = max(di, dj)
+            integral = 0.0
+            if d_min > 0.0:
+                integral += _gl_integral(0.0, d_min, i, j)
+            if d_max > d_min:
+                # Subdivide if the shorter-latency mode decays steeply inside [d_min, d_max].
+                fast_rate = float(a_cl[i]) if di < dj else float(a_cl[j])
+                if math.isfinite(fast_rate) and fast_rate > 0.0:
+                    split = min(d_max, d_min + 10.0 / fast_rate)
+                    integral += _gl_integral(d_min, split, i, j)
+                    if split < d_max:
+                        integral += _gl_integral(split, d_max, i, j)
+                elif not math.isinf(fast_rate):
+                    integral += _gl_integral(d_min, d_max, i, j)
+            # Analytic exponential tail on [d_max, inf)
+            rate_sum = float(a_cl[i]) + float(a_cl[j])
+            if math.isfinite(rate_sum) and rate_sum > 0.0:
+                ri_end = float(
+                    _delayed_ou_norm_autocorr(
+                        np.array([d_max]),
+                        sigma2=float(s2[i]),
+                        p0=float(p0[i]),
+                        a=float(a[i]),
+                        a_cl=float(a_cl[i]),
+                        d=di,
+                    )[0]
+                )
+                rj_end = float(
+                    _delayed_ou_norm_autocorr(
+                        np.array([d_max]),
+                        sigma2=float(s2[j]),
+                        p0=float(p0[j]),
+                        a=float(a[j]),
+                        a_cl=float(a_cl[j]),
+                        d=dj,
+                    )[0]
+                )
+                integral += (ri_end * rj_end) / rate_sum
+            f_ij = 1.0 / (4.0 * integral) if integral > 0.0 else math.inf
+            out[i, j] = f_ij
+            out[j, i] = f_ij
+    return out
+
+
+def delayed_ou_exponential_cross_bandwidth_hz(
+    *,
+    sigma2_m2: NDArray[np.float64],
+    p0_m2: NDArray[np.float64],
+    a_s_inv: NDArray[np.float64],
+    a_cl_s_inv: NDArray[np.float64],
+    latency_s: NDArray[np.float64],
+    f_exp_hz: float,
+) -> NDArray[np.float64]:
+    """Exact cross-term effective bandwidth ``f_cross_k = 1 / (4 I_k)`` for a
+    delayed Kalman-Bucy OU fiber residual multiplied by an independent
+    exponential piston process of effective bandwidth ``f_exp_hz``:
+
+        I_k = int_0^inf exp(-4 f_exp_hz tau) * rho_k(tau) dtau.
+
+    Matches ``f_exp_hz + f_k`` in the zero-delay and open-loop exponential
+    limits and uses the exact closed-form integral of the piecewise delayed-OU
+    autocorrelation on ``[0, d]`` and ``[d, inf)``.
+    """
+
+    s2 = np.asarray(sigma2_m2, dtype=np.float64)
+    p0 = np.asarray(p0_m2, dtype=np.float64)
+    a = np.asarray(a_s_inv, dtype=np.float64)
+    a_cl = np.asarray(a_cl_s_inv, dtype=np.float64)
+    d = np.asarray(latency_s, dtype=np.float64)
+    k_n = int(s2.size)
+    out = np.zeros(k_n, dtype=np.float64)
+    b = 4.0 * max(float(f_exp_hz), 0.0)
+    for i in range(k_n):
+        si = float(s2[i])
+        p0i = float(p0[i])
+        ai = float(a[i])
+        acli = float(a_cl[i])
+        di = max(float(d[i]), 0.0)
+        e_m2ad = math.exp(-2.0 * ai * di)
+        v0 = p0i * e_m2ad + si * (1.0 - e_m2ad)
+        if v0 <= 0.0:
+            out[i] = math.inf
+            continue
+        if di > 0.0:
+            apb = ai + b
+            term1 = (
+                si * (-math.expm1(-apb * di)) / apb
+                if apb > 0.0
+                else si * di
+            )
+            amb = ai - b
+            # Factor e^{-2 a d} inside so every exponent is non-positive,
+            # preventing overflow for arbitrary positive a, b, d:
+            #   e^{-2 a d} * (e^{(a - b) d} - 1) / (a - b)
+            #   = (e^{-(a + b) d} - e^{-2 a d}) / (a - b).
+            if abs(amb) * di < 1.0e-6:
+                term2 = (p0i - si) * di * math.exp(-0.5 * (3.0 * ai + b) * di)
+            else:
+                term2 = (p0i - si) * (math.exp(-apb * di) - e_m2ad) / amb
+        else:
+            term1 = 0.0
+            term2 = 0.0
+        tail_rate = acli + b
+        if p0i > 0.0 and math.isfinite(tail_rate) and tail_rate > 0.0:
+            term3 = p0i * math.exp(-(ai + b) * di) / tail_rate
+        else:
+            term3 = 0.0
+        integral = (term1 + term2 + term3) / v0
+        out[i] = 1.0 / (4.0 * integral) if integral > 0.0 else math.inf
+    return out
+
+
+def projected_within_telescope_covariance_m2(
+    *,
+    mode_variance_m2: float,
+    telescope_indices: Sequence[int] | NDArray[np.intp],
+) -> NDArray[np.float64]:
+    """Exact within-telescope projected fiber covariance ``sigma_mode^2 * P``.
+
+    When the inter-telescope common mode is tracked by a separate loop, the
+    remaining within-telescope fiber OPD spans the subspace orthogonal to the
+    per-telescope mean vector: ``P_g = I_{n_g} - 1 1^T / n_g`` on each
+    telescope ``g``. Giving each orthonormal within-telescope eigenmode full
+    variance ``mode_variance_m2`` (no double projection) produces marginal
+    per-fiber variance ``((n_g - 1) / n_g) * mode_variance_m2`` and zero
+    projection onto the inter-telescope common mode.
+    """
+
+    var = float(mode_variance_m2)
+    if not (math.isfinite(var) and var >= 0.0):
+        raise ValueError(f"mode_variance_m2 must be finite and >= 0, got {mode_variance_m2!r}")
+    tel_ids = np.asarray(telescope_indices, dtype=np.intp)
+    if tel_ids.ndim != 1 or tel_ids.size == 0:
+        raise ValueError("telescope_indices must be a non-empty 1-D integer sequence.")
+    n = tel_ids.size
+    cov = np.zeros((n, n), dtype=np.float64)
+    if var == 0.0:
+        return cov
+    for tel in np.unique(tel_ids):
+        idx = np.flatnonzero(tel_ids == tel)
+        k = idx.size
+        if k <= 1:
+            continue
+        proj = np.eye(k, dtype=np.float64) - np.full((k, k), 1.0 / k, dtype=np.float64)
+        cov[np.ix_(idx, idx)] = var * proj
+    return cov
 
 
 @dataclass(frozen=True)

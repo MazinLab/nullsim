@@ -48,11 +48,16 @@ departs from KILO's Gaussian envelope beyond about 0.5 lambda/D.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Literal
 
 import numpy as np
 from numpy.typing import NDArray
 
 from nullsim.physics.imaging import compute_beam_patterns
+from nullsim.physics.pupil_geometry import (
+    keck_sector_angular_coupling_amplitude,
+    keck_sector_smf_geometry,
+)
 from nullsim.physics.realized_null import normalized_wavelength_weights
 from nullsim.physics.ruilier_cassaing import angular_coupling_amplitude
 
@@ -87,6 +92,21 @@ def stellar_input_field(
     return np.sqrt(coupling * areas).astype(np.complex128)
 
 
+def _default_sector_bisectors(
+    n_modes: int,
+    sector_bisector_angles_rad: NDArray[np.float64] | Sequence[float] | None,
+) -> NDArray[np.float64]:
+    if sector_bisector_angles_rad is not None:
+        arr = np.asarray(sector_bisector_angles_rad, dtype=np.float64)
+        if arr.shape != (n_modes,):
+            raise ValueError(
+                f"sector_bisector_angles_rad must have shape ({n_modes},), got {arr.shape}."
+            )
+        return arr
+    bis = np.asarray(keck_sector_smf_geometry().bisector_angles_rad, dtype=np.float64)
+    return bis[np.arange(n_modes) % bis.size]
+
+
 def planet_input_field(
     positions_m: NDArray[np.float64],
     coupling_per_sub: NDArray[np.float64],
@@ -95,6 +115,10 @@ def planet_input_field(
     wavelength_m: float,
     separation_rad: float,
     position_angle_rad: float,
+    *,
+    subaperture_shape: Literal["circle", "sector"] = "circle",
+    sector_bisector_angles_rad: NDArray[np.float64] | Sequence[float] | None = None,
+    sector_design_wavelength_m: float | None = None,
 ) -> NDArray[np.complex128]:
     """Off-axis planet field per sub-aperture for a single wavelength.
 
@@ -129,16 +153,31 @@ def planet_input_field(
     opd_m = pos[:, 0] * alpha + pos[:, 1] * beta
     phase = (2.0 * np.pi / float(wavelength_m)) * opd_m
 
-    amplitude = np.sqrt(coupling * areas)
+    amplitude = np.sqrt(coupling * areas).astype(np.complex128)
     if sub_diameters_m is not None:
-        amplitude = amplitude * np.asarray(
-            angular_coupling_amplitude(
-                separation_rad,
-                np.asarray(sub_diameters_m, dtype=np.float64),
-                float(wavelength_m),
-            ),
-            dtype=np.float64,
-        )
+        if subaperture_shape == "sector":
+            bisectors = _default_sector_bisectors(pos.shape[0], sector_bisector_angles_rad)
+            ang = np.asarray(
+                keck_sector_angular_coupling_amplitude(
+                    separation_rad,
+                    float(wavelength_m),
+                    position_angle_rad=float(position_angle_rad),
+                    bisector_angle_rad=bisectors,
+                    return_complex=True,
+                    design_wavelength_m=sector_design_wavelength_m,
+                ),
+                dtype=np.complex128,
+            )
+            amplitude = amplitude * ang
+        else:
+            amplitude = amplitude * np.asarray(
+                angular_coupling_amplitude(
+                    separation_rad,
+                    np.asarray(sub_diameters_m, dtype=np.float64),
+                    float(wavelength_m),
+                ),
+                dtype=np.float64,
+            )
     return (amplitude * np.exp(1j * phase)).astype(np.complex128)
 
 
@@ -156,6 +195,11 @@ def compute_planet_throughput_vs_separation(
     input_transport_scales: NDArray[np.complex128] | None = None,
     wavelength_weights: NDArray[np.float64] | None = None,
     piston_covariance_m2: NDArray[np.float64] | None = None,
+    fiber_phase_noise_rms_rad: float = 0.0,
+    mode_group_indices: NDArray[np.intp] | Sequence[int] | None = None,
+    subaperture_shape: Literal["circle", "sector"] = "circle",
+    sector_bisector_angles_rad: NDArray[np.float64] | Sequence[float] | None = None,
+    sector_design_wavelength_m: float | None = None,
 ) -> NDArray[np.float64]:
     """Band- and PA-averaged planet throughput vs separation.
 
@@ -255,6 +299,7 @@ def compute_planet_throughput_vs_separation(
         )
     ]
     covariance = None
+    structure_m2 = None
     if piston_covariance_m2 is not None:
         covariance = np.asarray(piston_covariance_m2, dtype=np.float64)
         if covariance.shape != (n_modes, n_modes):
@@ -264,6 +309,23 @@ def compute_planet_throughput_vs_separation(
             )
         variance = np.diag(covariance)
         structure_m2 = variance[:, np.newaxis] + variance[np.newaxis, :] - 2.0 * covariance
+    fiber_phase_structure_rad2: NDArray[np.float64] | None = None
+    if float(fiber_phase_noise_rms_rad) > 0.0:
+        sigma_f2 = float(fiber_phase_noise_rms_rad) ** 2
+        if mode_group_indices is not None:
+            groups = np.asarray(mode_group_indices, dtype=np.intp)
+            if groups.shape != (n_modes,):
+                raise ValueError(
+                    "compute_planet_throughput_vs_separation: mode_group_indices "
+                    f"must have shape ({n_modes},); got {groups.shape}."
+                )
+            same_group = groups[:, np.newaxis] == groups[np.newaxis, :]
+            fiber_phase_structure_rad2 = np.where(same_group, 0.0, 2.0 * sigma_f2)
+        else:
+            fiber_phase_structure_rad2 = (
+                2.0 * sigma_f2 * (1.0 - np.eye(n_modes, dtype=np.float64))
+            )
+    has_phase_cov = structure_m2 is not None or fiber_phase_structure_rad2 is not None
     transport = _input_transport_scales(
         input_transport_scales,
         n_wl=n_wl,
@@ -285,10 +347,17 @@ def compute_planet_throughput_vs_separation(
     for w_idx in range(n_wl):
         u_dark = u_array[dark_idx, :, w_idx]  # (n_dark, M)
         wavelength = float(wavelengths_arr[w_idx])
-        if covariance is not None:
+        if has_phase_cov:
             k = 2.0 * np.pi / wavelength
+            phase_struct = (
+                k * k * structure_m2
+                if structure_m2 is not None
+                else np.zeros((n_modes, n_modes), dtype=np.float64)
+            )
+            if fiber_phase_structure_rad2 is not None:
+                phase_struct = phase_struct + fiber_phase_structure_rad2
             dark_form = (u_dark.conj().T @ u_dark) * np.exp(
-                -0.5 * k * k * structure_m2
+                -0.5 * phase_struct
             )  # Q * G, (M, M)
         transport_wl = transport[:, w_idx, :]  # (n_states, M)
         transported_star_power = np.sum(
@@ -300,15 +369,16 @@ def compute_planet_throughput_vs_separation(
                 "compute_planet_throughput_vs_separation: transported "
                 "star_total_power is zero; check input_transport_scales."
             )
+        sector_bisectors = (
+            _default_sector_bisectors(positions.shape[0], sector_bisector_angles_rad)
+            if (sub_diameters is not None and subaperture_shape == "sector")
+            else None
+        )
+        if sector_bisectors is not None:
+            unique_bis, inv_bis_idx = np.unique(sector_bisectors, return_inverse=True)
+        else:
+            unique_bis, inv_bis_idx = None, None
         for i, sep in enumerate(seps):
-            if sub_diameters is not None:
-                amplitudes = base_amplitudes * np.asarray(
-                    angular_coupling_amplitude(sep, sub_diameters, wavelength),
-                    dtype=np.float64,
-                )
-            else:
-                amplitudes = base_amplitudes
-
             # (n_pa, M) planet phase factors for this (wl, sep).
             sin_pa, cos_pa = pa_trig[i]
             opd = sep * (
@@ -316,12 +386,36 @@ def compute_planet_throughput_vs_separation(
                 + np.outer(cos_pa, positions[:, 1])
             )
             planet_phase = np.exp(1j * (2.0 * np.pi / wavelength) * opd)
+            if sub_diameters is not None and subaperture_shape == "sector" and unique_bis is not None:
+                pa_grid_i = np.arctan2(sin_pa, cos_pa)
+                # Evaluate exact complex overlap on unique sector orientations
+                # (at most 6) and broadcast to all M chip modes.
+                sec_unique = np.asarray(
+                    keck_sector_angular_coupling_amplitude(
+                        float(sep),
+                        wavelength,
+                        position_angle_rad=pa_grid_i[:, np.newaxis],
+                        bisector_angle_rad=unique_bis[np.newaxis, :],
+                        return_complex=True,
+                        design_wavelength_m=sector_design_wavelength_m,
+                    ),
+                    dtype=np.complex128,
+                )
+                sec_ang = sec_unique[:, inv_bis_idx]
+                pa_fields = base_amplitudes[np.newaxis, :] * sec_ang * planet_phase
+            else:
+                if sub_diameters is not None:
+                    amplitudes = base_amplitudes * np.asarray(
+                        angular_coupling_amplitude(sep, sub_diameters, wavelength),
+                        dtype=np.float64,
+                    )
+                else:
+                    amplitudes = base_amplitudes
+                pa_fields = amplitudes[np.newaxis, :] * planet_phase
             planet_fields = (
-                amplitudes[np.newaxis, np.newaxis, :]
-                * planet_phase[np.newaxis, :, :]
-                * transport_wl[:, np.newaxis, :]
+                pa_fields[np.newaxis, :, :] * transport_wl[:, np.newaxis, :]
             )  # (n_states, n_pa, M)
-            if covariance is None:
+            if not has_phase_cov:
                 outputs = np.einsum("dm,spm->spd", u_dark, planet_fields)
                 dark_power = np.sum(np.abs(outputs) ** 2, axis=2)  # (n_states, n_pa)
             else:
@@ -346,6 +440,9 @@ def dark_port_transmission_map(
     l_coords_rad: NDArray[np.float64],
     m_coords_rad: NDArray[np.float64],
     wavelength_indices: Sequence[int],
+    subaperture_shape: Literal["circle", "sector"] = "circle",
+    sector_bisector_angles_rad: NDArray[np.float64] | Sequence[float] | None = None,
+    sector_design_wavelength_m: float | None = None,
 ) -> NDArray[np.float64]:
     """Return a 2-D summed dark-port transmission map.
 
@@ -470,6 +567,9 @@ def dark_port_transmission_map(
             m_coords=m_coords,
             sub_diameters_m=sub_diameters,
             wavelength_m=wavelength if sub_diameters is not None else None,
+            subaperture_shape=subaperture_shape,
+            sector_bisector_angles_rad=sector_bisector_angles_rad,
+            sector_design_wavelength_m=sector_design_wavelength_m,
         )
         transmission += np.sum(beams, axis=0) / star_total_power
 

@@ -742,11 +742,12 @@ def test_char_max_r_uses_characterization_band_and_r_interval(
     band = {"band_lambda_m": 1.25e-6, "band_bandwidth_m": 0.2e-6}
 
     # Item 3, real primitive: 0.1 Hz planet on 1 Hz leakage over 4 h reaches
-    # R = 45.4 with the default floor of 1 (direct max_spectral_resolution
-    # call); with the stage's floor of 300 no R in [300, cap] qualifies, so 0.
+    # exact R = 500/11 = 45.4545... with the default floor of 1 (direct
+    # max_spectral_resolution call); with the stage's floor of 300 no R in
+    # [300, cap] qualifies, so 0.
     assert _char_max_resolving_power(
         record, char={**band, "resolving_power_floor": 1.0}, **common
-    ) == pytest.approx(45.4465850821492, rel=1.0e-9)
+    ) == pytest.approx(500.0 / 11.0, rel=1.0e-6)
     assert _char_max_resolving_power(
         record, char={**band, "resolving_power_floor": 300.0}, **common
     ) == 0.0
@@ -1161,3 +1162,480 @@ def _state() -> SimulationState:
         field=field,
         results=results,
     )
+
+
+def test_survey_rows_scale_snr_det_to_host_jmag_and_preserve_host_char(
+    tmp_path: Path,
+) -> None:
+    """Host-flux-consistent snr_det_4h scales with host J mag while keeping
+    sky/dark unscaled; borrowed curves keep host characterization metadata."""
+
+    from nullsim.outputs.paper import _survey_rows
+
+    seps = np.array([0.1, 1.0e7])
+    cc = np.array(
+        [(0.1, 1.0e-7), (1.0e7, 1.0e-7)],
+        dtype=[("separation_mas", np.float64), ("contrast", np.float64)],
+    )
+
+    def cell(jmag: float, *, with_curve: bool, char_tp: float) -> RunRecord:
+        results = Results(contrast_curve=cc).add_component(
+            "performance.standard",
+            {
+                "stellar_rate_hz_total": 1.0e8,
+                "dark_detected_fraction": 1.0,
+                "n_dark_ports": 11,
+                "integration_time_s": 14400.0,
+                "eps_systematic_used": 0.0,
+                "servo_bw_hz": 1000.0,
+                "with_fringe_tracking": True,
+                "sky_rate_hz_per_port": 0.0,
+                "dark_rate_hz_per_port": 0.0,
+            },
+        )
+        results = results.add_component(
+            "sensitivity.detection_curve",
+            {
+                "separations_mas": seps,
+                "planet_throughputs": np.full(2, 0.2),
+                "effective_null_with_disk_by_separation": np.full(2, 1.0e-4),
+                "realized_null_depth_kilo": 1.0e-4,
+                "null_instability": 0.0,
+            },
+        )
+        results = results.add_component(
+            "characterization.spectro",
+            {
+                "spectro_throughput": char_tp,
+                "realized_spectro_floor": 1.0e-5,
+                "eps_systematic": 0.0,
+                "servo_bw_hz": 1000.0,
+                "spectro_indices": np.array([1], dtype=np.intp),
+                "D": 0.0,
+            },
+        )
+        if with_curve:
+            results = results.add_component(
+                "characterization.detection_curve",
+                {
+                    "detected_stellar_rate_hz": 1.0e8,
+                    "separations_mas": seps,
+                    "spectro_throughput_per_anchor": np.full(2, 0.5),
+                    "spectro_static_leak_fraction_per_anchor": np.full(2, 1.0e-7),
+                    "realized_spectro_floor_per_anchor": np.full(2, 1.0e-5),
+                    "spectro_leak_fraction_per_anchor": np.full(2, 1.01e-5),
+                    "eps_systematic": 0.0,
+                },
+            )
+        return RunRecord(
+            config=_config(),
+            result=RunResult(
+                state=replace(_state(), results=results),
+                diagnostics={},
+                timings=(),
+                cache_hit_count=0,
+                config_hash="cfg",
+            ),
+            run_dir=tmp_path,
+            coord_tuple=(("scene.star.jmag", jmag),),
+        )
+
+    collection = RunCollection(
+        config=_config(),
+        records=(
+            cell(4.0, with_curve=True, char_tp=0.40),
+            cell(6.0, with_curve=False, char_tp=0.25),
+        ),
+        output_dir=tmp_path,
+    )
+    rows = _survey_rows(collection)
+    by_name = {r["name"]: r for r in rows}
+    # 51 Peg b (J=4.66) is fainter than cell J=4.0 -> snr_det_4h strictly below unscaled cell limit.
+    peg = by_name["51 Peg b"]
+    unscaled_snr = 5.0 * peg["reflected_contrast"] / 1.0e-7
+    assert peg["snr_det_4h"] < unscaled_snr
+    # Host near J=6 borrows J=4 curve but keeps J=6's own char_spectro_throughput (0.25, not 0.40).
+    borrowed = [r for r in rows if 5.2 < float(r["host_jmag"] or 0.0) < 6.8]
+    assert borrowed
+    assert borrowed[0]["char_spectro_throughput"] == pytest.approx(0.25)
+    assert borrowed[0]["char_metadata_from_donor"] == 0
+
+
+def test_characterization_curve_feasibility_uses_per_anchor_realized_floor() -> None:
+    """Each anchor must be gated against its own realized_spectro_floor_per_anchor
+    rather than the curve-wide median."""
+
+    from nullsim.outputs.paper import _characterization_curve_feasible_mask
+
+    payload = {
+        "enforce_null_constraint": True,
+        "null_floor": 1.0e-6,
+        # Curve median is 5e-6, but anchor 0 has floor 1e-6 (no slack) and anchor 1 has 1e-5.
+        "realized_spectro_floor": 5.0e-6,
+        "realized_spectro_floor_per_anchor": np.array([1.0e-6, 1.0e-5]),
+        "optimization_success_per_anchor": np.array([True, True]),
+        "full_band_constraint_margin_per_anchor": np.array([-3.0e-6, -3.0e-6]),
+    }
+    mask = _characterization_curve_feasible_mask(payload, (2,))
+    assert list(mask) == [False, True]
+
+
+def test_pdi_row_honors_recover_both_qu_false(tmp_path: Path) -> None:
+    """Single-Stokes Q_phi mode (recover_both_qu=False) increases PDI SNR by sqrt(2)
+    when a performance.pdi stage sets recover_both_qu=False."""
+
+    import math
+
+    from nullsim.config.schema import PipelineConfig, StageSpec
+    from nullsim.outputs.paper import _pdi_row
+
+    row = {
+        "name": "Test b",
+        "radius_rearth": 1.5,
+        "planet_signal_rate_dark": 10.0,
+        "leakage_rate_dark": 1.0e5,
+        "sky_rate_per_dark_port": 0.0,
+        "dark_rate_per_dark_port": 0.0,
+        "snr_det_4h": 5.0,
+    }
+    cfg_qu = _config()
+    cfg_q = cfg_qu.model_copy(
+        update={
+            "pipeline": PipelineConfig(
+                stages=(
+                    *cfg_qu.pipeline.stages,
+                    StageSpec(
+                        id="pdi",
+                        type="performance.pdi",
+                        recover_both_qu=False,
+                        modulation_period_s=1.0e-3,
+                    ),
+                )
+            )
+        }
+    )
+    out_qu = _pdi_row(row, _collection(cfg_qu, _state(), tmp_path))
+    out_q = _pdi_row(row, _collection(cfg_q, _state(), tmp_path))
+    assert out_qu is not None and out_q is not None
+    assert out_qu["pdi_recover_both_qu"] is True
+    assert out_q["pdi_recover_both_qu"] is False
+    # Photon-noise-dominated PDI gains ~sqrt(2) (tiny 2e-5 HWP systematic shift).
+    assert out_q["snr_pdi_continuous_4h"] / out_qu["snr_pdi_continuous_4h"] == pytest.approx(
+        math.sqrt(2.0), rel=1.0e-4
+    )
+
+
+def test_contrast_limit_all_invalid_suppresses_detection_snr(tmp_path: Path) -> None:
+    """An existing contrast curve with no valid entries must return NaN (SNR=0),
+    not None (absent curve)."""
+
+    from nullsim.outputs.paper import _contrast_limit_at, _detection_snr_for_planet
+
+    bad_cc = np.array(
+        [(10.0, float("nan")), (20.0, float("inf"))],
+        dtype=[("separation_mas", np.float64), ("contrast", np.float64)],
+    )
+    results = Results(contrast_curve=bad_cc).add_component(
+        "performance.standard",
+        {
+            "stellar_rate_hz_total": 1.0e8,
+            "dark_detected_fraction": 1.0,
+            "n_dark_ports": 11,
+            "integration_time_s": 3600.0,
+            "eps_systematic_used": 0.0,
+            "servo_bw_hz": 1000.0,
+            "with_fringe_tracking": True,
+            "sky_rate_hz_per_port": 0.0,
+            "dark_rate_hz_per_port": 0.0,
+        },
+    )
+    rec = RunRecord(
+        config=_config(),
+        result=RunResult(
+            state=replace(_state(), results=results),
+            diagnostics={},
+            timings=(),
+            cache_hit_count=0,
+            config_hash="cfg",
+        ),
+        run_dir=tmp_path,
+        coord_tuple=(),
+    )
+    limit = _contrast_limit_at(rec, 15.0)
+    assert limit is not None and not np.isfinite(limit)
+    snr = _detection_snr_for_planet(
+        record=rec,
+        sensitivity=None,
+        reflected_contrast=1.0e-6,
+        separation_mas=15.0,
+        throughput_dark=0.5,
+        effective_null=1.0e-5,
+        stellar_rate_hz=1.0e8,
+        jmag_flux_scale=1.0,
+        contrast_limit=limit,
+    )
+    assert snr == 0.0
+
+
+def test_pdi_row_and_latex_table_label_quadrature_peak_polarization(
+    tmp_path: Path,
+) -> None:
+    """Quadrature PDI outputs label peak |P| accurately and drop the stale
+    Rp >= 1.5 R_earth caption claim (#79)."""
+
+    from nullsim.outputs.paper import _latex_pdi_table, _pdi_row
+
+    rec = RunRecord(
+        config=_config(),
+        result=RunResult(
+            state=_state(),
+            diagnostics={},
+            timings=(),
+            cache_hit_count=0,
+            config_hash="cfg",
+        ),
+        run_dir=tmp_path,
+        coord_tuple=(),
+    )
+    collection = RunCollection(
+        config=_config(),
+        records=(rec,),
+        output_dir=tmp_path,
+    )
+    row_quad = _pdi_row(
+        {
+            "name": "GJ 411 b",
+            "host_jmag": 4.2,
+            "ang_sep_mas": 31.0,
+            "radius_rearth": 1.3,
+            "planet_signal_rate_dark": 10.0,
+            "leakage_rate_dark": 1000.0,
+            "sky_rate_per_dark_port": 100.0,
+            "dark_rate_per_dark_port": 0.0,
+            "snr_det_4h": 5.0,
+            "lambert_phase_convention": "quadrature",
+        },
+        collection,
+    )
+    assert row_quad is not None
+    assert row_quad["pol_phase_convention"] == "quadrature"
+    assert row_quad["pol_fraction"] == pytest.approx(row_quad["pol_fraction_orbit_avg"])
+    tex = _latex_pdi_table([row_quad])
+    assert "quadrature peak" in tex
+    assert "1.5\\,R_\\oplus" not in tex
+
+    # #96/#97: CSV columns include pol_fraction & pol_phase_convention, and
+    # invalid separations yield zero PDI SNR even with positive stored rates.
+    from nullsim.outputs.paper import _pdi_table_columns
+
+    cols = _pdi_table_columns()
+    assert "pol_fraction" in cols
+    assert "pol_phase_convention" in cols
+    row_invalid = _pdi_row(
+        {
+            "name": "OutOfRange b",
+            "host_jmag": 4.2,
+            "ang_sep_mas": 5000.0,
+            "radius_rearth": 1.3,
+            "planet_signal_rate_dark": 10.0,
+            "leakage_rate_dark": 1000.0,
+            "sky_rate_per_dark_port": 100.0,
+            "dark_rate_per_dark_port": 0.0,
+            "snr_det_4h": 0.0,
+            "separation_valid": False,
+            "lambert_phase_convention": "quadrature",
+        },
+        collection,
+    )
+    assert row_invalid is not None
+    assert row_invalid["snr_pdi_continuous_4h"] == 0.0
+    assert row_invalid["snr_char_pdi_continuous_4h"] == 0.0
+    assert row_invalid["pdi_advantage_4h"] == 0.0
+    assert "separation_valid" in cols
+
+    from nullsim.outputs.paper import _pdi_hwp_rotation_rate_hz
+
+    base_state = _state()
+    unmod_state = replace(
+        base_state,
+        results=base_state.results.add_component(
+            "performance.pdi", {"imperfection_budget": {"modulation_period_s": 0.0}}
+        ),
+    )
+    unmod_collection = RunCollection(
+        config=_config(),
+        records=(replace(rec, result=replace(rec.result, state=unmod_state)),),
+        output_dir=tmp_path,
+    )
+    assert _pdi_hwp_rotation_rate_hz(unmod_collection) == 0.0
+    unmod_row = _pdi_row(
+        {
+            "name": "Ceiled b",
+            "host_jmag": 4.2,
+            "ang_sep_mas": 31.0,
+            "radius_rearth": 1.3,
+            "planet_signal_rate_dark": 1.0,
+            "leakage_rate_dark": 1000.0,
+            "sky_rate_per_dark_port": 0.0,
+            "dark_rate_per_dark_port": 0.0,
+            "snr_det_4h": 1.0,
+            "lambert_phase_convention": "quadrature",
+        },
+        unmod_collection,
+    )
+    assert unmod_row is not None
+    assert np.isinf(unmod_row["t5sigma_pdi_continuous_h"])
+
+
+def test_pdi_row_breaks_jmag_ties_by_saved_pdi_metadata(tmp_path: Path) -> None:
+    """When multiple records share host J mag, saved PDI metadata selects the
+    matching record's optical imperfection budget regardless of record order."""
+
+    from nullsim.config.schema import PipelineConfig, StageSpec
+    from nullsim.outputs.paper import _pdi_row
+
+    base_cfg = _config()
+    cfg_mod_30 = base_cfg.model_copy(
+        update={
+            "scene": base_cfg.scene.model_copy(
+                update={"star": base_cfg.scene.star.model_copy(update={"jmag": 5.0})}
+            ),
+            "pipeline": PipelineConfig(
+                stages=(
+                    *base_cfg.pipeline.stages,
+                    StageSpec(
+                        id="pdi",
+                        type="performance.pdi",
+                        modulation_period_s=0.01,
+                        cmrr_db=30.0,
+                    ),
+                )
+            ),
+        }
+    )
+    cfg_unmod_40 = base_cfg.model_copy(
+        update={
+            "scene": base_cfg.scene.model_copy(
+                update={"star": base_cfg.scene.star.model_copy(update={"jmag": 5.0})}
+            ),
+            "pipeline": PipelineConfig(
+                stages=(
+                    *base_cfg.pipeline.stages,
+                    StageSpec(
+                        id="pdi",
+                        type="performance.pdi",
+                        modulation_period_s=0.0,
+                        cmrr_db=40.0,
+                    ),
+                )
+            ),
+        }
+    )
+    rec_a = RunRecord(
+        config=cfg_mod_30,
+        result=RunResult(
+            state=_state(), diagnostics={}, timings=(), cache_hit_count=0, config_hash="a"
+        ),
+        run_dir=tmp_path,
+        coord_tuple=(("scene.star.jmag", 5.0), ("pdi_case", "a")),
+    )
+    rec_b = RunRecord(
+        config=cfg_unmod_40,
+        result=RunResult(
+            state=_state(), diagnostics={}, timings=(), cache_hit_count=0, config_hash="b"
+        ),
+        run_dir=tmp_path,
+        coord_tuple=(("scene.star.jmag", 5.0), ("pdi_case", "b")),
+    )
+    saved_row = {
+        "name": "Tied b",
+        "host_jmag": 5.0,
+        "ang_sep_mas": 31.0,
+        "radius_rearth": 1.3,
+        "planet_signal_rate_dark": 10.0,
+        "leakage_rate_dark": 1.0e7,
+        "sky_rate_per_dark_port": 0.0,
+        "dark_rate_per_dark_port": 0.0,
+        "snr_det_4h": 5.0,
+        "pdi_hwp_rotation_rate_hz": 0.0,
+    }
+    out_ab = _pdi_row(
+        saved_row, RunCollection(config=cfg_mod_30, records=(rec_a, rec_b), output_dir=tmp_path)
+    )
+    out_ba = _pdi_row(
+        saved_row, RunCollection(config=cfg_unmod_40, records=(rec_b, rec_a), output_dir=tmp_path)
+    )
+    assert out_ab is not None and out_ba is not None
+    assert out_ab["pdi_imperfection_budget"]["cmrr_db"] == 40.0
+    assert out_ba["pdi_imperfection_budget"]["cmrr_db"] == 40.0
+    assert out_ab["snr_pdi_continuous_4h"] == pytest.approx(
+        out_ba["snr_pdi_continuous_4h"], rel=1e-12
+    )
+
+
+def test_pdi_row_uses_matched_record_dark_port_count(tmp_path: Path) -> None:
+    """In port-allocation sweeps, PDI background uses the matched record's
+    n_dark_ports_per_arm rather than the first cell's."""
+
+    from nullsim.outputs.paper import _pdi_row
+
+    base_cfg = _config()
+    cfg6 = base_cfg.model_copy(
+        update={
+            "scene": base_cfg.scene.model_copy(
+                update={"star": base_cfg.scene.star.model_copy(update={"jmag": 4.0})}
+            )
+        }
+    )
+    cfg11 = base_cfg.model_copy(
+        update={
+            "scene": base_cfg.scene.model_copy(
+                update={"star": base_cfg.scene.star.model_copy(update={"jmag": 6.0})}
+            )
+        }
+    )
+    s6 = replace(
+        _state(),
+        results=_state().results.add_component(
+            "performance.pdi", {"n_dark_ports_per_arm": 6}
+        ),
+    )
+    s11 = replace(
+        _state(),
+        results=_state().results.add_component(
+            "performance.pdi", {"n_dark_ports_per_arm": 11}
+        ),
+    )
+    r6 = RunRecord(
+        config=cfg6,
+        result=RunResult(
+            state=s6, diagnostics={}, timings=(), cache_hit_count=0, config_hash="6"
+        ),
+        run_dir=tmp_path,
+        coord_tuple=(("scene.star.jmag", 4.0),),
+    )
+    r11 = RunRecord(
+        config=cfg11,
+        result=RunResult(
+            state=s11, diagnostics={}, timings=(), cache_hit_count=0, config_hash="11"
+        ),
+        run_dir=tmp_path,
+        coord_tuple=(("scene.star.jmag", 6.0),),
+    )
+    col = RunCollection(config=cfg6, records=(r6, r11), output_dir=tmp_path)
+    out = _pdi_row(
+        {
+            "name": "Port11 b",
+            "host_jmag": 6.0,
+            "ang_sep_mas": 31.0,
+            "radius_rearth": 1.5,
+            "planet_signal_rate_dark": 10.0,
+            "leakage_rate_dark": 100.0,
+            "sky_rate_per_dark_port": 1000.0,
+            "dark_rate_per_dark_port": 10.0,
+            "snr_det_4h": 5.0,
+        },
+        col,
+    )
+    assert out is not None
+    assert out["pdi_n_dark_ports_per_arm"] == 11

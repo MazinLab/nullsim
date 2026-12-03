@@ -699,3 +699,80 @@ def test_bias_cross_term_matches_bias_averaged_direct_monte_carlo(
     )
     if old_fails:
         assert abs(old / direct - 1.0) > 0.5
+
+
+def test_realized_null_bright_indices_excludes_spectro_port() -> None:
+    """Passing explicit bright_indices avoids dividing by a nulled spectro port
+    (which inflated realized_null_depth_kilo by (N_b+1)/N_b)."""
+
+    # 3-port unitary: port 0 bright (power 1), port 1 dark (power 0), port 2 spectro (power 0)
+    u = np.array(
+        [
+            [1.0, 1.0, 0.0],
+            [1.0, -1.0, 0.0],
+            [0.0, 0.0, math.sqrt(2.0)],
+        ],
+        dtype=np.complex128,
+    ) / math.sqrt(2.0)
+    field = np.array([1.0, 1.0, 0.0], dtype=np.complex128)
+    common = dict(
+        u_stack=u[:, :, np.newaxis],
+        stellar_field=field,
+        dark_indices=np.array([1], dtype=np.intp),
+        ao_piston_opd_rms_per_sub_m=10.0e-9,
+        wavelengths_m=np.array([1.25e-6]),
+        n_realizations_per_azimuth=500,
+        seed=7,
+    )
+    without_mask = realized_null_depth_mc(**common)
+    with_mask = realized_null_depth_mc(
+        **common, bright_indices=np.array([0], dtype=np.intp),
+    )
+    # Without bright_indices, both port 0 and nulled port 2 are averaged as bright -> 2x inflation.
+    assert without_mask.mean_null_depth_kilo == pytest.approx(
+        2.0 * with_mask.mean_null_depth_kilo, rel=1.0e-12
+    )
+
+
+def test_realized_null_arm_local_seed_splits_post_pbs_fiber_draws() -> None:
+    """Shared seed + distinct arm_local_seed yields correlated shared draws
+    and independent post-PBS fiber draws whose variance averages down by 2x."""
+
+    u = _make_50_50_combiner(1)
+    field = np.array([1.0, 1.0], dtype=np.complex128)
+    cov_local = (20.0e-9) ** 2 * np.eye(2)
+    common = dict(
+        u_stack=u,
+        stellar_field=field,
+        dark_indices=np.array([1], dtype=np.intp),
+        ao_piston_opd_rms_per_sub_m=0.0,
+        wavelengths_m=np.array([1.25e-6]),
+        n_realizations_per_azimuth=4000,
+        seed=11,
+        arm_local_piston_covariance_m2=cov_local,
+    )
+    a = realized_null_depth_mc(**common, arm_local_seed=101)
+    b = realized_null_depth_mc(**common, arm_local_seed=202)
+    combined = 0.5 * (a.samples_by_wavelength[0] + b.samples_by_wavelength[0])
+    # Independent draws across the two arms halve the variance of their average.
+    assert np.var(combined) == pytest.approx(0.5 * np.var(a.samples_by_wavelength[0]), rel=0.08)
+
+
+def test_realized_null_fiber_phase_noise_respects_mode_group_indices() -> None:
+    """Coherent copies of one physical fiber (same mode_group_indices) share
+    fiber_phase_noise_rms_rad draws and must add zero differential leakage."""
+
+    u = _make_50_50_combiner(1)
+    field = np.array([1.0, 1.0], dtype=np.complex128)
+    res = realized_null_depth_mc(
+        u_stack=u,
+        stellar_field=field,
+        dark_indices=np.array([1], dtype=np.intp),
+        ao_piston_opd_rms_per_sub_m=0.0,
+        wavelengths_m=np.array([1.25e-6]),
+        n_realizations_per_azimuth=200,
+        seed=5,
+        mode_group_indices=np.array([0, 0], dtype=np.intp),
+        fiber_phase_noise_rms_rad=0.25,
+    )
+    assert res.mean_null_depth == pytest.approx(0.0, abs=1.0e-15)

@@ -18,6 +18,7 @@ from functools import lru_cache
 from math import cos, pi, sin
 from pathlib import Path
 from collections.abc import Iterable, Sequence
+from typing import Literal
 
 import numpy as np
 import pandas as pd
@@ -33,6 +34,10 @@ from nullsim.physics.reflected_light import (
 GEOMETRIC_ALBEDO_DEFAULT = 0.3
 M_EARTH_PER_M_JUP = 317.83
 LAT_KECK_DEG = 19.8260  # Mauna Kea, KILO convention.
+# Lambertian phase at quadrature (alpha = pi/2): Phi(pi/2) = 1/pi ~= 0.31831.
+# By contrast, the isotropic inclination + orbital-phase average is exactly
+# 3/8 = 0.375 (see ``lambertian_orbit_averaged_phase``).
+LAMBERTIAN_QUADRATURE_PHASE = 1.0 / pi
 
 # Classification radius thresholds in Earth radii (KILO ``exoplanets.py:131``).
 ROCKY_MAX = 1.5
@@ -91,11 +96,14 @@ class PlotPlanet:
 
 @lru_cache(maxsize=1)
 def lambertian_orbit_averaged_phase() -> float:
-    """``<Φ>`` averaged over orbital phase and inclination — KILO ``≈ 0.3183``.
+    """``<Φ>`` averaged over orbital phase and isotropic inclination (exact ``3/8 = 0.375``).
 
     KILO ``performance.py:1321``: double integral of ``Φ(α) × sin(i)``
     over ``i ∈ [0, π]`` and ``orbital_phase ∈ [0, 2π]``, divided by 4π.
-    Caches because the integral is constant and called per-planet.
+    Analytically this equals ``3/8 = 0.375`` (distinct from the quadrature
+    value ``Φ(π/2) = 1/π ≈ 0.3183``, exposed as
+    ``LAMBERTIAN_QUADRATURE_PHASE``). Caches because the integral is
+    constant and called per-planet.
     """
 
     def integrand(inc: float, phase: float) -> float:
@@ -170,6 +178,19 @@ def max_altitude_deg(declination_deg: float, latitude_deg: float) -> float:
     return 90.0 - abs(latitude_deg - declination_deg)
 
 
+def _resolve_lambertian_phase(
+    phase_convention: Literal["orbit_averaged", "quadrature"],
+) -> float:
+    if phase_convention == "orbit_averaged":
+        return lambertian_orbit_averaged_phase()
+    if phase_convention == "quadrature":
+        return float(LAMBERTIAN_QUADRATURE_PHASE)
+    raise ValueError(
+        f"Unsupported phase_convention {phase_convention!r}; "
+        "expected 'orbit_averaged' or 'quadrature'."
+    )
+
+
 def load_planets(
     csv_path: Path | str,
     *,
@@ -177,6 +198,7 @@ def load_planets(
     min_altitude_deg: float | None = 45.0,
     geometric_albedo: float = GEOMETRIC_ALBEDO_DEFAULT,
     max_distance_pc: float | None = 50.0,
+    phase_convention: Literal["orbit_averaged", "quadrature"] = "orbit_averaged",
 ) -> tuple[PlotPlanet, ...]:
     """Return KILO-style plot-ready planets from the NASA Exoplanet Archive CSV.
 
@@ -194,13 +216,17 @@ def load_planets(
         max_distance_pc: Drop planets farther than this. KILO uses
             50 pc as the query radius for the NASA TAP lookup; ``None``
             disables.
+        phase_convention: Lambertian phase factor convention.
+            ``"orbit_averaged"`` (default, KILO paperv3) uses the isotropic
+            orbit average ``3/8 = 0.375``; ``"quadrature"`` uses
+            ``1/pi ≈ 0.3183`` at ``alpha = pi/2``.
 
     Returns:
         Tuple of ``PlotPlanet`` records ready to scatter.
     """
 
     df = pd.read_csv(csv_path, comment="#")
-    phi_orbit = lambertian_orbit_averaged_phase()
+    phi_orbit = _resolve_lambertian_phase(phase_convention)
 
     out: list[PlotPlanet] = []
     for _, row in df.iterrows():
@@ -261,19 +287,20 @@ def planets_from_catalog(
     min_altitude_deg: float | None = 45.0,
     geometric_albedo: float = GEOMETRIC_ALBEDO_DEFAULT,
     max_distance_pc: float | None = 50.0,
+    phase_convention: Literal["orbit_averaged", "quadrature"] = "orbit_averaged",
 ) -> tuple[PlotPlanet, ...]:
     """Plot-ready planets from a versioned ``load_catalog`` snapshot.
 
     Separation, contrast, and class come from the catalog when it supplies
     them (``separation_mas``, ``contrast_estimate``, and the declared
     classification rule). Missing radii fall back to Chen & Kipping (2017)
-    from the mass, and the contrast to the same orbit-averaged Lambertian
-    reflected light as ``load_planets`` (needs a semi-major axis). Planets
-    without a declination are dropped when the altitude cut is active, and
-    the 50 pc cut applies where a distance is given.
+    from the mass, and the contrast to the same Lambertian reflected light
+    as ``load_planets`` (needs a semi-major axis). Planets without a
+    declination are dropped when the altitude cut is active, and the 50 pc
+    cut applies where a distance is given.
     """
 
-    phi_orbit = lambertian_orbit_averaged_phase()
+    phi_orbit = _resolve_lambertian_phase(phase_convention)
     out: list[PlotPlanet] = []
     for planet in catalog:
         if (

@@ -217,6 +217,16 @@ class HdcCcfStage(BaseStage):
         )
         eps_systematic = float(spectro["eps_systematic"])
         servo_bw_hz = float(spectro["servo_bw_hz"])
+        raw_fast_bw = spectro.get("systematic_fast_bandwidth_hz")
+        fast_bw_hz = (
+            float(raw_fast_bw)
+            if raw_fast_bw is not None and math.isfinite(float(raw_fast_bw))
+            else None
+        )
+        static_var_frac = min(
+            max(float(spectro.get("systematic_static_variance_fraction", 0.0) or 0.0), 0.0),
+            1.0,
+        )
         # The slow drift is inherited from characterization.spectro like eps:
         # a wavelength-common fraction of the leak. Older payloads carry none.
         drift_fraction = float(spectro.get("leakage_drift_fraction", 0.0))
@@ -228,6 +238,20 @@ class HdcCcfStage(BaseStage):
             eps_systematic=eps_systematic,
             leakage_rate_hz=float(spectro["leakage_rate_hz"]),
             integration_time_s=spectro_integration_time_s,
+        )
+        from nullsim.physics.systematic_bandwidth import (
+            equivalent_bandwidth_at_exposure_hz,
+        )
+
+        servo_bw_for_ccf_hz = equivalent_bandwidth_at_exposure_hz(
+            servo_bw_hz=servo_bw_hz,
+            static_variance_fraction=static_var_frac,
+            fast_bandwidth_hz=fast_bw_hz,
+            integration_time_s=float(params.integration_time_s),
+            with_fringe_tracking=with_fringe_tracking,
+        )
+        ccf_with_fringe_tracking = bool(
+            with_fringe_tracking and servo_bw_for_ccf_hz > 0.0
         )
 
         planet_rv_kms = _planet_radial_velocity_kms(state)
@@ -289,8 +313,8 @@ class HdcCcfStage(BaseStage):
         mf_kwargs: dict[str, Any] = {
             "integration_time_s": float(params.integration_time_s),
             "eps_systematic": eps_systematic,
-            "servo_bw_hz": servo_bw_hz,
-            "with_fringe_tracking": with_fringe_tracking,
+            "servo_bw_hz": servo_bw_for_ccf_hz,
+            "with_fringe_tracking": ccf_with_fringe_tracking,
             "continuum_filter_width_channels": int(
                 params.continuum_filter_width_res_elements
             ),
@@ -438,7 +462,9 @@ class HdcCcfStage(BaseStage):
                 budget=budget,
                 integration_time_s=float(params.integration_time_s),
                 target_snr=float(params.target_snr),
-                with_fringe_tracking=with_fringe_tracking,
+                with_fringe_tracking=ccf_with_fringe_tracking,
+                static_variance_fraction=static_var_frac,
+                fast_servo_bw_hz=fast_bw_hz,
                 drift_fraction=drift_fraction,
                 drift_tau_s=drift_tau_s,
             ),
@@ -457,10 +483,15 @@ class HdcCcfStage(BaseStage):
             "leak_normalization": float(densities.leak_normalization),
             "planet_normalization": float(densities.planet_normalization),
             "eps_systematic_used": eps_systematic,
-            "servo_bw_hz_used": servo_bw_hz,
+            "servo_bw_hz_used": float(servo_bw_for_ccf_hz),
+            "upstream_servo_bw_hz": float(servo_bw_hz),
+            "systematic_fast_bandwidth_hz": (
+                None if fast_bw_hz is None else float(fast_bw_hz)
+            ),
+            "systematic_static_variance_fraction": float(static_var_frac),
             "leakage_drift_fraction": drift_fraction,
             "leakage_drift_correlation_time_s": drift_tau_s,
-            "with_fringe_tracking": bool(with_fringe_tracking),
+            "with_fringe_tracking": bool(ccf_with_fringe_tracking),
             "systematic_branch_source": systematic_branch_source,
             "detected_planet_rate_hz": float(detection_budget.planet_rate_hz),
             "detected_leak_rate_hz": float(detection_budget.leak_rate_hz),
@@ -2254,6 +2285,8 @@ def _integration_time_for_target_snr_s(
     integration_time_s: float,
     target_snr: float,
     with_fringe_tracking: bool,
+    static_variance_fraction: float = 0.0,
+    fast_servo_bw_hz: float | None = None,
     drift_fraction: float = 0.0,
     drift_tau_s: float = math.inf,
 ) -> float:
@@ -2263,42 +2296,53 @@ def _integration_time_for_target_snr_s(
     like ``t``, so ``SNR ~ sqrt(t)`` and the scaling is exact. Without it the
     systematic variance grows like ``t**2`` and the SNR saturates, so the
     quadratic is solved the same way as
-    ``performance.standard._integration_time_for_snr``. A slow drift has no
-    closed form and is solved by root finding with the drift amplitude
-    ``drift_fraction * |B_w|``.
+    ``performance.standard._integration_time_for_snr``. A mixed budget splits
+    ``budget.systematic_var_counts`` into its exact static (``t**2``) and fast
+    (``t``) shares. A slow drift has no closed form and is solved by root
+    finding with the drift amplitude ``drift_fraction * |B_w|``.
     """
 
     snr = float(budget.ccf_snr)
     if snr <= 0.0 or integration_time_s <= 0.0:
         return math.inf
+    systematic = float(budget.systematic_var_counts)
+    s_frac = min(max(float(static_variance_fraction), 0.0), 1.0)
+    f_fast = 0.0 if fast_servo_bw_hz is None else float(fast_servo_bw_hz)
+    if not with_fringe_tracking:
+        static_var = systematic
+        fast_var = 0.0
+    elif 0.0 < s_frac < 1.0 and f_fast > 0.0:
+        denom_w = s_frac * integration_time_s + (1.0 - s_frac) / (2.0 * f_fast)
+        s_share = (s_frac * integration_time_s) / denom_w if denom_w > 0.0 else 1.0
+        static_var = s_share * systematic
+        fast_var = (1.0 - s_share) * systematic
+    elif (s_frac >= 1.0 and f_fast <= 0.0) or (
+        fast_servo_bw_hz is not None and f_fast <= 0.0
+    ):
+        static_var = systematic
+        fast_var = 0.0
+    else:
+        static_var = 0.0
+        fast_var = systematic
+
+    signal_rate = float(budget.signal_counts) / integration_time_s
+    white_var_rate = (float(budget.photon_var_counts) + fast_var) / integration_time_s
+    static_amp = math.sqrt(max(static_var, 0.0)) / integration_time_s
+
     if drift_fraction > 0.0:
-        systematic = float(budget.systematic_var_counts)
         return integration_time_for_snr_with_drift(
             target_snr=target_snr,
-            signal_rate_hz=float(budget.signal_counts) / integration_time_s,
-            white_variance_rate_hz=(
-                float(budget.photon_var_counts)
-                + (systematic if with_fringe_tracking else 0.0)
-            )
-            / integration_time_s,
-            static_amplitude_hz=(
-                0.0
-                if with_fringe_tracking
-                else math.sqrt(systematic) / integration_time_s
-            ),
+            signal_rate_hz=signal_rate,
+            white_variance_rate_hz=white_var_rate,
+            static_amplitude_hz=static_amp,
             drift_amplitude_hz=drift_fraction
             * abs(float(budget.systematic_ccf_leakage)),
             correlation_time_s=drift_tau_s,
         )
-    if with_fringe_tracking:
+    if static_amp <= 0.0:
         return integration_time_s * (target_snr / snr) ** 2
 
-    signal_rate = float(budget.signal_counts) / integration_time_s
-    photon_var_rate = float(budget.photon_var_counts) / integration_time_s
-    systematic_var_rate_sq = float(budget.systematic_var_counts) / (
-        integration_time_s**2
-    )
-    denominator = signal_rate**2 - target_snr**2 * systematic_var_rate_sq
+    denominator = signal_rate**2 - target_snr**2 * static_amp**2
     if denominator <= 0.0:
         return math.inf
-    return target_snr**2 * photon_var_rate / denominator
+    return target_snr**2 * white_var_rate / denominator

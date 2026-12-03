@@ -24,7 +24,7 @@ from functools import lru_cache
 from typing import Any, Literal
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 # Code Review 2026-05-16 Issue 60: scipy imports were inside the
 # lru_cached _piston_filter_fraction call, so the first uncached call
@@ -38,6 +38,8 @@ from nullsim.physics.pupil_geometry import (
     PupilGeometry,
     eelt_pupil,
     keck_pupil,
+    keck_sector_centers,
+    keck_sector_smf_geometry,
     optimize_subaperture_positions,
 )
 from nullsim.pipeline import (
@@ -149,6 +151,7 @@ class PyramidWFS(BaseStage):
         # the historical fixed-fraction (1.0, 0.03, 1.0) piston filter.
         n_subapertures_per_aperture: int | None = Field(default=None, gt=0)
         pupil_template: Literal["circular", "keck", "eelt", "full_pupil"] | None = None
+        subaperture_shape: Literal["circle", "sector"] = "circle"
         pupil_central_obstruction_diameter_m: float = Field(default=0.0, ge=0.0)
         # Honest-convention knobs (2026-07-14 adjudication).
         # Segment-gap fill fraction inside each packed subaperture circle:
@@ -168,6 +171,18 @@ class PyramidWFS(BaseStage):
         # budget: a static aberration is a fixed coupling loss and a fixed
         # phase that chip calibration absorbs.
         static_wfe_nm_rms: float = Field(default=0.0, ge=0.0)
+
+        @model_validator(mode="after")
+        def _validate_sector_subapertures(self) -> PyramidWFS.Params:
+            if self.subaperture_shape == "sector" and (
+                self.pupil_template != "keck"
+                or self.n_subapertures_per_aperture != 6
+            ):
+                raise ValueError(
+                    "ao.pyramid_wfs subaperture_shape='sector' currently requires "
+                    "pupil_template='keck' and n_subapertures_per_aperture=6."
+                )
+            return self
 
     def apply(self, state: SimulationState) -> SimulationState:
         params = self.params_model
@@ -279,13 +294,30 @@ def _populate_aperture_positions_pupil_m(state, params):
     if diameter_m is None or diameter_m <= 0:
         return state.geometry
 
-    sub_positions_tuple, d_sub = _packed_subaperture_layout(
-        int(params.n_subapertures_per_aperture),
-        float(diameter_m),
-        params.pupil_template,
-        float(params.pupil_central_obstruction_diameter_m),
-    )
-    sub_positions = np.asarray(sub_positions_tuple, dtype=np.float64)  # (N_sub, 2)
+    fill = float(params.subaperture_fill_fraction)
+    sector_coupling_limit: float | None = None
+    if params.subaperture_shape == "sector":
+        if params.pupil_template != "keck" or int(params.n_subapertures_per_aperture) != 6:
+            raise ValueError(
+                "ao.pyramid_wfs subaperture_shape='sector' currently requires "
+                "pupil_template='keck' and n_subapertures_per_aperture=6."
+            )
+        sec = keck_sector_smf_geometry()
+        sub_positions = keck_sector_centers()
+        d_sub = 2.0 * math.sqrt(sec.clear_area_m2 / math.pi)
+        mode_area_m2 = sec.clear_area_m2 * fill
+        sector_coupling_limit = float(sec.geometric_coupling_limit)
+        effective_area_source = "keck_six_sectors"
+    else:
+        sub_positions_tuple, d_sub = _packed_subaperture_layout(
+            int(params.n_subapertures_per_aperture),
+            float(diameter_m),
+            params.pupil_template,
+            float(params.pupil_central_obstruction_diameter_m),
+        )
+        sub_positions = np.asarray(sub_positions_tuple, dtype=np.float64)  # (N_sub, 2)
+        mode_area_m2 = math.pi * (float(d_sub) / 2.0) ** 2 * fill
+        effective_area_source = "packed_subaperture_circles"
     n_apertures = enu_arr.shape[0]
     n_sub = sub_positions.shape[0]
     n_modes = n_apertures * n_sub
@@ -294,11 +326,7 @@ def _populate_aperture_positions_pupil_m(state, params):
         for s in range(n_sub):
             out[t * n_sub + s] = enu_arr[t, :2] + sub_positions[s]
 
-    fill = float(params.subaperture_fill_fraction)
-    effective_collecting_area_m2 = (
-        float(n_modes) * math.pi * (float(d_sub) / 2.0) ** 2 * fill
-    )
-    mode_area_m2 = math.pi * (float(d_sub) / 2.0) ** 2 * fill
+    effective_collecting_area_m2 = float(n_modes) * mode_area_m2
     full_collecting_area_m2 = state.geometry.collecting_area_m2
     fill_fraction = (
         None
@@ -325,6 +353,8 @@ def _populate_aperture_positions_pupil_m(state, params):
                 enu_arr[:, :2], n_sub, axis=0
             ).astype(np.float64),
             "pupil_template": params.pupil_template,
+            "subaperture_shape": params.subaperture_shape,
+            "sector_geometric_coupling_limit": sector_coupling_limit,
             "piston_subaperture_diameter_m": float(d_sub),
             "effective_collecting_area_m2": float(effective_collecting_area_m2),
             "full_collecting_area_m2": (
@@ -334,7 +364,7 @@ def _populate_aperture_positions_pupil_m(state, params):
             ),
             "effective_to_full_collecting_area_fraction": fill_fraction,
             "subaperture_fill_fraction": fill,
-            "effective_area_source": "packed_subaperture_circles",
+            "effective_area_source": effective_area_source,
         },
     )
 
@@ -523,6 +553,14 @@ def _resolve_piston_subaperture_diameter_m(
         return float(aperture_diameter_m)
     if params.n_subapertures_per_aperture is None:
         return None
+    if params.subaperture_shape == "sector":
+        if params.pupil_template != "keck" or int(params.n_subapertures_per_aperture) != 6:
+            raise ValueError(
+                "ao.pyramid_wfs subaperture_shape='sector' currently requires "
+                "pupil_template='keck' and n_subapertures_per_aperture=6."
+            )
+        sec = keck_sector_smf_geometry()
+        return float(2.0 * math.sqrt(sec.clear_area_m2 / math.pi))
     return _derive_piston_subaperture_diameter_m(
         int(params.n_subapertures_per_aperture),
         float(aperture_diameter_m),

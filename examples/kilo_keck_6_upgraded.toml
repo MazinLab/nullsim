@@ -1,0 +1,118 @@
+# KILO Keck N=6 upgraded configuration incorporating the Tier 1 and Tier 2
+# physics, chip-optimization, fringe-tracking, and optical upgrades that
+# survived cross-vendor review (reviews/kilo-sensitivity-audit-2026-12-02.md).
+#
+# Extends the paper baseline examples/kilo_keck_6.toml without modifying it.
+#
+# Key upgrades relative to kilo_keck_6.toml:
+#   - 6-sector Keck pupil slicing (subaperture_shape = "sector") with explicit
+#     slicer mirror loss (slicer_throughput = 0.96, ~4% reflection loss) and
+#     exact off-axis sector angular coupling rolloff.
+#   - Unequal coarse delay-line loss [2.0, 0.0] dB (removes the passive 2 dB
+#     attenuator on the undelayed telescope; chip retunes for unequal inputs).
+#   - Reduced photometric pickoff tap (0.30 -> 0.10, +28.6% science photons
+#     with 3-sigma headroom for ~3% RMS coupling fluctuations).
+#   - Disk-eigenmode kernel basis (4 modes: on-axis + top 3 field-weighted
+#     disk modes), minimal-branch initialization, and power-conserving 4-channel
+#     AWG tracker observability (floor 5e-3 nm^-1, feasible below Cauchy-Schwarz).
+#   - SNSPD tracker QE (0.85), delayed continuous-time Kalman-Bucy fiber-drift
+#     estimator, projected within-telescope fiber covariance, and deployed-chip
+#     4-channel Fisher fiber CRLB.
+#   - Unconstrained low-end amplitude-servo bandwidth (min 10 Hz vs 100 Hz) and
+#     per-port MKID-response matched-filter / Rank1DC diagnostics.
+#   - Equal-area physical disk quadrature for characterization mode and
+#     single-Stokes azimuthal-Q (recover_both_qu = false) PDI stage.
+#
+# Optional fiber-metrology sensitivity toggle (not assumed as baseline):
+# uncomment fiber_metrology_residual_nm / fiber_metrology_bandwidth_hz under
+# fringe_tracking below and add realistic WDM dichroic loss (~0.5 dB) on
+# transport to study laser-metrology-stabilized fiber runs.
+
+extends = "kilo_keck_6.toml"
+
+[run]
+name = "kilo_keck_6_upgraded"
+description = "KILO Keck N=6 upgraded design (sector slicing, unequal delay, 10% tap, top-4 disk eigenmodes, 4-ch AWG Kalman-Bucy tracker)."
+
+[[pipeline.stages]]
+id = "ao"
+subaperture_shape = "sector"
+
+[[pipeline.stages]]
+id = "injection"
+slicer_throughput = 0.96
+
+[[pipeline.stages]]
+id = "delay_lines"
+fixed_delay_line_loss_db_per_telescope = [2.0, 0.0]
+fixed_delay_line_loss_mode = "attenuator"
+
+[[pipeline.stages]]
+id = "amplitude_pickoff"
+tap_fraction = 0.10
+
+[[pipeline.stages]]
+id = "chip_opt"
+kernel_basis = "disk_eigenmodes"
+disk_eigenmode_count = 4
+minimal_branch_init = true
+tracker_observability_min_singular_per_nm = 5.0e-3
+tracker_observability_n_spectral_channels = 4
+tracker_observability_grouped_channels = true
+
+[[pipeline.stages]]
+id = "fringe_tracking"
+tracker_qe = 0.85
+fiber_estimator_model = "kalman_bucy"
+fiber_covariance_model = "projected"
+fiber_crlb_model = "chip_fisher"
+fiber_crlb_n_spectral_channels = 4
+# Keep the inherited 4-SNSPD-per-physical-bright-port hardware budget (1 SNSPD
+# on each of the 4 AWG spectral outputs per port per arm -> 8e8 cps pooled across
+# two PBS arms, matching kilo_keck_6.toml without adding extra detectors).
+tracker_n_detectors_per_port = 1
+# Optional laser-metrology sensitivity case (also add WDM insertion loss):
+# fiber_metrology_residual_nm = 1.0
+# fiber_metrology_bandwidth_hz = 10.0
+
+[[pipeline.stages]]
+id = "sensitivity"
+auto_amp_servo_bandwidth_min_hz = 10.0
+compute_matched_filter_metrics = true
+matched_filter_separations_mas = [3.0, 10.0, 20.0, 30.95, 36.9, 50.0]
+
+[[pipeline.stages]]
+id = "fringe_observability"
+n_spectral_channels = 4
+# Match the 1-SNSPD-per-AWG-channel-per-arm ceiling (1e8 cps per arm x 2 PBS
+# arms = 2e8 cps pooled per AWG channel, matching kilo_keck_6.toml's pooled
+# cap convention).
+tracker_count_rate_cap_hz_per_channel = 2.0e8
+
+[[pipeline.stages]]
+id = "characterization"
+disk_weighting = "physical"
+disk_n_azimuths = 6
+
+[[pipeline.stages]]
+id = "characterization_curve"
+disk_weighting = "physical"
+disk_n_azimuths = 6
+
+[[pipeline.stages]]
+id = "pdi"
+type = "performance.pdi"
+after = "performance"
+use_upstream_budget = true
+n_dark_ports_per_arm = 11
+pbs_axis_offset_rad = 1.0e-3
+hwp_retardance_error_rad = 0.02
+hwp_rotation_jitter_rad = 1.0e-4
+modulation_period_s = 0.01
+cmrr_db = 30.0
+recover_both_qu = false
+
+[catalog.exoplanets]
+snapshot_path = "../nullsim/data/exoplanet_catalogs/nasa_exoplanet_archive_paperv3_corrected.csv"
+retrieval_date = "2026-12-02"
+classification_rule_version = "kilo_paperv3"

@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field as PydanticField
 
 from nullsim.physics.photometry import photon_rate_per_m2_per_bin
 from nullsim.pipeline import BaseStage, SimulationState, register_stage
-from nullsim.stages._mode_splitter import splitter_physical_indices
+from nullsim.stages._mode_splitter import unwind_splitter_chain
 from nullsim.stages._science_bands import infer_band_from_wavelength_um
 from nullsim.stages._utils import unique_component_name
 
@@ -270,10 +270,10 @@ def _rate_throughput_or_unity(
     )
 
 
-def _diffuse_port_routing(
+def _diffuse_port_routing_with_arms(
     state: SimulationState,
     n_wavelength_bins: int,
-) -> tuple[NDArray[np.float64], NDArray[np.intp], str]:
+) -> tuple[NDArray[np.float64], NDArray[np.intp], str, NDArray[np.float64]]:
     """Share of one physical input's diffuse power reaching each chip output.
 
     Diffuse sky enters every physical guided mode k as independent,
@@ -287,20 +287,27 @@ def _diffuse_port_routing(
     (review 2026-11-07 Issue 11). With no chip upstream U is the identity.
 
     Returns:
-        ``(routing, dark_indices, source)``: routing has shape
-        ``(n_outputs, n_wavelength_bins)``, averaged over PBS arms (each arm
-        already carries ``1/n_arm`` of the power through
-        ``_physical_arm_fraction``).
+        ``(routing, dark_indices, source, routing_per_arm)``: ``routing`` has
+        shape ``(n_outputs, n_wavelength_bins)``, averaged over PBS arms (each
+        arm already carries ``1/n_arm`` of the power through
+        ``_physical_arm_fraction``); ``routing_per_arm`` keeps the individual
+        PBS arms with shape ``(n_arms, n_outputs, n_wavelength_bins)``.
     """
 
     chip = _latest_chip_transfer(state)
+    design_index: int | None = None
     if chip is None:
         if state.field.amplitudes is None:
             raise ValueError("background stages require field amplitudes.")
-        n_chip_inputs = int(np.asarray(state.field.amplitudes).shape[0])
-        stacks = np.eye(n_chip_inputs, dtype=np.complex128)[
-            np.newaxis, :, :, np.newaxis
-        ]
+        amp_arr = np.asarray(state.field.amplitudes)
+        n_chip_inputs = int(amp_arr.shape[0])
+        n_field_arms = int(amp_arr.shape[2]) if amp_arr.ndim >= 3 else 1
+        stacks = np.broadcast_to(
+            np.eye(n_chip_inputs, dtype=np.complex128)[
+                np.newaxis, :, :, np.newaxis
+            ],
+            (n_field_arms, n_chip_inputs, n_chip_inputs, int(n_wavelength_bins)),
+        )
         source = "identity (no chip transfer stack upstream)"
         n_bright, n_dark = 0, None
     else:
@@ -311,7 +318,30 @@ def _diffuse_port_routing(
             dtype=np.complex128,
         )
         if per_arm is None:
-            stacks = stacks[np.newaxis]
+            n_field_arms = (
+                int(np.asarray(state.field.amplitudes).shape[2])
+                if (
+                    state.field.amplitudes is not None
+                    and np.asarray(state.field.amplitudes).ndim >= 3
+                )
+                else 1
+            )
+            stacks = np.broadcast_to(
+                stacks[np.newaxis],
+                (max(n_field_arms, 1), *stacks.shape),
+            )
+        else:
+            raw_correction = payload.get("input_phase_correction")
+            if raw_correction is not None:
+                correction = np.asarray(raw_correction, dtype=np.complex128)
+                if correction.shape == (stacks.shape[2], stacks.shape[0]):
+                    stacks = (
+                        stacks
+                        * np.conj(correction).T[:, np.newaxis, :, np.newaxis]
+                    )
+            ref_idx = payload.get("phase_reference_wavelength_index")
+            if ref_idx is not None:
+                design_index = int(ref_idx)
         if stacks.shape[3] != n_wavelength_bins:
             raise ValueError(
                 f"background: chip component {name!r} stack has "
@@ -323,15 +353,52 @@ def _diffuse_port_routing(
         n_dark = payload.get("n_dark_ports")
 
     splitter = _splitter_isometry(state, n_chip_inputs)
-    routed = np.einsum("aoiw,ip->aopw", stacks, splitter)
-    routing = np.mean(np.sum(np.abs(routed) ** 2, axis=2), axis=0)
+    rel_amp = _per_physical_mode_relative_delay_amplitude(state, splitter.shape[1])
+    if rel_amp is not None:
+        splitter = splitter * rel_amp[np.newaxis, :]
+    from nullsim.stages._static_field import chip_static_field_factors
+
+    static_factors, _ = chip_static_field_factors(
+        state,
+        n_arms=stacks.shape[0],
+        n_wl=stacks.shape[3],
+        n_chip_modes=n_chip_inputs,
+        design_index=design_index,
+    )
+    if static_factors is not None:
+        # Normalize jointly across arms and splitter-weighted inputs per bin so
+        # the pooled PM-fiber throughput is not charged twice while preserving
+        # arm-to-arm transmission ratios and conserving sky power for selective
+        # splitters and unequal delay loss.
+        input_power_weights = np.maximum(np.sum(np.abs(splitter) ** 2, axis=1), 0.0)
+        w_sum = float(np.sum(input_power_weights))
+        if w_sum > 0.0:
+            mean_sq = (
+                np.einsum("awm,m->w", np.abs(static_factors) ** 2, input_power_weights)
+                / (float(static_factors.shape[0]) * w_sum)
+            )
+            scale_norm = np.where(mean_sq > 0.0, np.sqrt(mean_sq), 1.0)
+            static_factors = static_factors / scale_norm[np.newaxis, :, np.newaxis]
+        routed = np.einsum("aoiw,awi,ip->aopw", stacks, static_factors, splitter)
+    else:
+        routed = np.einsum("aoiw,ip->aopw", stacks, splitter)
+    routing_per_arm = np.sum(np.abs(routed) ** 2, axis=2)  # (n_arms, n_outputs, n_wl)
+    routing = np.mean(routing_per_arm, axis=0)
     n_outputs = routing.shape[0]
     if n_dark:
         dark_indices = np.arange(n_bright, n_bright + int(n_dark), dtype=np.intp)
     else:
         dark_indices = np.arange(n_outputs, dtype=np.intp)
-    if routing.shape[1] == 1 and n_wavelength_bins > 1:
-        routing = np.repeat(routing, n_wavelength_bins, axis=1)
+    return routing, dark_indices, source, routing_per_arm
+
+
+def _diffuse_port_routing(
+    state: SimulationState,
+    n_wavelength_bins: int,
+) -> tuple[NDArray[np.float64], NDArray[np.intp], str]:
+    routing, dark_indices, source, _ = _diffuse_port_routing_with_arms(
+        state, n_wavelength_bins
+    )
     return routing, dark_indices, source
 
 
@@ -352,14 +419,54 @@ def _splitter_isometry(
 ) -> NDArray[np.float64]:
     """Matrix S (n_chip_inputs, n_physical) of the guided-mode fanout."""
 
-    found = splitter_physical_indices(state, n_chip_inputs)
-    if found is None:
+    unwound = unwind_splitter_chain(state, n_chip_inputs)
+    if unwound is None:
         return np.eye(n_chip_inputs, dtype=np.float64)
-    physical = found[0]
-    counts = np.bincount(physical)
-    isometry = np.zeros((n_chip_inputs, counts.size), dtype=np.float64)
-    isometry[np.arange(n_chip_inputs), physical] = 1.0 / np.sqrt(counts[physical])
+    physical, n_phys, power_fractions, _source = unwound
+    isometry = np.zeros((n_chip_inputs, n_phys), dtype=np.float64)
+    isometry[np.arange(n_chip_inputs), physical] = np.sqrt(power_fractions)
     return isometry
+
+
+def _per_physical_mode_relative_delay_amplitude(
+    state: SimulationState,
+    n_physical: int,
+) -> NDArray[np.float64] | None:
+    """Relative per-input-mode delay amplitude ``sqrt(T_p / mean(T))`` for
+    field-applied unequal delay-line losses.
+
+    ``_rate_throughput_or_unity`` already debits the scalar mean transmission
+    ``mean(T)``; applying ``sqrt(T_p / mean(T))`` per physical input preserves
+    total sky power while routing each telescope's true transmission through U.
+    """
+
+    if n_physical <= 0:
+        return None
+    total_t_phys: NDArray[np.float64] | None = None
+    for name, payload in state.throughput.components.items():
+        if not name.startswith("delay_line_loss") or not isinstance(payload, Mapping):
+            continue
+        if not _is_field_applied_throughput(payload):
+            continue
+        per_ap = payload.get("per_aperture")
+        if not isinstance(per_ap, Mapping):
+            continue
+        raw_t = per_ap.get("per_aperture_transmission")
+        if raw_t is None:
+            continue
+        t_ap = np.asarray(raw_t, dtype=np.float64).reshape(-1)
+        if t_ap.size == 0 or n_physical % t_ap.size != 0:
+            continue
+        if not np.all(np.isfinite(t_ap)) or np.any(t_ap < 0.0):
+            continue
+        t_phys = np.repeat(t_ap, n_physical // t_ap.size)
+        total_t_phys = t_phys.copy() if total_t_phys is None else (total_t_phys * t_phys)
+    if total_t_phys is None:
+        return None
+    t_mean = float(np.mean(total_t_phys))
+    if t_mean <= 0.0 or np.allclose(total_t_phys, t_mean, rtol=1.0e-12, atol=0.0):
+        return None
+    return np.sqrt(np.maximum(total_t_phys, 0.0) / t_mean).astype(np.float64, copy=False)
 
 
 def _routed_sky_payload(
@@ -375,7 +482,7 @@ def _routed_sky_payload(
     detection chip's spectro rows do not describe the port they observe.
     """
 
-    routing, dark_indices, source = _diffuse_port_routing(
+    routing, dark_indices, source, routing_per_arm = _diffuse_port_routing_with_arms(
         state, rate_per_input_per_bin_hz.size,
     )
     dark_per_bin = rate_per_input_per_bin_hz * np.mean(routing[dark_indices], axis=0)
@@ -383,6 +490,7 @@ def _routed_sky_payload(
     return {
         "sky_rate_hz_per_input_mode": float(np.sum(rate_per_input_per_bin_hz)),
         "sky_routing_fraction_per_port": routing.astype(np.float64, copy=True),
+        "sky_routing_fraction_per_arm_port": routing_per_arm.astype(np.float64, copy=True),
         "sky_routing_dark_port_indices": dark_indices.astype(np.int64, copy=True),
         "sky_routing_source": source,
         "sky_rate_hz_per_output_port": (
@@ -401,6 +509,7 @@ def _field_applied_throughput_or_unity(
     """Return losses recorded as throughput components but applied to fields."""
 
     factor = np.ones(n_wavelength_bins, dtype=np.float64)
+    delay_t_product: NDArray[np.float64] | None = None
     for name, payload in state.throughput.components.items():
         if not isinstance(payload, Mapping):
             continue
@@ -424,6 +533,27 @@ def _field_applied_throughput_or_unity(
                 )
             factor *= component
             continue
+        if name.startswith("delay_line_loss"):
+            per_ap = payload.get("per_aperture")
+            raw_t = (
+                per_ap.get("per_aperture_transmission")
+                if isinstance(per_ap, Mapping)
+                else None
+            )
+            if raw_t is not None:
+                t_ap = np.asarray(raw_t, dtype=np.float64).reshape(-1)
+                if (
+                    t_ap.size > 0
+                    and np.all(np.isfinite(t_ap))
+                    and np.all(t_ap >= 0.0)
+                    and (delay_t_product is None or delay_t_product.size == t_ap.size)
+                ):
+                    delay_t_product = (
+                        t_ap.copy()
+                        if delay_t_product is None
+                        else (delay_t_product * t_ap)
+                    )
+                    continue
         component_fraction = payload.get("transmission_fraction")
         if component_fraction is None:
             continue
@@ -435,6 +565,8 @@ def _field_applied_throughput_or_unity(
                 f"grid length {n_wavelength_bins}."
             )
         factor *= component
+    if delay_t_product is not None:
+        factor *= float(np.mean(delay_t_product))
     return factor
 
 
@@ -446,6 +578,9 @@ def _is_field_applied_throughput(payload: Mapping[str, Any]) -> bool:
     ):
         if payload.get(key) is True:
             return True
+    per_ap = payload.get("per_aperture")
+    if isinstance(per_ap, Mapping) and per_ap.get("per_mode_field_amplitude_applied") is True:
+        return True
     source_model = str(payload.get("source_model", "")).lower()
     return "applied to field" in source_model or "field amplitudes" in source_model
 

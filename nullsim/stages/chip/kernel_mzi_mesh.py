@@ -221,21 +221,23 @@ class KernelMZIMesh(BaseStage):
 
         wavelength_grid_um = _require_wavelength_grid_um(state, field_array)
 
-        resolved_params, rescale_per_wavelength, precomputed_u_stack = (
+        resolved_params, rescale_per_wavelength, precomputed_u_stack, opt_backend = (
             _resolve_chip_params(
                 explicit_params=params.params,
                 optimization_source=params.optimization_source,
                 state=state,
                 n_modes=params.n_modes,
+                deployment_mode=params.deployment_mode,
+                wavelength_grid_um=wavelength_grid_um,
+                wl_design_um=float(params.wl_design_um),
             )
         )
 
         if precomputed_u_stack is not None:
             # Tier 3.1 (option 2): the optimizer publishes the chromatic
             # U_stack it actually evaluated. Use it verbatim so the
-            # deployed chip matches the optimizer at every wavelength
-            # (KILO column-alternating layout + per-λ phase rescaling baked
-            # in). DAC quantization was already applied by the optimizer
+            # deployed chip matches the optimizer at every wavelength.
+            # DAC quantization was already applied by the optimizer
             # before building the stack; the chip stage's ``dac_bits``
             # is ignored on this path.
             if precomputed_u_stack.shape != (
@@ -247,11 +249,17 @@ class KernelMZIMesh(BaseStage):
                     f"(n_modes={params.n_modes}, n_wl={len(wavelength_grid_um)})."
                 )
             u_stack = precomputed_u_stack
-            source_provenance = (
-                "Precomputed U_stack from upstream chip_optimization backend "
-                "(KILO column-alternating layout + per-wavelength phase rescaling; "
-                "Tier 3.1 option 2)."
-            )
+            if opt_backend == "scipy":
+                source_provenance = (
+                    "Precomputed U_stack from upstream chip_optimization.scipy "
+                    "(unwrapped Clements layout + per-wavelength phase rescaling)."
+                )
+            else:
+                source_provenance = (
+                    "Precomputed U_stack from upstream chip_optimization backend "
+                    "(KILO column-alternating layout + per-wavelength phase rescaling; "
+                    "Tier 3.1 option 2)."
+                )
         else:
             raw_params = np.asarray(resolved_params, dtype=np.float64)
             quantized_params = _quantize_phases(raw_params, params.dac_bits)
@@ -533,8 +541,11 @@ def _resolve_chip_params(
     optimization_source: str | None,
     state: SimulationState,
     n_modes: int,
-) -> tuple[tuple[float, ...], bool, NDArray[np.complex128] | None]:
-    """Return ``(params, rescale_per_wavelength, precomputed_u_stack)``.
+    deployment_mode: str | None = None,
+    wavelength_grid_um: tuple[float, ...] | None = None,
+    wl_design_um: float | None = None,
+) -> tuple[tuple[float, ...], bool, NDArray[np.complex128] | None, str | None]:
+    """Return ``(params, rescale_per_wavelength, precomputed_u_stack, optimizer_backend)``.
 
     Precedence rules:
       * explicit ``params`` always wins (back-compat for the historical TOML idiom);
@@ -559,6 +570,7 @@ def _resolve_chip_params(
         params = tuple(float(value) for value in explicit_params)
         rescale_per_wavelength = True
         precomputed_u_stack: NDArray[np.complex128] | None = None
+        opt_backend: str | None = None
     else:
         if optimization_source is None:
             raise ValueError(
@@ -594,6 +606,53 @@ def _resolve_chip_params(
             source_key = optimization_source
 
         payload = components[source_key]
+        if (
+            deployment_mode is not None
+            and payload.get("delay_state_phase_reference_mode_used") is not None
+            and bool(payload.get("delay_state_has_chromatic_phase", True))
+        ):
+            mode_used = str(payload["delay_state_phase_reference_mode_used"])
+            expected_mode = (
+                "design_bin" if deployment_mode == "per_pol_arm" else "absolute"
+            )
+            if (
+                mode_used != expected_mode
+                and bool(
+                    payload.get(
+                        "delay_state_has_design_bin_phase",
+                        payload.get("delay_state_has_chromatic_phase", True),
+                    )
+                )
+            ):
+                raise ValueError(
+                    f"chip.kernel_mzi_mesh deployment_mode={deployment_mode!r} "
+                    f"expects delay_state_phase_reference_mode={expected_mode!r}, "
+                    f"but upstream {source_key!r} optimized "
+                    f"with {mode_used!r}. Set "
+                    f"delay_state_phase_reference_mode={expected_mode!r} on "
+                    "the chip_optimization stage to match deployment."
+                )
+            opt_ref_wl = payload.get("delay_state_phase_reference_wavelength_um")
+            if (
+                mode_used == "design_bin"
+                and opt_ref_wl is not None
+                and wavelength_grid_um is not None
+                and wl_design_um is not None
+            ):
+                deploy_ref_wl = float(
+                    wavelength_grid_um[
+                        _design_wavelength_index(wavelength_grid_um, wl_design_um)
+                    ]
+                )
+                if not math.isclose(
+                    float(opt_ref_wl), deploy_ref_wl, rel_tol=1.0e-9, abs_tol=1.0e-12
+                ):
+                    raise ValueError(
+                        f"chip.kernel_mzi_mesh trims input phase at {deploy_ref_wl:.6g} um "
+                        f"(from wl_design_um={wl_design_um:.6g}), but upstream "
+                        f"{source_key!r} trimmed delay-state replay at "
+                        f"{float(opt_ref_wl):.6g} um. Align wl_design_um on both stages."
+                    )
         if "optimal_chip_params" not in payload:
             raise KeyError(
                 f"chip.kernel_mzi_mesh upstream component {source_key!r} has no "
@@ -608,6 +667,12 @@ def _resolve_chip_params(
             precomputed_u_stack = np.asarray(precomputed_raw, dtype=np.complex128)
         else:
             precomputed_u_stack = None
+        raw_backend = payload.get("backend_name") or payload.get("backend")
+        opt_backend = (
+            str(raw_backend).lower()
+            if raw_backend is not None
+            else (source_key.split(".", 1)[1].lower() if "." in source_key else None)
+        )
 
     n_mzi = n_modes * (n_modes - 1) // 2
     expected = 2 * n_mzi + n_modes
@@ -617,7 +682,7 @@ def _resolve_chip_params(
             f"2*n_mzi + n_modes = {expected} for n_modes={n_modes} "
             f"(got {len(params)})."
         )
-    return params, rescale_per_wavelength, precomputed_u_stack
+    return params, rescale_per_wavelength, precomputed_u_stack, opt_backend
 
 
 def _clements_order(n_modes: int) -> list[tuple[int, int]]:

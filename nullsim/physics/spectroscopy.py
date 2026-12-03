@@ -271,7 +271,8 @@ def per_bin_snr(
     )
     if n_bins <= 0.0:
         return 0.0
-    bin_fraction = 1.0 / n_bins
+    # A single bin cannot collect more than the full optical bandpass.
+    bin_fraction = min(1.0, 1.0 / n_bins)
 
     signal_rate_hz = planet_rate_total_hz * spectro_throughput * bin_fraction
     leakage_rate_hz = leakage_rate_total_hz * spectro_throughput * bin_fraction
@@ -361,15 +362,28 @@ def max_spectral_resolution(
 
     if excess(resolving_power_cap) >= 0.0:
         return float(resolving_power_cap)
-    if excess(resolving_power_floor) <= 0.0:
+    f_floor = excess(resolving_power_floor)
+    if f_floor < 0.0:
         return 0.0
+    if f_floor == 0.0:
+        # On the single-bin plateau (n_bins <= 1) per_bin_snr is constant; the
+        # largest resolving power meeting snr_min is the upper edge of that plateau.
+        r_single_bin = band_lambda_m / (
+            float(int(pixels_per_resolution_element)) * band_bandwidth_m
+        )
+        return float(
+            min(
+                resolving_power_cap,
+                max(resolving_power_floor, r_single_bin),
+            )
+        )
     return float(
         brentq(
             excess,
             resolving_power_floor,
             resolving_power_cap,
-            xtol=1.0,
-            rtol=1.0e-4,
+            xtol=1.0e-6,
+            rtol=1.0e-6,
         )
     )
 

@@ -659,3 +659,189 @@ def test_mode_piston_covariance_expands_groups_like_realized_null_mc() -> None:
     np.testing.assert_allclose(
         mode_piston_opd_covariance_m2(n_modes=2, opd_rms_per_sub_m=2.0), 4.0 * np.eye(2),
     )
+
+
+def test_disk_sample_stellar_stack_physical_weighting_matches_uniform_disk_integral() -> None:
+    """Physical Gauss-Legendre equal-area quadrature matches the exact uniform-disk
+    leakage without L2-equalization bias on odd sin(k*b*theta) rows."""
+
+    from nullsim.physics.characterization import (
+        disk_sample_stellar_stack,
+        spectro_disk_leak,
+    )
+
+    positions = np.array([[-40.0, 0.0], [40.0, 0.0]], dtype=np.float64)
+    base_amp = np.array([1.0, 1.0], dtype=np.float64)
+    wl = 1.25e-6
+    r_star = 0.5 * (np.pi / (180.0 * 3600.0 * 1000.0))  # 0.5 mas radius (1 mas diam)
+    u = np.array([[1.0, 1.0], [1.0, -1.0]], dtype=np.complex128) / np.sqrt(2.0)
+
+    stack_phys = disk_sample_stellar_stack(
+        positions_m=positions,
+        base_amplitudes=base_amp,
+        wavelength_m=wl,
+        sub_diameters_m=np.array([3.14, 3.14], dtype=np.float64),
+        stellar_radius_rad=r_star,
+        n_rings=3,
+        n_azimuths=8,
+        disk_weighting="physical",
+    )
+    # Physical stack: sum_k |u @ row_k|^2 / sum_k |row_k|^2 == exact disk leak.
+    leak_from_stack = float(
+        np.sum(np.abs(stack_phys @ u[1]) ** 2) / np.sum(np.abs(stack_phys) ** 2)
+    )
+    leak_exact = spectro_disk_leak(
+        unitary=u,
+        positions_m=positions,
+        base_amplitudes=base_amp,
+        wavelength_m=wl,
+        sub_diameters_m=np.array([3.14, 3.14], dtype=np.float64),
+        spectro_port_indices=np.array([1], dtype=np.intp),
+        stellar_radius_mas=0.5,
+        n_radial=201,
+        n_pa=64,
+    )
+    assert leak_from_stack == pytest.approx(leak_exact, rel=1.0e-4)
+
+
+def test_quantize_phases_preserves_unwrapped_branch() -> None:
+    """DAC quantization must round without modulo-2pi wrapping so physical
+    broadband MZI branches are preserved."""
+
+    from nullsim.physics.characterization import _quantize_phases
+
+    raw = np.array([-0.4, 2.5 * np.pi, -3.1 * np.pi], dtype=np.float64)
+    quant = _quantize_phases(raw, dac_bits=16)
+    step = 2.0 * np.pi / (2**16)
+    np.testing.assert_allclose(quant, raw, atol=step)
+
+
+def test_tracker_observability_pads_rank_deficient_compact_svd() -> None:
+    """When fewer bright rows exist than piston DOFs, compact SVD must be
+    padded with zeros so unobservable directions return infinite CRLB."""
+
+    import math
+    from nullsim.physics.characterization import _tracker_observability_metrics_numpy
+
+    # 1 bright port, 3 modes -> 2 differential piston DOFs, only 1 measurement row.
+    n_modes = 3
+    params = np.zeros(n_modes * (n_modes - 1) + n_modes, dtype=np.float64)
+    basis = np.array([[1.0, 0.0], [-1.0, 1.0], [0.0, -1.0]], dtype=np.float64)
+    field = np.ones(3, dtype=np.complex128)
+    svals, crlb_nm, _, _ = _tracker_observability_metrics_numpy(
+        params,
+        n_modes=n_modes,
+        bright_idx=np.array([0], dtype=np.intp),
+        tracker_active=True,
+        tracker_piston_basis=basis,
+        tracker_field=field,
+        fallback_tracker_field=field,
+        tracker_wavelength_m=1.25e-6,
+        tracker_observability_min_singular_per_nm=1.0e-3,
+        tracker_observability_crlb_target_nm=10.0,
+        tracker_observability_eps=0.0,
+    )
+    assert svals is not None and svals.shape == (2,)
+    assert svals[-1] == 0.0
+    assert crlb_nm is not None and math.isinf(crlb_nm)
+    # Strictly positive eps must still report inf when a structural zero is present.
+    from nullsim.physics.characterization import _tracker_crlb_rms_nm_from_singular_values
+
+    assert math.isinf(
+        _tracker_crlb_rms_nm_from_singular_values(
+            np.array([0.01, 0.0], dtype=np.float64), eps=0.01
+        )
+    )
+
+
+def test_disk_sample_stellar_stack_physical_rejects_higher_kernel_order() -> None:
+    """disk_weighting='physical' rejects kernel_order>=2; equalized keeps Taylor rows."""
+
+    import math
+
+    positions = np.array([[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]], dtype=np.float64)
+    base_amp = np.ones(3, dtype=np.float64)
+    r_star = 0.5 * (math.pi / (180.0 * 3600.0 * 1000.0))
+    order1 = disk_sample_stellar_stack(
+        positions_m=positions,
+        base_amplitudes=base_amp,
+        wavelength_m=1.25e-6,
+        sub_diameters_m=np.full(3, 3.14),
+        stellar_radius_rad=r_star,
+        n_rings=2,
+        n_azimuths=4,
+        kernel_order=1,
+        disk_weighting="physical",
+    )
+    assert order1.shape[0] == 8
+    with pytest.raises(ValueError, match="disk_weighting='physical'"):
+        disk_sample_stellar_stack(
+            positions_m=positions,
+            base_amplitudes=base_amp,
+            wavelength_m=1.25e-6,
+            sub_diameters_m=np.full(3, 3.14),
+            stellar_radius_rad=r_star,
+            n_rings=2,
+            n_azimuths=4,
+            kernel_order=2,
+            disk_weighting="physical",
+        )
+    eq1 = disk_sample_stellar_stack(
+        positions_m=positions,
+        base_amplitudes=base_amp,
+        wavelength_m=1.25e-6,
+        sub_diameters_m=np.full(3, 3.14),
+        stellar_radius_rad=r_star,
+        n_rings=2,
+        n_azimuths=4,
+        kernel_order=1,
+        disk_weighting="equalized",
+    )
+    eq2 = disk_sample_stellar_stack(
+        positions_m=positions,
+        base_amplitudes=base_amp,
+        wavelength_m=1.25e-6,
+        sub_diameters_m=np.full(3, 3.14),
+        stellar_radius_rad=r_star,
+        n_rings=2,
+        n_azimuths=4,
+        kernel_order=2,
+        disk_weighting="equalized",
+    )
+    assert eq2.shape[0] > eq1.shape[0]
+
+
+def test_build_unitary_stack_dac_wrapping_matches_kernel_off_design() -> None:
+    """16-bit DAC rebuild in characterization matches kernel_mzi_mesh off design."""
+
+    from nullsim.stages.chip_optimization import _build_unitary_stack_numpy
+
+    params = np.array([0.4, -0.5, 0.2, 0.1], dtype=np.float64)
+    wls_um = (1.18, 1.25, 1.32)
+    char_stack = build_unitary_stack_from_params(
+        params=params,
+        n_modes=2,
+        wavelengths_m=np.asarray(wls_um) * 1.0e-6,
+        wl_design_m=1.25e-6,
+        dac_bits=16,
+    )
+    opt_stack = _build_unitary_stack_numpy(
+        params_vec=params,
+        n_modes=2,
+        wavelength_grid_um=wls_um,
+        wl_design_um=1.25,
+        dac_bits=16,
+    )
+    np.testing.assert_allclose(char_stack, opt_stack, atol=1.0e-13)
+
+
+def test_tracker_crlb_hard_metric_does_not_floor_weak_singular_values() -> None:
+    """Hard CRLB metric must not clip positive singular values up to eps."""
+
+    from nullsim.physics.characterization import _tracker_crlb_rms_nm_from_singular_values
+
+    sv = np.array([1.0e-2, 1.0e-6], dtype=np.float64)
+    expected = float(np.sqrt(np.mean(1.0 / (sv * sv))))
+    got = _tracker_crlb_rms_nm_from_singular_values(sv, eps=1.0e-2)
+    assert got == pytest.approx(expected, rel=1.0e-12)
+    assert got > 7.0e5

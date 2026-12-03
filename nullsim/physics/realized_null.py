@@ -47,9 +47,11 @@ __all__ = [
     "band_leakage_statistics",
     "bias_cross_moments",
     "bias_cross_variance",
+    "draw_correlated_opd_realizations",
     "normalized_wavelength_weights",
     "piston_covariance_with_common_mode_m2",
     "realized_null_depth_mc",
+    "_chip_bright_kilo_denom",
     "_chip_null_depth_kilo",
 ]
 
@@ -107,6 +109,26 @@ class RealizedNullResult:
         default=None, repr=False, compare=False,
     )
     bias_dark_response: NDArray[np.complex128] | None = field(
+        default=None, repr=False, compare=False,
+    )
+    # Only with ``return_per_port_power=True``: mean fractional dark power
+    # per (dark_port, wavelength), shape (n_dark, n_wl), averaged over
+    # azimuths and MC realizations.
+    mean_dark_power_by_port_wl: NDArray[np.float64] | None = field(
+        default=None, repr=False, compare=False,
+    )
+    # Appended after all pre-existing fields so positional construction keeps
+    # identical field semantics. ``ideal_by_wavelength`` and
+    # ``ideal_bright_by_wavelength`` have shape ``(n_wl, n_azimuths)`` so
+    # multi-arm combiners pool dark and bright power per (wavelength, azimuth)
+    # before taking the KILO ratio and averaging over azimuths.
+    samples_by_wavelength_bright: NDArray[np.float64] | None = field(
+        default=None, repr=False, compare=False,
+    )
+    ideal_by_wavelength: NDArray[np.float64] | None = field(
+        default=None, repr=False, compare=False,
+    )
+    ideal_bright_by_wavelength: NDArray[np.float64] | None = field(
         default=None, repr=False, compare=False,
     )
 
@@ -251,6 +273,7 @@ def _chip_null_depth_kilo(
     u: NDArray[np.complex128],
     field: NDArray[np.complex128],
     dark_indices: NDArray[np.intp],
+    bright_indices: NDArray[np.intp] | None = None,
 ) -> float:
     """KILO-convention null depth: ``mean(dark)/mean(bright)``.
 
@@ -259,20 +282,61 @@ def _chip_null_depth_kilo(
     dark-power-fraction
     :func:`_chip_null_depth` by ``n_dark/n_bright`` for deep nulls (~3x
     for the Keck 6-bright/18-dark allocation).
+
+    When ``bright_indices`` is supplied, averages bright power over those
+    explicit ports (excluding any nulled spectrograph port). Otherwise falls
+    back to the complement of ``dark_indices``.
     """
 
     out = u @ field
     power = np.abs(out) ** 2
     if dark_indices.size == 0:
         return 0.0
-    bright_mask = np.ones(power.shape[0], dtype=bool)
-    bright_mask[dark_indices] = False
-    if not bright_mask.any():
-        return 0.0
-    mean_bright = float(power[bright_mask].mean())
+    if bright_indices is not None:
+        if bright_indices.size == 0:
+            return 0.0
+        mean_bright = float(power[bright_indices].mean())
+    else:
+        bright_mask = np.ones(power.shape[0], dtype=bool)
+        bright_mask[dark_indices] = False
+        if not bright_mask.any():
+            return 0.0
+        mean_bright = float(power[bright_mask].mean())
     if mean_bright <= 0.0:
         return 0.0
     return float(power[dark_indices].mean()) / mean_bright
+
+
+def _chip_bright_kilo_denom(
+    u: NDArray[np.complex128],
+    field: NDArray[np.complex128],
+    dark_indices: NDArray[np.intp],
+    bright_indices: NDArray[np.intp] | None = None,
+) -> float:
+    """Normalized bright-port denominator ``n_dark * mean(bright) / total``.
+
+    For any single state, ``_chip_null_depth / _chip_bright_kilo_denom`` equals
+    ``_chip_null_depth_kilo``. Carrying this denominator explicitly allows
+    multi-arm combiners to pool dark and bright power per wavelength before
+    forming the KILO ratio, including when an arm hits an exact zero dark null.
+    """
+
+    out = u @ field
+    power = np.abs(out) ** 2
+    total = float(np.sum(power))
+    if total <= 0.0 or dark_indices.size == 0:
+        return 0.0
+    if bright_indices is not None:
+        if bright_indices.size == 0:
+            return 0.0
+        mean_bright = float(power[bright_indices].mean())
+    else:
+        bright_mask = np.ones(power.shape[0], dtype=bool)
+        bright_mask[dark_indices] = False
+        if not bright_mask.any():
+            return 0.0
+        mean_bright = float(power[bright_mask].mean())
+    return float(dark_indices.size) * mean_bright / total
 
 
 def piston_covariance_with_common_mode_m2(
@@ -327,7 +391,11 @@ def realized_null_depth_mc(
     dark_indices: NDArray[np.intp],
     ao_piston_opd_rms_per_sub_m: float | NDArray[np.float64],
     wavelengths_m: NDArray[np.float64],
+    bright_indices: NDArray[np.intp] | None = None,
     ao_piston_opd_covariance_m2: NDArray[np.float64] | None = None,
+    arm_local_piston_covariance_m2: NDArray[np.float64] | None = None,
+    arm_local_piston_draws_m: NDArray[np.float64] | None = None,
+    arm_local_seed: int | None = None,
     n_realizations: int | None = None,
     n_realizations_per_azimuth: int | None = None,
     seed: int | None = None,
@@ -336,6 +404,7 @@ def realized_null_depth_mc(
     fiber_phase_noise_rms_rad: float = 0.0,
     wavelength_weights: NDArray[np.float64] | None = None,
     return_dark_fields: bool = False,
+    return_per_port_power: bool = False,
 ) -> RealizedNullResult:
     """Monte-Carlo realized null depth on the dark ports.
 
@@ -412,6 +481,11 @@ def realized_null_depth_mc(
     dark = np.asarray(dark_indices, dtype=np.intp)
     if np.any((dark < 0) | (dark >= n_ports)):
         raise ValueError("realized_null_depth_mc: dark_indices out of range.")
+    bright: NDArray[np.intp] | None = None
+    if bright_indices is not None:
+        bright = np.asarray(bright_indices, dtype=np.intp)
+        if np.any((bright < 0) | (bright >= n_ports)):
+            raise ValueError("realized_null_depth_mc: bright_indices out of range.")
 
     field_in = np.asarray(stellar_field, dtype=np.complex128)
     if field_in.ndim == 1:
@@ -486,22 +560,52 @@ def realized_null_depth_mc(
         n_modes=n_modes,
         group_indices=group_indices,
     )
+    arm_local_covariance = _validate_piston_covariance(
+        arm_local_piston_covariance_m2,
+        n_modes=n_modes,
+        group_indices=group_indices,
+    )
+    arm_local_draws_validated: NDArray[np.float64] | None = None
+    if arm_local_piston_draws_m is not None:
+        draws_arr = np.asarray(arm_local_piston_draws_m, dtype=np.float64)
+        if (
+            draws_arr.ndim != 3
+            or draws_arr.shape[0] != n_azimuths
+            or draws_arr.shape[1] != n_per_az
+        ):
+            raise ValueError(
+                "realized_null_depth_mc: arm_local_piston_draws_m must have shape "
+                f"({n_azimuths}, {n_per_az}, n_phys_or_modes); got {draws_arr.shape}."
+            )
+        if draws_arr.shape[2] == n_modes:
+            arm_local_draws_validated = draws_arr
+        elif (
+            group_indices is not None
+            and int(np.max(group_indices)) < draws_arr.shape[2]
+        ):
+            arm_local_draws_validated = draws_arr[:, :, group_indices]
+        else:
+            raise ValueError(
+                "realized_null_depth_mc: arm_local_piston_draws_m last axis "
+                f"({draws_arr.shape[2]}) does not match n_modes={n_modes} or "
+                "mode_group_indices."
+            )
     sigma, sigma_group_indices = _sigma_for_mode_or_group(
         ao_piston_opd_rms_per_sub_m,
         n_modes=n_modes,
         group_indices=group_indices,
         name="ao_piston_opd_rms_per_sub_m",
     )
-    # Chip-only (ideal) null depth, per wavelength, averaged across azimuths.
+    # Chip-only (ideal) null depth, per (wavelength, azimuth).
     # Two conventions reported side-by-side: dark-power fraction (the
     # downstream contrast pipeline's input) and KILO mean(dark)/mean(bright)
     # (a diagnostic convention used by detector null-depth payloads).
-    ideal_per_wl = np.array(
+    ideal_per_wl_az = np.array(
         [
-            np.mean([
+            [
                 _chip_null_depth(u[:, :, k], fields_per_az_wl[a, k], dark)
                 for a in range(n_azimuths)
-            ])
+            ]
             for k in range(n_wl)
         ],
         dtype=np.float64,
@@ -509,17 +613,45 @@ def realized_null_depth_mc(
     ideal_per_wl_kilo = np.array(
         [
             np.mean([
-                _chip_null_depth_kilo(u[:, :, k], fields_per_az_wl[a, k], dark)
+                _chip_null_depth_kilo(
+                    u[:, :, k], fields_per_az_wl[a, k], dark, bright_indices=bright,
+                )
                 for a in range(n_azimuths)
             ])
             for k in range(n_wl)
         ],
         dtype=np.float64,
     )
-    ideal_null = float(band_weights @ ideal_per_wl)
+    ideal_bright_per_wl_az = np.array(
+        [
+            [
+                _chip_bright_kilo_denom(
+                    u[:, :, k], fields_per_az_wl[a, k], dark, bright_indices=bright,
+                )
+                for a in range(n_azimuths)
+            ]
+            for k in range(n_wl)
+        ],
+        dtype=np.float64,
+    )
+    ideal_per_wl_az.setflags(write=False)
+    ideal_bright_per_wl_az.setflags(write=False)
+    ideal_null = float(band_weights @ np.mean(ideal_per_wl_az, axis=1))
     ideal_null_kilo = float(band_weights @ ideal_per_wl_kilo)
 
     if n_per_az <= 0:
+        static_per_port_wl: NDArray[np.float64] | None = None
+        if return_per_port_power:
+            static_per_port_wl = np.zeros((dark.size, n_wl), dtype=np.float64)
+            for k in range(n_wl):
+                for a in range(n_azimuths):
+                    out_s = u[:, :, k] @ fields_per_az_wl[a, k]
+                    pwr_s = np.abs(out_s) ** 2
+                    tot_s = float(np.sum(pwr_s))
+                    if tot_s > 0.0:
+                        static_per_port_wl[:, k] += pwr_s[dark] / tot_s
+                static_per_port_wl[:, k] /= max(n_azimuths, 1)
+            static_per_port_wl.setflags(write=False)
         return RealizedNullResult(
             mean_null_depth=ideal_null,
             median_null_depth=ideal_null,
@@ -536,6 +668,9 @@ def realized_null_depth_mc(
             n_samples=0,
             n_azimuths=n_azimuths,
             n_realizations_per_azimuth=0,
+            ideal_by_wavelength=ideal_per_wl_az,
+            ideal_bright_by_wavelength=ideal_bright_per_wl_az,
+            mean_dark_power_by_port_wl=static_per_port_wl,
         )
 
     sigma_I, sigma_i_group_indices = _sigma_for_mode_or_group(
@@ -557,6 +692,7 @@ def realized_null_depth_mc(
         dtype=np.float64,
     )
     samples_by_wavelength_kilo = np.empty_like(samples_by_wavelength)
+    samples_by_wavelength_bright = np.empty_like(samples_by_wavelength)
     dark_field_deviations = (
         np.empty((n_wl, n_azimuths * n_per_az, dark.size), dtype=np.complex128)
         if return_dark_fields
@@ -565,6 +701,11 @@ def realized_null_depth_mc(
     bias_dark_response = (
         np.empty((n_azimuths, n_wl, dark.size, n_modes), dtype=np.complex128)
         if return_dark_fields
+        else None
+    )
+    mean_dark_power_by_port_wl = (
+        np.zeros((dark.size, n_wl), dtype=np.float64)
+        if return_per_port_power
         else None
     )
     null_per_wl_kilo = np.empty(n_wl, dtype=np.float64)
@@ -615,13 +756,37 @@ def realized_null_depth_mc(
             )
             if piston_covariance[1] is not None:
                 opd_draws = opd_draws[:, piston_covariance[1]]
+        local_rng = (
+            rng
+            if arm_local_seed is None
+            else np.random.default_rng(int(arm_local_seed) + az_idx * _AZIMUTH_SEED_STRIDE)
+        )
+        if arm_local_draws_validated is not None:
+            opd_draws = opd_draws + arm_local_draws_validated[az_idx]
+        elif arm_local_covariance is not None:
+            local_opd = _draw_correlated_pistons(
+                rng=local_rng,
+                covariance_m2=arm_local_covariance[0],
+                n_draws=n_per_az,
+            )
+            if arm_local_covariance[1] is not None:
+                local_opd = local_opd[:, arm_local_covariance[1]]
+            opd_draws = opd_draws + local_opd
         fiber_phase_draws: np.ndarray | None = None
         if fiber_phase_noise_rms_rad > 0.0:
-            fiber_phase_draws = rng.normal(
-                loc=0.0,
-                scale=fiber_phase_noise_rms_rad,
-                size=(n_per_az, n_modes),
-            )
+            if group_indices is not None:
+                n_phys_groups = int(np.max(group_indices)) + 1
+                fiber_phase_draws = local_rng.normal(
+                    loc=0.0,
+                    scale=fiber_phase_noise_rms_rad,
+                    size=(n_per_az, n_phys_groups),
+                )[:, group_indices]
+            else:
+                fiber_phase_draws = local_rng.normal(
+                    loc=0.0,
+                    scale=fiber_phase_noise_rms_rad,
+                    size=(n_per_az, n_modes),
+                )
         log_I_draws: np.ndarray | None = None
         if amp_std is not None:
             log_I_draws = rng.normal(
@@ -633,11 +798,20 @@ def realized_null_depth_mc(
                 log_I_draws = log_I_draws[:, sigma_i_group_indices]
         draws_per_az.append((opd_draws, fiber_phase_draws, log_I_draws))
 
+    if bright is not None:
+        bright_idx_mc: NDArray[np.intp] | None = bright
+        bright_mask_mc: NDArray[np.bool_] | None = None
+    else:
+        bright_idx_mc = None
+        bright_mask_mc = np.ones(n_ports, dtype=bool)
+        bright_mask_mc[dark] = False
+
     for k in range(n_wl):
         u_k = u[:, :, k]
         wl = float(wavelengths[k])
         pooled = np.empty(n_azimuths * n_per_az, dtype=np.float64)
         pooled_kilo = np.empty_like(pooled)
+        pooled_bright = np.empty_like(pooled)
 
         for az_idx in range(n_azimuths):
             field_az = fields_per_az_wl[az_idx, k]
@@ -653,28 +827,50 @@ def realized_null_depth_mc(
             out = np.einsum("ij,nj->ni", u_k, perturbed)
             power = np.abs(out) ** 2
             total = np.sum(power, axis=1)
+            safe_total = np.where(total > 0.0, total, 1.0)
             dark_power = np.sum(power[:, dark], axis=1)
             ratio = np.where(
                 total > 0.0,
-                dark_power / np.where(total > 0.0, total, 1.0),
+                dark_power / safe_total,
                 0.0,
             )
+            if mean_dark_power_by_port_wl is not None:
+                per_port_frac = np.where(
+                    total[:, np.newaxis] > 0.0,
+                    power[:, dark] / safe_total[:, np.newaxis],
+                    0.0,
+                )
+                mean_dark_power_by_port_wl[:, k] += np.mean(per_port_frac, axis=0)
             # KILO-convention ratio mean(dark)/mean(bright) per realization.
-            bright_mask = np.ones(power.shape[1], dtype=bool)
-            bright_mask[dark] = False
-            if dark.size > 0 and bright_mask.any():
+            has_bright = (
+                bright_idx_mc.size > 0
+                if bright_idx_mc is not None
+                else bool(bright_mask_mc is not None and bright_mask_mc.any())
+            )
+            if dark.size > 0 and has_bright:
                 mean_dark = power[:, dark].mean(axis=1)
-                mean_bright = power[:, bright_mask].mean(axis=1)
+                mean_bright = (
+                    power[:, bright_idx_mc].mean(axis=1)
+                    if bright_idx_mc is not None
+                    else power[:, bright_mask_mc].mean(axis=1)
+                )
                 ratio_kilo = np.where(
                     mean_bright > 0.0,
                     mean_dark / np.where(mean_bright > 0.0, mean_bright, 1.0),
                     0.0,
                 )
+                bright_denom = np.where(
+                    total > 0.0,
+                    float(dark.size) * mean_bright / safe_total,
+                    0.0,
+                )
             else:
                 ratio_kilo = np.zeros(power.shape[0], dtype=np.float64)
+                bright_denom = np.zeros(power.shape[0], dtype=np.float64)
             start = az_idx * n_per_az
             pooled[start : start + n_per_az] = ratio
             pooled_kilo[start : start + n_per_az] = ratio_kilo
+            pooled_bright[start : start + n_per_az] = bright_denom
             if return_dark_fields:
                 static_out = u_k @ field_az
                 static_norm = math.sqrt(float(np.sum(np.abs(static_out) ** 2)))
@@ -687,10 +883,13 @@ def realized_null_depth_mc(
                     u_k[dark, :] * field_az[np.newaxis, :] / static_norm
                 )
 
+        if mean_dark_power_by_port_wl is not None:
+            mean_dark_power_by_port_wl[:, k] /= max(n_azimuths, 1)
         null_per_wl_kilo[k] = float(np.mean(pooled_kilo))
         total_pool_size += pooled.size
         samples_by_wavelength[k] = pooled
         samples_by_wavelength_kilo[k] = pooled_kilo
+        samples_by_wavelength_bright[k] = pooled_bright
         pooled_all_samples.append(pooled.copy())
 
     all_samples = (
@@ -702,6 +901,9 @@ def realized_null_depth_mc(
     pooled_std = float(np.std(all_samples)) if all_samples.size else 0.0
     samples_by_wavelength.setflags(write=False)
     samples_by_wavelength_kilo.setflags(write=False)
+    samples_by_wavelength_bright.setflags(write=False)
+    if mean_dark_power_by_port_wl is not None:
+        mean_dark_power_by_port_wl.setflags(write=False)
     band_mean, band_rms = band_leakage_statistics(
         samples_by_wavelength, band_weights, n_azimuths,
     )
@@ -720,8 +922,12 @@ def realized_null_depth_mc(
         n_realizations_per_azimuth=n_per_az,
         samples_by_wavelength=samples_by_wavelength,
         samples_by_wavelength_kilo=samples_by_wavelength_kilo,
+        samples_by_wavelength_bright=samples_by_wavelength_bright,
+        ideal_by_wavelength=ideal_per_wl_az,
+        ideal_bright_by_wavelength=ideal_bright_per_wl_az,
         dark_field_deviations=dark_field_deviations,
         bias_dark_response=bias_dark_response,
+        mean_dark_power_by_port_wl=mean_dark_power_by_port_wl,
     )
 
 
@@ -790,6 +996,33 @@ def _validate_piston_covariance(
     if group_indices is not None and raw.shape == (n_groups, n_groups):
         return covariance.astype(np.float64, copy=True), group_indices
     return covariance.astype(np.float64, copy=True), None
+
+
+def draw_correlated_opd_realizations(
+    covariance_m2: NDArray[np.float64],
+    *,
+    n_azimuths: int,
+    n_per_az: int,
+    seed: int | None,
+) -> NDArray[np.float64]:
+    """Draw ``(n_azimuths, n_per_az, D)`` correlated OPD realizations per azimuth."""
+
+    cov = np.asarray(covariance_m2, dtype=np.float64)
+    if cov.ndim != 2 or cov.shape[0] != cov.shape[1]:
+        raise ValueError(
+            f"draw_correlated_opd_realizations: covariance must be square 2-D; got {cov.shape}."
+        )
+    cov_sym = 0.5 * (cov + cov.T)
+    eigenvalues, eigenvectors = np.linalg.eigh(cov_sym)
+    eigenvalues = np.clip(eigenvalues, 0.0, None)
+    transform = eigenvectors * np.sqrt(eigenvalues)[np.newaxis, :]
+    out = np.empty((int(n_azimuths), int(n_per_az), cov.shape[0]), dtype=np.float64)
+    stride = 10_007
+    for az_idx in range(int(n_azimuths)):
+        sub_seed = None if seed is None else int(seed) + az_idx * stride
+        rng = np.random.default_rng(sub_seed)
+        out[az_idx] = rng.normal(0.0, 1.0, size=(int(n_per_az), cov.shape[0])) @ transform.T
+    return out
 
 
 def _draw_correlated_pistons(

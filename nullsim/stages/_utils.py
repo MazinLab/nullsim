@@ -189,10 +189,76 @@ def detector_n_pol_arms(state: Any) -> int:
     return 1
 
 
+def subaperture_shape_from_state(state: Any) -> str:
+    """Return ``'sector'`` when an upstream AO packing declared Keck sector slicing."""
+
+    geometry = getattr(state, "geometry", None)
+    components = getattr(geometry, "components", None)
+    if isinstance(components, Mapping):
+        packing = components.get("ao_subaperture_packing")
+        if isinstance(packing, Mapping) and packing.get("subaperture_shape") == "sector":
+            return "sector"
+    return "circle"
+
+
+def sector_bisector_angles_from_state(
+    state: Any,
+    n_modes: int,
+) -> NDArray[np.float64] | None:
+    """Return per-mode Keck sector bisector angles (rad) when sector slicing is active."""
+
+    if subaperture_shape_from_state(state) != "sector":
+        return None
+    from nullsim.physics.pupil_geometry import keck_sector_smf_geometry
+
+    bisectors = np.asarray(
+        keck_sector_smf_geometry().bisector_angles_rad, dtype=np.float64
+    )
+    from nullsim.stages._mode_splitter import splitter_physical_indices
+
+    geometry = getattr(state, "geometry", None)
+    if geometry is not None and isinstance(getattr(geometry, "components", None), Mapping):
+        split = splitter_physical_indices(state, int(n_modes))
+        if split is not None:
+            return bisectors[split[0] % bisectors.size]
+        for payload in reversed(tuple(geometry.components.values())):
+            if not isinstance(payload, Mapping):
+                continue
+            for key in ("physical_mode_indices", "mode_group_indices"):
+                raw = payload.get(key)
+                if raw is not None:
+                    arr = np.asarray(raw, dtype=np.intp)
+                    if arr.shape == (int(n_modes),):
+                        return bisectors[arr % bisectors.size]
+    return bisectors[np.arange(int(n_modes), dtype=np.intp) % bisectors.size]
+
+
+def sector_coupling_design_wavelength_m(state: Any) -> float | None:
+    """Return injection design wavelength (m) when chromatic sector rolloff ran."""
+
+    if subaperture_shape_from_state(state) != "sector":
+        return None
+    throughput = getattr(state, "throughput", None)
+    components = getattr(throughput, "components", None)
+    if not isinstance(components, Mapping):
+        return None
+    inj = components.get("injection_ideal")
+    if (
+        isinstance(inj, Mapping)
+        and inj.get("chromatic_coupling_rolloff") is True
+        and inj.get("coupling_design_wavelength_um") is not None
+    ):
+        return float(inj["coupling_design_wavelength_um"]) * 1.0e-6
+    return None
+
+
 __all__ = [
     "detector_n_pol_arms",
     "mode_origin_positions_m",
     "project_aperture_positions_for_pointing",
+    "sector_bisector_angles_from_state",
+    "sector_coupling_design_wavelength_m",
+    "subaperture_shape_from_state",
     "torch_compile_env_enabled",
     "unique_component_name",
 ]

@@ -10,12 +10,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from collections.abc import Sequence
+from typing import Literal
 import warnings
 
 import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import lsq_linear, nnls
 
+from nullsim.physics.pupil_geometry import (
+    keck_sector_angular_coupling_amplitude,
+    keck_sector_smf_geometry,
+)
 from nullsim.physics.ruilier_cassaing import angular_coupling_amplitude
 
 MAS_PER_RAD = 206_264_806.247
@@ -52,6 +57,13 @@ class SubAperture:
 
     position_enu_m: NDArray[np.float64]
     diameter_m: float
+    shape: Literal["circle", "sector"] = "circle"
+    bisector_angle_rad: float | None = None
+    sector_design_wavelength_m: float | None = None
+    # Optional telescope-center ENU position. When set, sky projection
+    # foreshortens the telescope origin while leaving intra-telescope pupil
+    # offsets unprojected (matching project_aperture_positions_for_pointing).
+    aperture_origin_enu_m: NDArray[np.float64] | None = None
 
 
 @dataclass(frozen=True)
@@ -72,6 +84,11 @@ class ObservationData:
     # Band weights (stellar photon fraction per wavelength, summing to one)
     # used to build the band-averaged response rows. None means uniform.
     wavelength_weights: NDArray[np.float64] | None = None
+    # Optional per-chop-state nominal leakage counts per port for phase-chopped
+    # observations so reconstruction projects static (L_+ - L_-) and fast
+    # (independent L_+ and L_-) systematic terms accurately.
+    chopped_leakage_plus_per_port: NDArray[np.float64] | None = None
+    chopped_leakage_minus_per_port: NDArray[np.float64] | None = None
 
 
 @dataclass(frozen=True)
@@ -152,11 +169,24 @@ def subapertures_to_uv(
     if positions.ndim != 2 or positions.shape[1] != 3:
         raise ValueError("sub-aperture positions must have shape (M, 3).")
 
+    has_origins = all(sub.aperture_origin_enu_m is not None for sub in subapertures)
+    if has_origins:
+        origins = np.asarray(
+            [np.asarray(sub.aperture_origin_enu_m, dtype=np.float64) for sub in subapertures],
+            dtype=np.float64,
+        )
+        if origins.ndim == 2 and origins.shape[1] == 2:
+            origins = np.column_stack([origins, np.zeros(origins.shape[0], dtype=np.float64)])
+        local_offsets = positions[:, :2] - origins[:, :2]
+        pe, pn, pu = origins[:, 0], origins[:, 1], origins[:, 2]
+    else:
+        local_offsets = None
+        pe, pn, pu = positions[:, 0], positions[:, 1], positions[:, 2]
+
     sin_ha, cos_ha = np.sin(ha), np.cos(ha)
     sin_dec, cos_dec = np.sin(float(declination_rad)), np.cos(float(declination_rad))
     sin_lat, cos_lat = np.sin(float(latitude_rad)), np.cos(float(latitude_rad))
 
-    pe, pn, pu = positions[:, 0], positions[:, 1], positions[:, 2]
     px = -sin_lat * pn + cos_lat * pu
     py = pe
     pz = cos_lat * pn + sin_lat * pu
@@ -167,6 +197,9 @@ def subapertures_to_uv(
         + sin_dec * sin_ha[:, None] * py[None, :]
         + cos_dec * pz[None, :]
     )
+    if local_offsets is not None:
+        u_arr = u_arr + local_offsets[None, :, 0]
+        v_arr = v_arr + local_offsets[None, :, 1]
 
     u_arr = u_arr / float(wavelength_m)
     v_arr = v_arr / float(wavelength_m)
@@ -187,6 +220,9 @@ def compute_beam_patterns(
     m_coords: NDArray[np.float64],
     sub_diameters_m: NDArray[np.float64] | None = None,
     wavelength_m: float | None = None,
+    subaperture_shape: Literal["circle", "sector"] = "circle",
+    sector_bisector_angles_rad: NDArray[np.float64] | Sequence[float] | None = None,
+    sector_design_wavelength_m: float | None = None,
 ) -> NDArray[np.float64]:
     """Compute dark-port beam patterns ``|sum_k U_pk a_k exp(i phase)|^2``."""
 
@@ -217,14 +253,69 @@ def compute_beam_patterns(
         if diameters.shape != (amps.size,):
             raise ValueError("sub_diameters_m must have shape (M,).")
         theta = np.sqrt(l_2d * l_2d + m_2d * m_2d)
-        weighted = weighted * np.asarray(
-            angular_coupling_amplitude(
-                theta[None, :, :],
-                diameters[:, None, None],
-                float(wavelength_m),
-            ),
-            dtype=np.float64,
-        )
+        if subaperture_shape == "sector":
+            if sector_bisector_angles_rad is not None:
+                bisectors = np.asarray(sector_bisector_angles_rad, dtype=np.float64)
+                if bisectors.shape != (amps.size,):
+                    raise ValueError("sector_bisector_angles_rad must have shape (M,).")
+            else:
+                base_bis = np.asarray(
+                    keck_sector_smf_geometry().bisector_angles_rad, dtype=np.float64
+                )
+                bisectors = base_bis[np.arange(amps.size) % base_bis.size]
+            pa_2d = np.arctan2(l_2d, m_2d)
+            # Evaluate once per unique sector orientation up to pi-rotation
+            # (opposite sectors have exact complex-conjugate overlaps) in a
+            # single vectorized call so the overlap table builds once per bin.
+            unique_bis, inv_idx = np.unique(bisectors, return_inverse=True)
+            base_angles: list[float] = []
+            # Map each unique_bis entry -> (base_idx, is_conjugate)
+            orient_map: list[tuple[int, bool]] = []
+            two_pi = 2.0 * np.pi
+            for b_ang in unique_bis:
+                b_f = float(b_ang)
+                matched = False
+                for base_i, base_a in enumerate(base_angles):
+                    diff = (b_f - base_a) % two_pi
+                    if abs(diff - np.pi) <= 1.0e-9:
+                        orient_map.append((base_i, True))
+                        matched = True
+                        break
+                    if min(diff, two_pi - diff) <= 1.0e-9:
+                        orient_map.append((base_i, False))
+                        matched = True
+                        break
+                if not matched:
+                    orient_map.append((len(base_angles), False))
+                    base_angles.append(b_f)
+            base_arr = np.asarray(base_angles, dtype=np.float64)
+            sec_base = np.asarray(
+                keck_sector_angular_coupling_amplitude(
+                    theta[None, :, :],
+                    float(wavelength_m),
+                    position_angle_rad=pa_2d[None, :, :],
+                    bisector_angle_rad=base_arr[:, None, None],
+                    return_complex=True,
+                    design_wavelength_m=sector_design_wavelength_m,
+                ),
+                dtype=np.complex128,
+            )
+            sec_unique = np.empty(
+                (unique_bis.size, l_2d.shape[0], l_2d.shape[1]),
+                dtype=np.complex128,
+            )
+            for b_i, (base_i, is_conj) in enumerate(orient_map):
+                sec_unique[b_i] = np.conj(sec_base[base_i]) if is_conj else sec_base[base_i]
+            weighted = weighted * sec_unique[inv_idx]
+        else:
+            weighted = weighted * np.asarray(
+                angular_coupling_amplitude(
+                    theta[None, :, :],
+                    diameters[:, None, None],
+                    float(wavelength_m),
+                ),
+                dtype=np.float64,
+            )
 
     fields = u[ports, :] @ weighted.reshape(amps.size, -1)
     return (np.abs(fields) ** 2).reshape(ports.size, len(m_coords), len(l_coords))
@@ -245,6 +336,7 @@ def build_response_matrix(
     unitaries_by_wavelength: Sequence[tuple[NDArray[np.complex128], float]] = (),
     roll_angles_rad: NDArray[np.float64] | None = None,
     wavelength_weights: NDArray[np.float64] | None = None,
+    sector_design_wavelength_m: float | None = None,
 ) -> NDArray[np.float64]:
     """Build the linear response matrix mapping contrast pixels to dark ports.
 
@@ -276,6 +368,7 @@ def build_response_matrix(
                 latitude_rad=latitude_rad,
                 unitary_wavelength_pairs=wl_pairs,
                 wavelength_weights=wavelength_weights,
+                sector_design_wavelength_m=sector_design_wavelength_m,
             )
         )
     return response
@@ -295,6 +388,7 @@ def build_wavelength_resolved_response_matrix(
     latitude_rad: float = MAUNAKEA_LAT_RAD,
     unitaries_by_wavelength: Sequence[tuple[NDArray[np.complex128], float]] = (),
     roll_angles_rad: NDArray[np.float64] | None = None,
+    sector_design_wavelength_m: float | None = None,
 ) -> NDArray[np.float64]:
     """Build response rows for each time, wavelength, and dark port."""
 
@@ -320,6 +414,7 @@ def build_wavelength_resolved_response_matrix(
                 m_coords=m_coords,
                 latitude_rad=latitude_rad,
                 unitary_wavelength_pairs=wl_pairs,
+                sector_design_wavelength_m=sector_design_wavelength_m,
             )
         )
     return response
@@ -377,6 +472,8 @@ def simulate_phase_chopped_observation(
     keep_response_matrix: bool = False,
     null_instability: float = 0.0,
     ft_servo_bandwidth_hz: float = 0.0,
+    static_variance_fraction: float = 0.0,
+    fast_servo_bandwidth_hz: float | None = None,
     mkid_max_count_rate_hz: float | None = None,
     unitaries_by_wavelength: Sequence[tuple[NDArray[np.complex128], float]] = (),
     roll_angles_rad: NDArray[np.float64] | None = None,
@@ -479,12 +576,14 @@ def simulate_phase_chopped_observation(
         response_diff = response_plus - response_minus
         planet_plus = response_scale * (response_plus @ scene.image.ravel())
         planet_minus = response_scale * (response_minus @ scene.image.ravel())
-        leakage_scales = _leakage_time_scales(
+        scales_plus, scales_minus = _chopped_leakage_time_scales(
             n_time=n_time,
             null_instability=float(null_instability),
             ft_servo_bandwidth_hz=float(ft_servo_bandwidth_hz),
             integration_time_per_step_s=dt_state,
             rng=rng,
+            static_variance_fraction=float(static_variance_fraction),
+            fast_servo_bandwidth_hz=fast_servo_bandwidth_hz,
         )
         leakage_plus_tiled = _time_tiled_leakage(
             leakage_per_port=leakage_plus.ravel(),
@@ -493,7 +592,9 @@ def simulate_phase_chopped_observation(
             ft_servo_bandwidth_hz=float(ft_servo_bandwidth_hz),
             integration_time_per_step_s=dt_state,
             rng=rng,
-            leakage_scales=leakage_scales,
+            leakage_scales=scales_plus,
+            static_variance_fraction=float(static_variance_fraction),
+            fast_servo_bandwidth_hz=fast_servo_bandwidth_hz,
         )
         leakage_minus_tiled = _time_tiled_leakage(
             leakage_per_port=leakage_minus.ravel(),
@@ -502,14 +603,16 @@ def simulate_phase_chopped_observation(
             ft_servo_bandwidth_hz=float(ft_servo_bandwidth_hz),
             integration_time_per_step_s=dt_state,
             rng=rng,
-            leakage_scales=leakage_scales,
+            leakage_scales=scales_minus,
+            static_variance_fraction=float(static_variance_fraction),
+            fast_servo_bandwidth_hz=fast_servo_bandwidth_hz,
         )
         detector_template = np.repeat(dark_rates_by_wl + sky_rates_by_wl, n_chop)
         detector_counts = np.tile(detector_template * dt_state, n_time)
-        baseline_plus = leakage_plus_tiled + detector_counts
-        baseline_minus = leakage_minus_tiled + detector_counts
-        expected_plus = np.maximum(planet_plus + baseline_plus, 0.0)
-        expected_minus = np.maximum(planet_minus + baseline_minus, 0.0)
+        nominal_baseline_plus = np.tile(leakage_plus.ravel(), n_time) + detector_counts
+        nominal_baseline_minus = np.tile(leakage_minus.ravel(), n_time) + detector_counts
+        expected_plus = np.maximum(planet_plus + leakage_plus_tiled + detector_counts, 0.0)
+        expected_minus = np.maximum(planet_minus + leakage_minus_tiled + detector_counts, 0.0)
 
         if mkid_max_count_rate_hz is not None and mkid_max_count_rate_hz > 0.0:
             cap = float(mkid_max_count_rate_hz) * dt_state
@@ -536,10 +639,14 @@ def simulate_phase_chopped_observation(
             sky_counts_per_step=float(sky_rate_hz_per_port) * dt_state,
             response_matrix=response_diff if keep_response_matrix else None,
             response_scale_per_row=response_scale,
-            baseline_counts=(baseline_plus - baseline_minus).reshape(measurement_shape),
+            baseline_counts=(nominal_baseline_plus - nominal_baseline_minus).reshape(
+                measurement_shape
+            ),
             variance_counts=(expected_plus + expected_minus).reshape(measurement_shape),
             wavelengths_m=wavelengths.astype(np.float64, copy=True),
             wavelength_weights=weights,
+            chopped_leakage_plus_per_port=np.sum(leakage_plus, axis=0),
+            chopped_leakage_minus_per_port=np.sum(leakage_minus, axis=0),
         )
 
     response_plus = build_response_matrix(
@@ -582,12 +689,14 @@ def simulate_phase_chopped_observation(
     planet_minus = response_scale * (response_minus @ scene.image.ravel())
     leakage_plus = leakage_plus.sum(axis=0)
     leakage_minus = leakage_minus.sum(axis=0)
-    leakage_scales = _leakage_time_scales(
+    scales_plus, scales_minus = _chopped_leakage_time_scales(
         n_time=n_time,
         null_instability=float(null_instability),
         ft_servo_bandwidth_hz=float(ft_servo_bandwidth_hz),
         integration_time_per_step_s=dt_state,
         rng=rng,
+        static_variance_fraction=float(static_variance_fraction),
+        fast_servo_bandwidth_hz=fast_servo_bandwidth_hz,
     )
     leakage_plus_tiled = _time_tiled_leakage(
         leakage_per_port=leakage_plus,
@@ -596,7 +705,9 @@ def simulate_phase_chopped_observation(
         ft_servo_bandwidth_hz=float(ft_servo_bandwidth_hz),
         integration_time_per_step_s=dt_state,
         rng=rng,
-        leakage_scales=leakage_scales,
+        leakage_scales=scales_plus,
+        static_variance_fraction=float(static_variance_fraction),
+        fast_servo_bandwidth_hz=fast_servo_bandwidth_hz,
     )
     leakage_minus_tiled = _time_tiled_leakage(
         leakage_per_port=leakage_minus,
@@ -605,15 +716,17 @@ def simulate_phase_chopped_observation(
         ft_servo_bandwidth_hz=float(ft_servo_bandwidth_hz),
         integration_time_per_step_s=dt_state,
         rng=rng,
-        leakage_scales=leakage_scales,
+        leakage_scales=scales_minus,
+        static_variance_fraction=float(static_variance_fraction),
+        fast_servo_bandwidth_hz=fast_servo_bandwidth_hz,
     )
     detector_counts = (
         float(dark_count_rate_hz_per_port) + float(sky_rate_hz_per_port)
     ) * dt_state
-    baseline_plus = leakage_plus_tiled + detector_counts
-    baseline_minus = leakage_minus_tiled + detector_counts
-    expected_plus = np.maximum(planet_plus + baseline_plus, 0.0)
-    expected_minus = np.maximum(planet_minus + baseline_minus, 0.0)
+    nominal_baseline_plus = np.tile(leakage_plus, n_time) + detector_counts
+    nominal_baseline_minus = np.tile(leakage_minus, n_time) + detector_counts
+    expected_plus = np.maximum(planet_plus + leakage_plus_tiled + detector_counts, 0.0)
+    expected_minus = np.maximum(planet_minus + leakage_minus_tiled + detector_counts, 0.0)
 
     if mkid_max_count_rate_hz is not None and mkid_max_count_rate_hz > 0.0:
         cap = float(mkid_max_count_rate_hz) * dt_state
@@ -639,10 +752,14 @@ def simulate_phase_chopped_observation(
         sky_counts_per_step=float(sky_rate_hz_per_port) * dt_state,
         response_matrix=response_diff if keep_response_matrix else None,
         response_scale_per_row=response_scale,
-        baseline_counts=(baseline_plus - baseline_minus).reshape(n_time, n_chop),
+        baseline_counts=(nominal_baseline_plus - nominal_baseline_minus).reshape(
+            n_time, n_chop
+        ),
         variance_counts=(expected_plus + expected_minus).reshape(n_time, n_chop),
         wavelengths_m=wavelengths.astype(np.float64, copy=True),
         wavelength_weights=weights,
+        chopped_leakage_plus_per_port=leakage_plus.astype(np.float64, copy=True),
+        chopped_leakage_minus_per_port=leakage_minus.astype(np.float64, copy=True),
     )
 
 
@@ -691,6 +808,8 @@ def simulate_observation(
     keep_response_matrix: bool = False,
     null_instability: float = 0.0,
     ft_servo_bandwidth_hz: float = 0.0,
+    static_variance_fraction: float = 0.0,
+    fast_servo_bandwidth_hz: float | None = None,
     mkid_max_count_rate_hz: float | None = None,
     unitaries_by_wavelength: Sequence[tuple[NDArray[np.complex128], float]] = (),
     roll_angles_rad: NDArray[np.float64] | None = None,
@@ -773,10 +892,13 @@ def simulate_observation(
             ft_servo_bandwidth_hz=float(ft_servo_bandwidth_hz),
             integration_time_per_step_s=dt,
             rng=rng,
+            static_variance_fraction=float(static_variance_fraction),
+            fast_servo_bandwidth_hz=fast_servo_bandwidth_hz,
         )
         detector_counts_template = np.repeat(dark_rates_by_wl + sky_rates_by_wl, n_dark)
-        baseline = leakage_tiled + np.tile(detector_counts_template * dt, n_time)
-        expected = np.maximum(planet_counts + baseline, 0.0)
+        detector_tiled = np.tile(detector_counts_template * dt, n_time)
+        nominal_baseline = np.tile(leakage_by_wl_port.ravel(), n_time) + detector_tiled
+        expected = np.maximum(planet_counts + leakage_tiled + detector_tiled, 0.0)
 
         if mkid_max_count_rate_hz is not None and mkid_max_count_rate_hz > 0.0:
             expected = np.minimum(expected, float(mkid_max_count_rate_hz) * dt)
@@ -796,7 +918,7 @@ def simulate_observation(
             sky_counts_per_step=float(sky_rate_hz_per_port) * dt,
             response_matrix=response if keep_response_matrix else None,
             response_scale_per_row=response_scale,
-            baseline_counts=baseline.reshape(measurement_shape),
+            baseline_counts=nominal_baseline.reshape(measurement_shape),
             variance_counts=expected.reshape(measurement_shape),
             wavelengths_m=wavelengths.astype(np.float64, copy=True),
             wavelength_weights=weights,
@@ -828,14 +950,16 @@ def simulate_observation(
         ft_servo_bandwidth_hz=float(ft_servo_bandwidth_hz),
         integration_time_per_step_s=dt,
         rng=rng,
+        static_variance_fraction=float(static_variance_fraction),
+        fast_servo_bandwidth_hz=fast_servo_bandwidth_hz,
     )
 
-    baseline = (
-        leakage_tiled
-        + float(dark_count_rate_hz_per_port) * dt
+    det_const = (
+        float(dark_count_rate_hz_per_port) * dt
         + float(sky_rate_hz_per_port) * dt
     )
-    expected = planet_counts + baseline
+    nominal_baseline = np.tile(leakage_per_port, n_time) + det_const
+    expected = planet_counts + leakage_tiled + det_const
     expected = np.maximum(expected, 0.0)
 
     if mkid_max_count_rate_hz is not None and mkid_max_count_rate_hz > 0.0:
@@ -855,7 +979,7 @@ def simulate_observation(
         sky_counts_per_step=float(sky_rate_hz_per_port) * dt,
         response_matrix=response if keep_response_matrix else None,
         response_scale_per_row=response_scale,
-        baseline_counts=baseline.reshape(n_time, n_dark),
+        baseline_counts=nominal_baseline.reshape(n_time, n_dark),
         variance_counts=expected.reshape(n_time, n_dark),
         wavelengths_m=wavelengths.astype(np.float64, copy=True),
         wavelength_weights=weights,
@@ -877,6 +1001,7 @@ def compute_synthesized_beam(
     unitaries_by_wavelength: Sequence[tuple[NDArray[np.complex128], float]] = (),
     roll_angles_rad: NDArray[np.float64] | None = None,
     wavelength_weights: NDArray[np.float64] | None = None,
+    sector_design_wavelength_m: float | None = None,
 ) -> NDArray[np.float64]:
     """Compute the normalized synthesized beam for the dark-port set."""
 
@@ -896,6 +1021,7 @@ def compute_synthesized_beam(
             latitude_rad=latitude_rad,
             unitary_wavelength_pairs=wl_pairs,
             wavelength_weights=wavelength_weights,
+            sector_design_wavelength_m=sector_design_wavelength_m,
         )
         synth_flat += beams_flat.sum(axis=0)
 
@@ -920,6 +1046,8 @@ def reconstruct_snr_map(
     null_instability: float = 0.0,
     ft_servo_bandwidth_hz: float = 0.0,
     integration_time_per_step_s: float = 0.0,
+    static_variance_fraction: float = 0.0,
+    fast_servo_bandwidth_hz: float | None = None,
     unitaries_by_wavelength: Sequence[tuple[NDArray[np.complex128], float]] = (),
     roll_angles_rad: NDArray[np.float64] | None = None,
 ) -> ReconstructedImage:
@@ -964,27 +1092,63 @@ def reconstruct_snr_map(
     rhs = d * sqrt_inv_variance
     design, rhs = _project_common_response_mode(design, rhs)
 
-    if null_instability > 0.0:
-        if ft_servo_bandwidth_hz > 0.0 and integration_time_per_step_s > 0.0:
-            syst_var_factor = (
-                float(null_instability) ** 2
-                / (float(integration_time_per_step_s) * 2.0 * float(ft_servo_bandwidth_hz))
-            )
-        else:
-            syst_var_factor = float(null_instability) ** 2
-        leakage_counts = np.tile(
-            np.asarray(data.stellar_leakage_per_port, dtype=np.float64),
-            n_time,
-        )
-    else:
-        syst_var_factor = 0.0
-        leakage_counts = None
-
+    syst_static_var, syst_fast_step_var = _systematic_step_variances(
+        null_instability=float(null_instability),
+        ft_servo_bandwidth_hz=float(ft_servo_bandwidth_hz),
+        integration_time_per_step_s=float(integration_time_per_step_s),
+        static_variance_fraction=float(static_variance_fraction),
+        fast_servo_bandwidth_hz=fast_servo_bandwidth_hz,
+    )
     dirty_flat = rhs @ design
     variance_flat = np.sum(design * design, axis=0)
-    if syst_var_factor > 0.0 and leakage_counts is not None:
-        syst_dirty = (leakage_counts * sqrt_inv_variance) @ design
-        variance_flat += syst_var_factor * (syst_dirty * syst_dirty)
+    if syst_static_var > 0.0 or syst_fast_step_var > 0.0:
+        design_t = design.reshape(n_time, n_dark, -1)
+        if (
+            data.chopped_leakage_plus_per_port is not None
+            and data.chopped_leakage_minus_per_port is not None
+        ):
+            l_plus = np.tile(
+                np.asarray(data.chopped_leakage_plus_per_port, dtype=np.float64),
+                n_time,
+            )
+            l_minus = np.tile(
+                np.asarray(data.chopped_leakage_minus_per_port, dtype=np.float64),
+                n_time,
+            )
+            if syst_static_var > 0.0:
+                w_diff = ((l_plus - l_minus) * sqrt_inv_variance).reshape(
+                    n_time, n_dark
+                )
+                syst_dirty = np.sum(
+                    np.einsum("tp,tpk->tk", w_diff, design_t), axis=0
+                )
+                variance_flat += syst_static_var * (syst_dirty * syst_dirty)
+            if syst_fast_step_var > 0.0:
+                w_plus = (l_plus * sqrt_inv_variance).reshape(n_time, n_dark)
+                w_minus = (l_minus * sqrt_inv_variance).reshape(n_time, n_dark)
+                s_plus = np.einsum("tp,tpk->tk", w_plus, design_t)
+                s_minus = np.einsum("tp,tpk->tk", w_minus, design_t)
+                variance_flat += syst_fast_step_var * np.sum(
+                    s_plus * s_plus + s_minus * s_minus, axis=0
+                )
+        else:
+            leakage_counts = np.tile(
+                np.asarray(data.stellar_leakage_per_port, dtype=np.float64),
+                n_time,
+            )
+            leakage_weights = (leakage_counts * sqrt_inv_variance).reshape(
+                n_time, n_dark
+            )
+            syst_per_step = np.einsum("tp,tpk->tk", leakage_weights, design_t)
+            if syst_static_var > 0.0:
+                # Static perturbation is common across all time steps.
+                syst_dirty = np.sum(syst_per_step, axis=0)
+                variance_flat += syst_static_var * (syst_dirty * syst_dirty)
+            if syst_fast_step_var > 0.0:
+                # Fast perturbation is independent from step to step.
+                variance_flat += syst_fast_step_var * np.sum(
+                    syst_per_step * syst_per_step, axis=0
+                )
 
     denominator = np.sqrt(variance_flat)
     snr_flat = np.divide(
@@ -1422,6 +1586,7 @@ def _band_averaged_beams_flat(
     latitude_rad: float,
     unitary_wavelength_pairs: Sequence[tuple[NDArray[np.complex128], float]],
     wavelength_weights: NDArray[np.float64] | None = None,
+    sector_design_wavelength_m: float | None = None,
 ) -> NDArray[np.float64]:
     n_dark = int(len(dark_port_indices))
     n_pix_sq = int(len(l_coords) * len(m_coords))
@@ -1433,6 +1598,34 @@ def _band_averaged_beams_flat(
         [sub.diameter_m for sub in subapertures],
         dtype=np.float64,
     )
+    sub_shape: Literal["circle", "sector"] = (
+        "sector" if any(sub.shape == "sector" for sub in subapertures) else "circle"
+    )
+    base_bisectors = (
+        np.asarray(
+            [float(sub.bisector_angle_rad) for sub in subapertures],
+            dtype=np.float64,
+        )
+        if all(sub.bisector_angle_rad is not None for sub in subapertures)
+        else (
+            np.asarray(keck_sector_smf_geometry().bisector_angles_rad, dtype=np.float64)[
+                np.arange(len(subapertures)) % len(keck_sector_smf_geometry().bisector_angles_rad)
+            ]
+            if (sub_shape == "sector" and roll_angle_rad is not None)
+            else None
+        )
+    )
+    sector_bisectors = (
+        base_bisectors + float(roll_angle_rad)
+        if (base_bisectors is not None and roll_angle_rad is not None)
+        else base_bisectors
+    )
+    resolved_sector_design_wl = sector_design_wavelength_m
+    if resolved_sector_design_wl is None:
+        resolved_sector_design_wl = next(
+            (sub.sector_design_wavelength_m for sub in subapertures if sub.sector_design_wavelength_m is not None),
+            None,
+        )
 
     for weight, (unitary, wavelength) in zip(weights, unitary_wavelength_pairs):
         if roll_angle_rad is None:
@@ -1459,6 +1652,9 @@ def _band_averaged_beams_flat(
             m_coords=m_coords,
             sub_diameters_m=sub_diameters,
             wavelength_m=wavelength,
+            subaperture_shape=sub_shape,
+            sector_bisector_angles_rad=sector_bisectors,
+            sector_design_wavelength_m=resolved_sector_design_wl,
         )
         beams_flat += weight * beams.reshape(n_dark, n_pix_sq)
 
@@ -1502,6 +1698,7 @@ def _wavelength_resolved_beams_flat(
     m_coords: NDArray[np.float64],
     latitude_rad: float,
     unitary_wavelength_pairs: Sequence[tuple[NDArray[np.complex128], float]],
+    sector_design_wavelength_m: float | None = None,
 ) -> NDArray[np.float64]:
     n_dark = int(len(dark_port_indices))
     n_pix_sq = int(len(l_coords) * len(m_coords))
@@ -1513,6 +1710,34 @@ def _wavelength_resolved_beams_flat(
         [sub.diameter_m for sub in subapertures],
         dtype=np.float64,
     )
+    sub_shape: Literal["circle", "sector"] = (
+        "sector" if any(sub.shape == "sector" for sub in subapertures) else "circle"
+    )
+    base_bisectors = (
+        np.asarray(
+            [float(sub.bisector_angle_rad) for sub in subapertures],
+            dtype=np.float64,
+        )
+        if all(sub.bisector_angle_rad is not None for sub in subapertures)
+        else (
+            np.asarray(keck_sector_smf_geometry().bisector_angles_rad, dtype=np.float64)[
+                np.arange(len(subapertures)) % len(keck_sector_smf_geometry().bisector_angles_rad)
+            ]
+            if (sub_shape == "sector" and roll_angle_rad is not None)
+            else None
+        )
+    )
+    sector_bisectors = (
+        base_bisectors + float(roll_angle_rad)
+        if (base_bisectors is not None and roll_angle_rad is not None)
+        else base_bisectors
+    )
+    resolved_sector_design_wl = sector_design_wavelength_m
+    if resolved_sector_design_wl is None:
+        resolved_sector_design_wl = next(
+            (sub.sector_design_wavelength_m for sub in subapertures if sub.sector_design_wavelength_m is not None),
+            None,
+        )
 
     for wl_index, (unitary, wavelength) in enumerate(unitary_wavelength_pairs):
         if roll_angle_rad is None:
@@ -1539,6 +1764,9 @@ def _wavelength_resolved_beams_flat(
             m_coords=m_coords,
             sub_diameters_m=sub_diameters,
             wavelength_m=wavelength,
+            subaperture_shape=sub_shape,
+            sector_bisector_angles_rad=sector_bisectors,
+            sector_design_wavelength_m=resolved_sector_design_wl,
         )
         start = wl_index * n_dark
         beams_flat[start : start + n_dark, :] = beams.reshape(n_dark, n_pix_sq)
@@ -1650,6 +1878,35 @@ def _stellar_leakage_counts_per_wavelength(
     return leakage * float(integration_time_per_step_s)
 
 
+def _systematic_step_variances(
+    *,
+    null_instability: float,
+    ft_servo_bandwidth_hz: float,
+    integration_time_per_step_s: float,
+    static_variance_fraction: float = 0.0,
+    fast_servo_bandwidth_hz: float | None = None,
+) -> tuple[float, float]:
+    """Return ``(static_common_var, fast_per_step_var)`` for leakage scale draws."""
+
+    if null_instability <= 0.0:
+        return 0.0, 0.0
+    eps2 = float(null_instability) ** 2
+    s = min(max(float(static_variance_fraction), 0.0), 1.0)
+    f_fast = (
+        float(fast_servo_bandwidth_hz)
+        if fast_servo_bandwidth_hz is not None
+        else float(ft_servo_bandwidth_hz)
+    )
+    dt = float(integration_time_per_step_s)
+    if 0.0 < s < 1.0 and f_fast > 0.0 and dt > 0.0:
+        fast_factor = min(1.0, 1.0 / (2.0 * f_fast * dt))
+        return eps2 * s, eps2 * (1.0 - s) * fast_factor
+    if s >= 1.0 or f_fast <= 0.0 or dt <= 0.0:
+        return eps2, 0.0
+    fast_factor = min(1.0, 1.0 / (2.0 * f_fast * dt))
+    return 0.0, eps2 * fast_factor
+
+
 def _time_tiled_leakage(
     *,
     leakage_per_port: NDArray[np.float64],
@@ -1659,6 +1916,8 @@ def _time_tiled_leakage(
     integration_time_per_step_s: float,
     rng: np.random.Generator,
     leakage_scales: NDArray[np.float64] | None = None,
+    static_variance_fraction: float = 0.0,
+    fast_servo_bandwidth_hz: float | None = None,
 ) -> NDArray[np.float64]:
     if leakage_scales is None:
         scales = _leakage_time_scales(
@@ -1667,6 +1926,8 @@ def _time_tiled_leakage(
             ft_servo_bandwidth_hz=ft_servo_bandwidth_hz,
             integration_time_per_step_s=integration_time_per_step_s,
             rng=rng,
+            static_variance_fraction=static_variance_fraction,
+            fast_servo_bandwidth_hz=fast_servo_bandwidth_hz,
         )
     else:
         scales = np.asarray(leakage_scales, dtype=np.float64)
@@ -1678,6 +1939,43 @@ def _time_tiled_leakage(
     )
 
 
+def _chopped_leakage_time_scales(
+    *,
+    n_time: int,
+    null_instability: float,
+    ft_servo_bandwidth_hz: float,
+    integration_time_per_step_s: float,
+    rng: np.random.Generator,
+    static_variance_fraction: float = 0.0,
+    fast_servo_bandwidth_hz: float | None = None,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Return ``(scales_plus, scales_minus)`` sharing static draws, splitting fast draws."""
+
+    v_static, v_fast_step = _systematic_step_variances(
+        null_instability=null_instability,
+        ft_servo_bandwidth_hz=ft_servo_bandwidth_hz,
+        integration_time_per_step_s=integration_time_per_step_s,
+        static_variance_fraction=static_variance_fraction,
+        fast_servo_bandwidth_hz=fast_servo_bandwidth_hz,
+    )
+    if v_static <= 0.0 and v_fast_step <= 0.0:
+        ones = np.ones(int(n_time), dtype=np.float64)
+        return ones, ones.copy()
+    delta_plus = np.zeros(int(n_time), dtype=np.float64)
+    delta_minus = np.zeros(int(n_time), dtype=np.float64)
+    if v_static > 0.0:
+        # Static offset is common to both chop states and all time steps.
+        z_static = float(rng.normal(0.0, np.sqrt(v_static)))
+        delta_plus = delta_plus + z_static
+        delta_minus = delta_minus + z_static
+    if v_fast_step > 0.0:
+        # Disjoint half-exposures draw independent fast leakage fluctuations.
+        fast_rms = float(np.sqrt(v_fast_step))
+        delta_plus = delta_plus + rng.normal(0.0, fast_rms, size=int(n_time))
+        delta_minus = delta_minus + rng.normal(0.0, fast_rms, size=int(n_time))
+    return np.maximum(1.0 + delta_plus, 0.0), np.maximum(1.0 + delta_minus, 0.0)
+
+
 def _leakage_time_scales(
     *,
     n_time: int,
@@ -1685,16 +1983,25 @@ def _leakage_time_scales(
     ft_servo_bandwidth_hz: float,
     integration_time_per_step_s: float,
     rng: np.random.Generator,
+    static_variance_fraction: float = 0.0,
+    fast_servo_bandwidth_hz: float | None = None,
 ) -> NDArray[np.float64]:
-    if null_instability <= 0.0:
+    v_static, v_fast_step = _systematic_step_variances(
+        null_instability=null_instability,
+        ft_servo_bandwidth_hz=ft_servo_bandwidth_hz,
+        integration_time_per_step_s=integration_time_per_step_s,
+        static_variance_fraction=static_variance_fraction,
+        fast_servo_bandwidth_hz=fast_servo_bandwidth_hz,
+    )
+    if v_static <= 0.0 and v_fast_step <= 0.0:
         return np.ones(int(n_time), dtype=np.float64)
-    if ft_servo_bandwidth_hz > 0.0 and integration_time_per_step_s > 0.0:
-        rms = null_instability / np.sqrt(
-            2.0 * ft_servo_bandwidth_hz * integration_time_per_step_s
-        )
-    else:
-        rms = null_instability
-    return np.maximum(1.0 + rng.normal(0.0, rms, size=int(n_time)), 0.0)
+    delta = np.zeros(int(n_time), dtype=np.float64)
+    if v_static > 0.0:
+        # Static/quasi-static leakage offset stays correlated across steps.
+        delta = delta + float(rng.normal(0.0, np.sqrt(v_static)))
+    if v_fast_step > 0.0:
+        delta = delta + rng.normal(0.0, np.sqrt(v_fast_step), size=int(n_time))
+    return np.maximum(1.0 + delta, 0.0)
 
 
 def _positive_total_amplitude_power(amplitudes: NDArray[np.complex128]) -> float:

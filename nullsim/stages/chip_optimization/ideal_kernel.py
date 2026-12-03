@@ -22,6 +22,7 @@ from nullsim.stages._utils import (
     project_aperture_positions_for_pointing,
 )
 from nullsim.stages.chip_optimization import (
+    _disk_eigenmode_field_stack,
     _kernel_null_field_stack,
     _n_params,
     _normalized_loss_for_target,
@@ -61,6 +62,8 @@ class IdealKernelProjector(BaseStage):
         n_spectro_ports: int = PydanticField(default=0, ge=0)
         wl_design_um: float = PydanticField(gt=0.0)
         kernel_order: int = PydanticField(default=3, ge=0, le=4)
+        kernel_basis: Literal["taylor", "disk_eigenmodes"] = "taylor"
+        disk_eigenmode_count: int = PydanticField(default=4, ge=1)
         target_null_depth: float = PydanticField(default=1.0e-10, gt=0.0)
         rank_rtol: float = PydanticField(default=1.0e-12, gt=0.0)
         deployment: Literal[
@@ -90,6 +93,12 @@ class IdealKernelProjector(BaseStage):
                 )
             return self
 
+    def required_consumes(self) -> frozenset[str]:
+        required = set(self.consumes)
+        if self.params_model.kernel_basis == "disk_eigenmodes":
+            required.add("scene")
+        return frozenset(required)
+
     def apply(self, state: SimulationState) -> SimulationState:
         params: IdealKernelProjector.Params = self.params_model
         field_array = _require_field(
@@ -109,16 +118,42 @@ class IdealKernelProjector(BaseStage):
             )
         )
         design_field = field_array[:, design_index, :]
+        stellar_diameter_rad = (
+            float(state.scene.star_angular_diameter_mas) / 206265.0e3
+            if state.scene.star_angular_diameter_mas is not None
+            else 0.0
+        )
+        from nullsim.stages._utils import (
+            sector_bisector_angles_from_state,
+            sector_coupling_design_wavelength_m,
+            subaperture_shape_from_state,
+        )
+
+        subaperture_shape = subaperture_shape_from_state(state)
+        sector_bisectors = sector_bisector_angles_from_state(state, int(params.n_modes))
+        sector_design_wl_m = sector_coupling_design_wavelength_m(state)
         basis, singular_values, rank = _stellar_subspace_basis(
             design_field=design_field,
             positions=positions,
             kernel_order=int(params.kernel_order),
+            kernel_basis=params.kernel_basis,
+            disk_eigenmode_count=int(params.disk_eigenmode_count),
+            wavelength_m=float(params.wl_design_um) * 1.0e-6,
+            stellar_diameter_rad=stellar_diameter_rad,
             rank_rtol=float(params.rank_rtol),
+            subaperture_shape=subaperture_shape,
+            sector_bisector_angles_rad=sector_bisectors,
+            sector_design_wavelength_m=sector_design_wl_m,
         )
         if rank > int(params.n_bright_ports):
+            basis_label = (
+                "disk-eigenmode"
+                if params.kernel_basis == "disk_eigenmodes"
+                else "stellar Taylor"
+            )
             raise ValueError(
                 "chip_optimization.ideal_kernel needs at least one bright port "
-                "per independent stellar Taylor row: "
+                f"per independent {basis_label} row: "
                 f"rank={rank}, n_bright_ports={params.n_bright_ports}."
             )
 
@@ -129,6 +164,10 @@ class IdealKernelProjector(BaseStage):
             field_array=field_array,
             positions=positions,
             params=params,
+            stellar_diameter_rad=stellar_diameter_rad,
+            subaperture_shape=subaperture_shape,
+            sector_bisector_angles_rad=sector_bisectors,
+            sector_design_wavelength_m=sector_design_wl_m,
         )
         optimal_params, deployed_u_stack, rescales_per_wavelength = (
             _deployment_payload(u_matrix, params, len(wavelength_grid_um))
@@ -154,11 +193,19 @@ class IdealKernelProjector(BaseStage):
                 "deployment": str(params.deployment),
                 "singular_values": tuple(float(v) for v in singular_values),
                 "torch_wavelength_batch_size": int(len(wavelength_grid_um)),
+                "kernel_basis": str(params.kernel_basis),
                 "source_model": (
-                    "Ideal achromatic kernel-null projector: Guyon et al. "
-                    "(2013) PCA/SVD stellar Taylor modes are routed into "
-                    "bright ports in decreasing singular-value order. "
-                    "deployment='achromatic_ustack' is the upper-bound HWO "
+                    (
+                        "Ideal achromatic kernel-null projector: orthonormal SVD "
+                        f"span of on-axis plus top-{int(params.disk_eigenmode_count) - 1} "
+                        "residual finite-disk covariance eigenmodes routed into "
+                        "bright ports."
+                        if params.kernel_basis == "disk_eigenmodes"
+                        else "Ideal achromatic kernel-null projector: Guyon et al. "
+                        "(2013) PCA/SVD stellar Taylor modes are routed into "
+                        "bright ports in decreasing singular-value order."
+                    )
+                    + " deployment='achromatic_ustack' is the upper-bound HWO "
                     "baseline; deployment='physical_clements' decomposes the "
                     "center-wavelength unitary into a dispersive Clements mesh "
                     "for finite-bandwidth degradation studies; "
@@ -176,13 +223,18 @@ def _require_positions(
     state: SimulationState,
     params: IdealKernelProjector.Params,
 ) -> NDArray[np.float64]:
-    if params.kernel_order == 0:
-        # The order-0 helper does not use positions, but keep the shape valid.
+    if params.kernel_order == 0 and params.kernel_basis != "disk_eigenmodes":
+        # The order-0 Taylor helper does not use positions, but keep the shape valid.
         return np.zeros((params.n_modes, 2), dtype=np.float64)
     positions = state.geometry.aperture_positions_pupil_m
     if positions is None:
+        reason = (
+            "kernel_basis == 'disk_eigenmodes'"
+            if params.kernel_basis == "disk_eigenmodes"
+            else "kernel_order > 0"
+        )
         raise ValueError(
-            "chip_optimization.ideal_kernel with kernel_order > 0 requires "
+            f"chip_optimization.ideal_kernel with {reason} requires "
             "geometry.aperture_positions_pupil_m from an upstream stage."
         )
     positions_array = np.asarray(positions, dtype=np.float64)
@@ -210,12 +262,31 @@ def _stellar_subspace_basis(
     positions: NDArray[np.float64],
     kernel_order: int,
     rank_rtol: float,
+    kernel_basis: Literal["taylor", "disk_eigenmodes"] = "taylor",
+    disk_eigenmode_count: int = 4,
+    wavelength_m: float = 1.25e-6,
+    stellar_diameter_rad: float = 0.0,
+    subaperture_shape: Literal["circle", "sector"] = "circle",
+    sector_bisector_angles_rad: NDArray[np.float64] | None = None,
+    sector_design_wavelength_m: float | None = None,
 ) -> tuple[NDArray[np.complex128], NDArray[np.float64], int]:
-    stack = _kernel_null_field_stack(
-        design_field,
-        positions,
-        order=kernel_order,
-    )
+    if kernel_basis == "disk_eigenmodes":
+        stack = _disk_eigenmode_field_stack(
+            design_field,
+            positions,
+            wavelength_m=wavelength_m,
+            stellar_diameter_rad=stellar_diameter_rad,
+            n_eigenmodes=disk_eigenmode_count,
+            subaperture_shape=subaperture_shape,
+            sector_bisector_angles_rad=sector_bisector_angles_rad,
+            sector_design_wavelength_m=sector_design_wavelength_m,
+        )
+    else:
+        stack = _kernel_null_field_stack(
+            design_field,
+            positions,
+            order=kernel_order,
+        )
     # Columns are the independent stellar vectors whose span must be dumped.
     vectors = stack.reshape(stack.shape[0], stack.shape[1], -1)
     matrix = np.moveaxis(vectors, 1, 0).reshape(stack.shape[1], -1)
@@ -271,12 +342,28 @@ def _kernel_leakage_loss(
     field_array: NDArray[np.complex128],
     positions: NDArray[np.float64],
     params: IdealKernelProjector.Params,
+    stellar_diameter_rad: float = 0.0,
+    subaperture_shape: Literal["circle", "sector"] = "circle",
+    sector_bisector_angles_rad: NDArray[np.float64] | None = None,
+    sector_design_wavelength_m: float | None = None,
 ) -> float:
-    field_stack = _kernel_null_field_stack(
-        field_array,
-        positions,
-        order=int(params.kernel_order),
-    )
+    if params.kernel_basis == "disk_eigenmodes":
+        field_stack = _disk_eigenmode_field_stack(
+            field_array,
+            positions,
+            wavelength_m=float(params.wl_design_um) * 1.0e-6,
+            stellar_diameter_rad=stellar_diameter_rad,
+            n_eigenmodes=int(params.disk_eigenmode_count),
+            subaperture_shape=subaperture_shape,
+            sector_bisector_angles_rad=sector_bisector_angles_rad,
+            sector_design_wavelength_m=sector_design_wavelength_m,
+        )
+    else:
+        field_stack = _kernel_null_field_stack(
+            field_array,
+            positions,
+            order=int(params.kernel_order),
+        )
     null_idx = _null_indices(params)
     output = np.einsum("ijw,rjwp->riwp", u_stack, field_stack)
     leak_per_wavelength = np.sum(

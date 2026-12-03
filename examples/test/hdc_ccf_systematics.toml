@@ -1,22 +1,22 @@
 # Systematics-dominated companion to `hdc_ccf_smoke.toml`: the case where
 # cross-correlation actually buys something. The smoke config is photon
 # limited, and there the matched filter LOSES to the broadband band SNR
-# (ccf_snr 126.48 against band 691.61) -- correctly, because it throws away
+# (ccf_snr 245.06 against band 1080.03) -- correctly, because it throws away
 # most of the planet's photons to isolate the lines. Here the leaked
 # starlight carries a quasi-static instability. It costs the band a factor
-# 125 and the CCF a factor 2.36, and that asymmetry is the whole point.
+# 187 and the CCF a factor 2.96, and that asymmetry is the whole point.
 #
 # The only changes from the smoke config are two knobs, set identically on
 # `characterization.spectro` and `performance.standard`:
 #
-#   residual_speckle_stability_factor = 4.0e-3   (eps_systematic = 4e-3)
+#   residual_speckle_stability_factor = 9.0e-3   (eps_systematic = 9e-3)
 #   with_fringe_tracking              = false
 #
 # `with_fringe_tracking = false` is not a claim that the fringe tracker is
 # switched off -- `fringe_tracking.closed_loop` still runs. It selects the
 # quasi-static branch of the null-instability variance,
 # (eps * leak_counts)^2 rather than eps^2 * leak_rate^2 * t / (2 f_servo).
-# That branch asserts the 4e-3 fluctuation is perfectly coherent across the
+# That branch asserts the 9e-3 fluctuation is perfectly coherent across the
 # whole 3600 s exposure: no averaging at all, correlation time >= t. Nothing
 # upstream in the pipeline derives that correlation time -- it is hand set
 # here, and it is the assumption the entire demonstration rests on. A
@@ -25,9 +25,9 @@
 #
 # At THIS config's operating point the averaging branch cannot substitute:
 # with f_servo = 2 kHz, CCF systematic variance only overtakes CCF photon
-# noise for eps > 7.1 (dominance needs eps^2 / f_servo > 2.51e-2). That is a
+# noise for eps > 12.27 (dominance needs eps^2 / f_servo > 7.52e-2). That is a
 # statement about 2 kHz, not about the branch -- at a 30 Hz speckle
-# decorrelation bandwidth the same inequality needs eps > 0.87, which is
+# decorrelation bandwidth the same inequality needs eps > 1.50, which is
 # large. A config wanting the averaging branch would have to
 # argue for both numbers.
 #
@@ -43,27 +43,32 @@
 #   RV localization "reliable": score margin 1.285 sigma, worst-case margin
 #     1.059 sigma under the modeled residual leak (rv_leak_contamination 44.0)
 #
-# These are plumbing numbers, not a sensitivity prediction. Until 2026-11-07
-# this chain declared a four-telescope array, kept its 314 m^2 collecting
-# area, and placed the modes inside one 10 m pupil (review 2026-11-07
-# Issue 22). The honest single-pupil geometry collects 54 m^2, so the leak
-# counts fell about 6x and the systematic share of the variance with them;
-# eps rose from 1e-3 to 4e-3 to keep the config systematics dominated.
+# Until 2026-11-07 this chain declared a four-telescope array, kept its 314 m^2
+# collecting area, and placed the modes inside one 10 m pupil (review 2026-11-07
+# Issue 22). The honest single-pupil geometry collects 54 m^2, so the leak counts
+# fell about 6x and the systematic share of the variance with them; eps rose
+# from 1e-3 to 4e-3 to keep the config systematics dominated. On 2026-12-02 the
+# characterization disk-weighting fix ("physical" equal-area quadrature) cut
+# the spectro-port stellar leak a further 4.3x (1.00e9 -> 2.32e8 counts), so
+# eps rose from 4e-3 to 9e-3 to keep the same systematic dominance. With
+# eps = 9e-3 the current run gives CCF SNR 82.86, band SNR 5.77, CCF
+# systematic-to-photon variance ratio 7.75, nominal RV margin 2.802 sigma, and
+# worst-case margin 2.594 sigma under the modeled residual leak.
 #
-# That last line is a verdict about the RV scan only, and the interesting part
-# is how it survives. A 4e-3 instability on a leak this bright shifts EVERY
-# trial's score by tens of sigma -- 43.71 at the truth, up to 45.00 elsewhere --
-# but almost entirely in common mode, so the ordering barely moves and 1.059
-# sigma of the margin survives. Scoring those two shifts as independently
-# signed, which an earlier version of the verdict did, reported a worst case of
-# -110.6 and called the scan unusable; the residual is one signed vector and
-# has to be evaluated coherently. The photon-limited smoke companion, with
-# eps = 0, grades "reliable" on the same 1.285 sigma margin with no shift at
-# all.
+# That RV verdict is the key diagnostic: a 9e-3 instability on a bright leak
+# shifts every trial's score by tens of sigma (historically 43.71 at truth and
+# up to 45.00 elsewhere in the 2026-11-07 4e-3 snapshot, where 1.059 of the
+# 1.285 sigma margin survived), almost entirely in common mode, so the ordering
+# barely moves and 2.594 sigma of the 2.802 sigma margin survives today. Scoring
+# those two shifts as independently signed, which an earlier version of the
+# verdict did, reported a worst case of -110.6 and called the scan unusable; the
+# residual is one signed vector and has to be evaluated coherently. The
+# photon-limited smoke companion, with eps = 0, grades "reliable" with no shift
+# at all.
 #
 # Read that rejection factor as one illustrative realization. It is
 # |sum w L~| / (sum |w| L) for ONE coherent scalar eps multiplying ONE smooth
-# leak spectrum: the continuum filter keeps 2.8% of what the band SNR
+# leak spectrum: the continuum filter keeps 3.05% of what the band SNR
 # swallows whole. There is no chromatic-speckle covariance model behind it. A
 # perturbation with structure at the line scale would project onto the
 # template differently -- possibly much more strongly, possibly less -- and
@@ -287,7 +292,7 @@ resolving_power_cap = 10000.0
 # The two systematics knobs; see the header for the resulting budget. The HDC
 # stage reads eps_systematic and the fringe-tracking branch straight off this
 # payload, so the CCF and the band SNR are compared under one noise model.
-residual_speckle_stability_factor = 4.0e-3
+residual_speckle_stability_factor = 9.0e-3
 with_fringe_tracking = false
 
 [[pipeline.stages]]
@@ -309,7 +314,7 @@ type = "performance.standard"
 target_snr = 5.0
 # Same systematic in detection mode, so the broadband detection numbers in
 # performance_summary describe the same instrument as the spectro row.
-residual_speckle_stability_factor = 4.0e-3
+residual_speckle_stability_factor = 9.0e-3
 with_fringe_tracking = false
 
 [output]

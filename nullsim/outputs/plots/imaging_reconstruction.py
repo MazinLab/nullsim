@@ -95,6 +95,8 @@ class _ImagingInputs:
     eps_systematic: float
     with_fringe_tracking: bool
     servo_bw_hz: float
+    static_variance_fraction: float
+    fast_servo_bw_hz: float | None
     mkid_max_count_rate_hz: float | None
     planets: tuple[_PlanetView, ...]
     exozodi_payload: dict[str, Any] | None
@@ -170,12 +172,19 @@ def imaging_reconstruction(
             latitude_rad=inputs.latitude_rad,
             null_instability=inputs.eps_systematic,
             ft_servo_bandwidth_hz=inputs.servo_bw_hz,
+            static_variance_fraction=inputs.static_variance_fraction,
+            fast_servo_bandwidth_hz=inputs.fast_servo_bw_hz,
             mkid_max_count_rate_hz=inputs.mkid_max_count_rate_hz,
             unitaries_by_wavelength=inputs.unitary_wavelength_pairs,
             roll_angles_rad=inputs.roll_angles_rad,
             poisson=bool(config.poisson),
             keep_response_matrix=config.chop_mode == "chip_phase",
             stellar_photon_rate_hz_by_wavelength=inputs.stellar_rate_hz_by_wavelength,
+        )
+        recon_step_s = (
+            0.5 * integration_time_per_step_s
+            if config.chop_mode == "chip_phase"
+            else integration_time_per_step_s
         )
         reconstruction = reconstruct_snr_map(
             data=observation,
@@ -189,7 +198,9 @@ def imaging_reconstruction(
             latitude_rad=inputs.latitude_rad,
             null_instability=inputs.eps_systematic,
             ft_servo_bandwidth_hz=inputs.servo_bw_hz,
-            integration_time_per_step_s=integration_time_per_step_s,
+            integration_time_per_step_s=recon_step_s,
+            static_variance_fraction=inputs.static_variance_fraction,
+            fast_servo_bandwidth_hz=inputs.fast_servo_bw_hz,
             unitaries_by_wavelength=inputs.unitary_wavelength_pairs,
             roll_angles_rad=inputs.roll_angles_rad,
         )
@@ -220,6 +231,8 @@ def imaging_reconstruction(
                     latitude_rad=inputs.latitude_rad,
                     null_instability=inputs.eps_systematic,
                     ft_servo_bandwidth_hz=inputs.servo_bw_hz,
+                    static_variance_fraction=inputs.static_variance_fraction,
+                    fast_servo_bandwidth_hz=inputs.fast_servo_bw_hz,
                     mkid_max_count_rate_hz=inputs.mkid_max_count_rate_hz,
                     unitaries_by_wavelength=inputs.unitary_wavelength_pairs,
                     roll_angles_rad=inputs.roll_angles_rad,
@@ -404,9 +417,23 @@ def _build_imaging_inputs(
         design_index=design_index,
         wavelengths_um=wavelengths_um,
     )
+    from nullsim.stages._utils import (
+        mode_origin_positions_m,
+        sector_bisector_angles_from_state,
+        sector_coupling_design_wavelength_m,
+        subaperture_shape_from_state,
+    )
+
     positions = _mode_positions_enu_m(state, n_modes)
     diameters = _mode_diameters_m(state, n_modes, sensitivity)
-    subapertures = subapertures_from_positions(positions, diameters)
+    subapertures = subapertures_from_positions(
+        positions,
+        diameters,
+        subaperture_shape=subaperture_shape_from_state(state),
+        sector_bisector_angles_rad=sector_bisector_angles_from_state(state, n_modes),
+        sector_design_wavelength_m=sector_coupling_design_wavelength_m(state),
+        aperture_origins_enu_m=mode_origin_positions_m(state.geometry, n_modes),
+    )
     amplitudes = _stellar_amplitudes(state, n_modes, sensitivity)
     performance = _maybe_find_component(state, "performance.standard")
     detector = _find_detector_component(state)
@@ -466,6 +493,11 @@ def _build_imaging_inputs(
         _first_present(performance, ("with_fringe_tracking",), True)
     )
 
+    servo_bw_hz, static_var_frac, fast_servo_bw_hz = _imaging_systematic_bandwidth_split(
+        performance=performance,
+        with_fringe_tracking=with_fringe_tracking,
+    )
+
     return _ImagingInputs(
         subapertures=subapertures,
         amplitudes=amplitudes,
@@ -501,17 +533,12 @@ def _build_imaging_inputs(
             "eps_systematic_used",
         ),
         with_fringe_tracking=with_fringe_tracking,
-        # Without fringe tracking the systematic is not averaged over servo
-        # cycles: performance.standard charges (eps * L * t)^2, so imaging
-        # draws the leakage scale with rms eps and no 1/sqrt(2 f t) factor.
-        servo_bw_hz=(
-            _nonnegative_float(
-                _first_present(performance, ("servo_bw_hz",), 0.0),
-                "servo_bw_hz",
-            )
-            if with_fringe_tracking
-            else 0.0
-        ),
+        # Pass the explicit static+fast split to imaging so multi-step draws
+        # preserve time correlation of the static leg and phase chopping draws
+        # independent fast realizations at half-step duration dt_state = dt / 2.
+        servo_bw_hz=servo_bw_hz,
+        static_variance_fraction=static_var_frac,
+        fast_servo_bw_hz=fast_servo_bw_hz,
         mkid_max_count_rate_hz=_detector_cap_hz(detector),
         planets=_planet_views(record, config),
         exozodi_payload=exozodi_payload,
@@ -522,6 +549,50 @@ def _build_imaging_inputs(
         roll_angles_rad=roll_angles_rad,
         rotation_mode=str(config.rotation_mode),
     )
+
+
+def _imaging_systematic_bandwidth_split(
+    *,
+    performance: dict[str, Any] | None,
+    with_fringe_tracking: bool,
+) -> tuple[float, float, float | None]:
+    """Return ``(servo_bw_hz, static_variance_fraction, fast_servo_bw_hz)``."""
+
+    if not with_fringe_tracking:
+        return 0.0, 1.0, 0.0
+
+    raw_bw = _nonnegative_float(
+        _first_present(performance, ("servo_bw_hz",), 0.0),
+        "servo_bw_hz",
+    )
+    if performance is None:
+        return raw_bw, (1.0 if raw_bw <= 0.0 else 0.0), None
+    raw_fast = performance.get("systematic_fast_bandwidth_hz")
+    fast_bw = (
+        float(raw_fast)
+        if raw_fast is not None and np.isfinite(float(raw_fast))
+        else None
+    )
+    raw_static = float(performance.get("systematic_static_variance_fraction", 0.0) or 0.0)
+    static_frac = min(max(raw_static, 0.0), 1.0)
+    eps_used = float(performance.get("eps_systematic_used", 0.0) or 0.0)
+    fluct_rms = performance.get("null_fluctuation_rms")
+    leak_hz = float(performance.get("leakage_rate_hz", 0.0) or 0.0)
+    star_hz = float(performance.get("stellar_rate_hz_total", 0.0) or 0.0)
+    det_frac = float(performance.get("dark_detected_fraction", 1.0) or 1.0)
+    nsc_red = max(float(performance.get("nsc_systematic_reduction", 1.0) or 1.0), 1.0e-12)
+    if (
+        static_frac > 0.0
+        and eps_used > 0.0
+        and fluct_rms is not None
+        and np.isfinite(float(fluct_rms))
+        and float(fluct_rms) >= 0.0
+        and leak_hz > 0.0
+        and star_hz > 0.0
+    ):
+        eps_instab = float(fluct_rms) * star_hz * det_frac / (nsc_red * leak_hz)
+        static_frac *= min(1.0, (eps_instab / eps_used) ** 2)
+    return raw_bw, static_frac, fast_bw
 
 
 def _physical_stellar_rate_hz(

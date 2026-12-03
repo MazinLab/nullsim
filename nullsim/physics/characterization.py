@@ -7,8 +7,10 @@ planet light is routed to those same ports for high-resolution follow-up.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from collections.abc import Sequence
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -22,6 +24,10 @@ from nullsim.physics.clements import (
     reconstruct_clements_physical_mzi,
 )
 from nullsim.physics.fringe_observability import intensity_response_matrix
+from nullsim.physics.pupil_geometry import (
+    keck_sector_angular_coupling_amplitude,
+    keck_sector_smf_geometry,
+)
 from nullsim.physics.realized_null import (
     _sigma_for_mode_or_group,
     _validate_mode_group_indices,
@@ -105,7 +111,7 @@ def build_unitary_stack_from_params(
 
     raw = np.asarray(params, dtype=np.float64)
     if dac_bits is not None:
-        raw = _quantize_phases(raw, dac_bits)
+        raw = np.mod(_quantize_phases(raw, dac_bits), _TWO_PI)
     theta, phi, alpha = _split_params(raw, n_modes)
     order = _clements_order(n_modes)
 
@@ -130,6 +136,51 @@ def build_unitary_stack_from_params(
     return stack
 
 
+def _resolve_sector_bisectors(
+    n_modes: int,
+    sector_bisector_angles_rad: NDArray[np.float64] | Sequence[float] | None,
+) -> NDArray[np.float64]:
+    if sector_bisector_angles_rad is not None:
+        arr = np.asarray(sector_bisector_angles_rad, dtype=np.float64)
+        if arr.shape != (n_modes,):
+            raise ValueError(
+                f"sector_bisector_angles_rad must have shape ({n_modes},), got {arr.shape}."
+            )
+        return arr
+    bis = np.asarray(keck_sector_smf_geometry().bisector_angles_rad, dtype=np.float64)
+    return bis[np.arange(n_modes) % bis.size]
+
+
+def _disk_taylor_rows(
+    *,
+    positions: NDArray[np.float64],
+    on_axis: NDArray[np.complex128],
+    on_axis_norm: float,
+    kernel_order: int,
+) -> list[NDArray[np.complex128]]:
+    if kernel_order < 2:
+        return []
+    x_m = positions[:, 0]
+    y_m = positions[:, 1]
+    weights = [x_m, y_m]
+    if kernel_order >= 3:
+        weights += [x_m * x_m, y_m * y_m, x_m * y_m]
+    if kernel_order >= 4:
+        weights += [
+            x_m * x_m * x_m,
+            y_m * y_m * y_m,
+            x_m * x_m * y_m,
+            x_m * y_m * y_m,
+        ]
+    out: list[NDArray[np.complex128]] = []
+    for weight in weights:
+        row = weight * on_axis
+        norm = float(np.linalg.norm(row))
+        if norm > 0.0:
+            out.append((row * (on_axis_norm / norm)).astype(np.complex128))
+    return out
+
+
 def disk_sample_stellar_stack(
     *,
     positions_m: NDArray[np.float64],
@@ -140,13 +191,25 @@ def disk_sample_stellar_stack(
     n_rings: int = 3,
     n_azimuths: int = 4,
     kernel_order: int = 0,
+    disk_weighting: Literal["equalized", "physical"] = "equalized",
+    subaperture_shape: Literal["circle", "sector"] = "circle",
+    sector_bisector_angles_rad: NDArray[np.float64] | Sequence[float] | None = None,
+    sector_design_wavelength_m: float | None = None,
 ) -> NDArray[np.complex128]:
     """Return stellar field rows sampling the resolved host disk.
 
-    Row 0 is the on-axis field. Optional kernel rows enforce low-order
-    Taylor derivatives near the origin. Disk rows sample real and
-    imaginary parts around rings on the stellar disk, L2-equalized to the
-    on-axis row so the optimizer treats each constraint comparably.
+    When ``disk_weighting == "physical"`` (recommended for physical
+    stellar-disk null constraints), samples a uniform disk with area-weighted
+    Gauss-Legendre radial nodes in ``u = (r / R_*)^2 in [0, 1]`` and uniform
+    azimuths, preserving physical row powers so the stacked leakage fraction
+    matches ``spectro_disk_leak`` directly without inflating odd (sine) rows.
+    Physical weighting cannot be combined with ``kernel_order >= 2`` because
+    normalized Taylor derivative rows are not physical stellar flux; use
+    ``disk_weighting == "equalized"`` for Taylor derivative constraints.
+
+    When ``disk_weighting == "equalized"`` (legacy proxy), row 0 is the
+    on-axis field and disk rows split real and imaginary parts L2-equalized to
+    the on-axis norm.
     """
 
     positions = np.asarray(positions_m, dtype=np.float64)
@@ -159,36 +222,105 @@ def disk_sample_stellar_stack(
 
     on_axis = base.astype(np.complex128)
     on_axis_norm = float(np.linalg.norm(on_axis))
-    rows: list[NDArray[np.complex128]] = [on_axis]
+    sector_bisectors = (
+        _resolve_sector_bisectors(base.size, sector_bisector_angles_rad)
+        if subaperture_shape == "sector"
+        else None
+    )
 
-    if kernel_order >= 2:
-        x_m = positions[:, 0]
-        y_m = positions[:, 1]
-        weights = [x_m, y_m]
-        if kernel_order >= 3:
-            weights += [x_m * x_m, y_m * y_m, x_m * y_m]
-        if kernel_order >= 4:
-            weights += [
-                x_m * x_m * x_m,
-                y_m * y_m * y_m,
-                x_m * x_m * y_m,
-                x_m * y_m * y_m,
-            ]
-        for weight in weights:
-            row = weight * on_axis
-            norm = float(np.linalg.norm(row))
-            if norm > 0.0:
-                rows.append((row * (on_axis_norm / norm)).astype(np.complex128))
+    if disk_weighting == "physical":
+        if int(kernel_order) >= 2:
+            raise ValueError(
+                "disk_weighting='physical' cannot be combined with kernel_order >= 2; "
+                "use disk_weighting='equalized' for Taylor derivative constraints."
+            )
+        if stellar_radius_rad <= 0.0 or n_rings <= 0 or n_azimuths <= 0:
+            return np.stack([on_axis], axis=0)
+        # Gauss-Legendre quadrature on u = (r / R_*)^2 in [0, 1]: exact equal-area
+        # integration of uniform disk coherence C_disk without L2 bias.
+        gl_x, gl_w = np.polynomial.legendre.leggauss(int(n_rings))
+        u_nodes = 0.5 * (gl_x + 1.0)
+        u_weights = 0.5 * gl_w  # sums to 1.0
+        rows_phys: list[NDArray[np.complex128]] = []
+        for u_val, w_r in zip(u_nodes, u_weights, strict=True):
+            radius = float(stellar_radius_rad) * float(np.sqrt(max(float(u_val), 0.0)))
+            scale = float(np.sqrt(max(float(w_r), 0.0) / int(n_azimuths)))
+            circ_amplitudes = (
+                base
+                * np.asarray(
+                    angular_coupling_amplitude(radius, diameters, wavelength_m),
+                    dtype=np.float64,
+                )
+                if subaperture_shape != "sector"
+                else None
+            )
+            for azimuth_index in range(int(n_azimuths)):
+                angle = _TWO_PI * azimuth_index / int(n_azimuths)
+                if subaperture_shape == "sector" and sector_bisectors is not None:
+                    amplitudes: NDArray[np.complex128] | NDArray[np.float64] = (
+                        base
+                        * np.asarray(
+                            keck_sector_angular_coupling_amplitude(
+                                radius,
+                                wavelength_m,
+                                position_angle_rad=angle,
+                                bisector_angle_rad=sector_bisectors,
+                                return_complex=True,
+                                design_wavelength_m=sector_design_wavelength_m,
+                            ),
+                            dtype=np.complex128,
+                        )
+                    )
+                else:
+                    amplitudes = circ_amplitudes
+                alpha = radius * np.sin(angle)
+                beta = radius * np.cos(angle)
+                opd_m = positions[:, 0] * alpha + positions[:, 1] * beta
+                phase = _TWO_PI * opd_m / wavelength_m
+                rows_phys.append((scale * amplitudes * np.exp(1j * phase)).astype(np.complex128))
+        return np.stack(rows_phys, axis=0)
+
+    if disk_weighting != "equalized":
+        raise ValueError(
+            f"disk_weighting must be 'equalized' or 'physical', got {disk_weighting!r}."
+        )
+
+    taylor_rows = _disk_taylor_rows(
+        positions=positions,
+        on_axis=on_axis,
+        on_axis_norm=on_axis_norm,
+        kernel_order=kernel_order,
+    )
+    rows: list[NDArray[np.complex128]] = [on_axis, *taylor_rows]
 
     if stellar_radius_rad > 0.0 and n_rings > 0 and n_azimuths > 0:
         for ring_index in range(n_rings):
             radius = stellar_radius_rad * (ring_index + 1) / n_rings
-            amplitudes = base * np.asarray(
-                angular_coupling_amplitude(radius, diameters, wavelength_m),
-                dtype=np.float64,
+            circ_amplitudes = (
+                base
+                * np.asarray(
+                    angular_coupling_amplitude(radius, diameters, wavelength_m),
+                    dtype=np.float64,
+                )
+                if subaperture_shape != "sector"
+                else None
             )
             for azimuth_index in range(n_azimuths):
                 angle = _TWO_PI * azimuth_index / n_azimuths
+                if subaperture_shape == "sector" and sector_bisectors is not None:
+                    amplitudes = base * np.asarray(
+                        keck_sector_angular_coupling_amplitude(
+                            radius,
+                            wavelength_m,
+                            position_angle_rad=angle,
+                            bisector_angle_rad=sector_bisectors,
+                            return_complex=True,
+                            design_wavelength_m=sector_design_wavelength_m,
+                        ),
+                        dtype=np.complex128,
+                    )
+                else:
+                    amplitudes = circ_amplitudes
                 alpha = radius * np.sin(angle)
                 beta = radius * np.cos(angle)
                 opd_m = positions[:, 0] * alpha + positions[:, 1] * beta
@@ -204,6 +336,94 @@ def disk_sample_stellar_stack(
     return np.stack(rows, axis=0)
 
 
+@lru_cache(maxsize=256)
+def _disk_leak_coherence_matrix_cached(
+    positions_bytes: bytes,
+    positions_shape: tuple[int, int],
+    base_bytes: bytes,
+    diameters_bytes: bytes,
+    wavelength_m: float,
+    stellar_radius_mas: float,
+    n_radial: int,
+    n_pa: int,
+    subaperture_shape: Literal["circle", "sector"],
+    bisectors_bytes: bytes | None,
+    sector_design_wavelength_m: float | None = None,
+) -> NDArray[np.complex128]:
+    """Cached ``(M, M)`` Hermitian coherence matrix for ``spectro_disk_leak``.
+
+    Independent of the chip unitary and port selection, so repeated anchor,
+    arm, and delay-state evaluations reuse the pupil coupling integral.
+    """
+
+    positions = np.frombuffer(positions_bytes, dtype=np.float64).reshape(positions_shape)
+    base = np.frombuffer(base_bytes, dtype=np.float64)
+    diameters = np.frombuffer(diameters_bytes, dtype=np.float64)
+    n_modes = int(base.size)
+    total_power = float(np.sum(base * base))
+    sector_bisectors = (
+        np.frombuffer(bisectors_bytes, dtype=np.float64)
+        if bisectors_bytes is not None
+        else None
+    )
+
+    radius_grid_mas = np.linspace(0.0, stellar_radius_mas, n_radial)
+    dr = stellar_radius_mas / (n_radial - 1)
+    trap_w = np.full(n_radial, dr, dtype=np.float64)
+    trap_w[0] *= 0.5
+    trap_w[-1] *= 0.5
+    radial_weights = (2.0 / (stellar_radius_mas**2)) * radius_grid_mas * trap_w
+
+    pa_grid = np.linspace(0.0, _TWO_PI, n_pa, endpoint=False)
+    sin_pa = np.sin(pa_grid)
+    cos_pa = np.cos(pa_grid)
+    coherence = np.zeros((n_modes, n_modes), dtype=np.complex128)
+    fields = np.empty((n_pa, n_modes), dtype=np.complex128)
+
+    for radius_mas, w_rad in zip(radius_grid_mas, radial_weights, strict=True):
+        if w_rad == 0.0:
+            continue
+        radius_rad = float(radius_mas) / 206265e3
+        circ_amplitudes = (
+            base
+            * np.asarray(
+                angular_coupling_amplitude(radius_rad, diameters, wavelength_m),
+                dtype=np.float64,
+            )
+            if subaperture_shape != "sector"
+            else None
+        )
+        for pa_index, pa in enumerate(pa_grid):
+            if subaperture_shape == "sector" and sector_bisectors is not None:
+                amplitudes: NDArray[np.complex128] | NDArray[np.float64] = (
+                    base
+                    * np.asarray(
+                        keck_sector_angular_coupling_amplitude(
+                            radius_rad,
+                            wavelength_m,
+                            position_angle_rad=float(pa),
+                            bisector_angle_rad=sector_bisectors,
+                            return_complex=True,
+                            design_wavelength_m=sector_design_wavelength_m,
+                        ),
+                        dtype=np.complex128,
+                    )
+                )
+            else:
+                assert circ_amplitudes is not None
+                amplitudes = circ_amplitudes
+            alpha = radius_rad * float(sin_pa[pa_index])
+            beta = radius_rad * float(cos_pa[pa_index])
+            opd_m = positions[:, 0] * alpha + positions[:, 1] * beta
+            phase = _TWO_PI * opd_m / wavelength_m
+            fields[pa_index] = amplitudes * np.exp(1j * phase)
+        scale = float(w_rad) / (float(n_pa) * total_power)
+        coherence += scale * (fields.T @ fields.conj())
+
+    coherence.setflags(write=False)
+    return coherence
+
+
 def spectro_disk_leak(
     *,
     unitary: NDArray[np.complex128],
@@ -215,6 +435,9 @@ def spectro_disk_leak(
     stellar_radius_mas: float,
     n_radial: int = 21,
     n_pa: int = 16,
+    subaperture_shape: Literal["circle", "sector"] = "circle",
+    sector_bisector_angles_rad: NDArray[np.float64] | Sequence[float] | None = None,
+    sector_design_wavelength_m: float | None = None,
 ) -> float:
     """Return PA-averaged disk leakage fraction into spectro ports."""
 
@@ -223,37 +446,37 @@ def spectro_disk_leak(
     if n_radial < 2 or n_pa < 1:
         raise ValueError("n_radial must be >= 2 and n_pa must be >= 1.")
 
-    positions = np.asarray(positions_m, dtype=np.float64)
-    base = np.asarray(base_amplitudes, dtype=np.float64)
-    diameters = np.asarray(sub_diameters_m, dtype=np.float64)
+    positions = np.ascontiguousarray(positions_m, dtype=np.float64)
+    base = np.ascontiguousarray(base_amplitudes, dtype=np.float64)
+    diameters = np.ascontiguousarray(sub_diameters_m, dtype=np.float64)
     spectro_idx = np.asarray(spectro_port_indices, dtype=np.intp)
     total_power = float(np.sum(base * base))
     if total_power <= 0.0:
         raise ValueError("base_amplitudes have zero total power.")
 
-    radius_grid_mas = np.linspace(0.0, stellar_radius_mas, n_radial)
-    pa_grid = np.linspace(0.0, _TWO_PI, n_pa, endpoint=False)
-    profile = np.zeros_like(radius_grid_mas)
-
-    for radius_index, radius_mas in enumerate(radius_grid_mas):
-        radius_rad = radius_mas / 206265e3
-        amplitudes = base * np.asarray(
-            angular_coupling_amplitude(radius_rad, diameters, wavelength_m),
+    sector_bisectors = (
+        np.ascontiguousarray(
+            _resolve_sector_bisectors(base.size, sector_bisector_angles_rad),
             dtype=np.float64,
         )
-        accum = 0.0
-        for pa in pa_grid:
-            alpha = radius_rad * np.sin(pa)
-            beta = radius_rad * np.cos(pa)
-            opd_m = positions[:, 0] * alpha + positions[:, 1] * beta
-            phase = _TWO_PI * opd_m / wavelength_m
-            field = amplitudes * np.exp(1j * phase)
-            output = unitary @ field
-            accum += float(np.sum(np.abs(output[spectro_idx]) ** 2))
-        profile[radius_index] = accum / (n_pa * total_power)
-
-    integral = np.trapezoid(radius_grid_mas * profile, radius_grid_mas)
-    return float((2.0 / stellar_radius_mas**2) * integral)
+        if subaperture_shape == "sector"
+        else None
+    )
+    coherence = _disk_leak_coherence_matrix_cached(
+        positions.tobytes(),
+        (int(positions.shape[0]), int(positions.shape[1])),
+        base.tobytes(),
+        diameters.tobytes(),
+        float(wavelength_m),
+        float(stellar_radius_mas),
+        int(n_radial),
+        int(n_pa),
+        subaperture_shape,
+        sector_bisectors.tobytes() if sector_bisectors is not None else None,
+        None if sector_design_wavelength_m is None else float(sector_design_wavelength_m),
+    )
+    u_s = np.asarray(unitary, dtype=np.complex128)[spectro_idx, :]
+    return float(np.einsum("sm,mn,sn->", u_s, coherence, u_s.conj()).real)
 
 
 def spectro_disk_leak_from_stack(
@@ -267,6 +490,9 @@ def spectro_disk_leak_from_stack(
     stellar_radius_mas: float,
     n_radial: int = 21,
     n_pa: int = 16,
+    subaperture_shape: Literal["circle", "sector"] = "circle",
+    sector_bisector_angles_rad: NDArray[np.float64] | Sequence[float] | None = None,
+    sector_design_wavelength_m: float | None = None,
 ) -> tuple[float, NDArray[np.float64]]:
     """Return spectro disk leakage for an already deployed chromatic stack."""
 
@@ -286,6 +512,9 @@ def spectro_disk_leak_from_stack(
             stellar_radius_mas=stellar_radius_mas,
             n_radial=n_radial,
             n_pa=n_pa,
+            subaperture_shape=subaperture_shape,
+            sector_bisector_angles_rad=sector_bisector_angles_rad,
+            sector_design_wavelength_m=sector_design_wavelength_m,
         )
     return float(np.mean(leak_per_wl)), leak_per_wl
 
@@ -393,6 +622,7 @@ def optimize_characterization(
     n_workers: int = 1,
     compile_objective: bool = False,
     chromaticity: PhysicalMZIChromaticity | None = None,
+    stellar_reference_power: float | None = None,
 ) -> CharacterizationResult:
     """Optimize a known-position spectro-port chip solution.
 
@@ -541,6 +771,7 @@ def optimize_characterization(
             ),
             tracker_observability_eps=tracker_observability_eps,
             chromaticity=chromaticity,
+            stellar_reference_power=stellar_reference_power,
         )
 
     if use_torch:
@@ -596,10 +827,20 @@ def optimize_characterization(
             n_workers=n_workers,
             compile_objective=compile_objective,
             chromaticity=chromaticity,
+            stellar_reference_power=stellar_reference_power,
         )
     star_fields = np.atleast_2d(np.asarray(stellar_field, dtype=np.complex128))
     planet_fields = np.atleast_2d(np.asarray(planet_field, dtype=np.complex128))
-    total_stellar = _total_power(star_fields, "stellar_field")
+    ref_stellar_power = (
+        float(stellar_reference_power)
+        if stellar_reference_power is not None and float(stellar_reference_power) > 0.0
+        else None
+    )
+    total_stellar = (
+        ref_stellar_power
+        if ref_stellar_power is not None
+        else _total_power(star_fields, "stellar_field")
+    )
     total_planet = _total_power(planet_fields, "planet_field")
 
     rng = np.random.default_rng(seed)
@@ -622,7 +863,12 @@ def optimize_characterization(
         if len(planet_fields_bb) != wavelengths.size:
             raise ValueError("planet_fields_per_wl length must match wavelengths_m.")
         total_stellar_bb = np.asarray(
-            [_total_power(field, "stellar_fields_per_wl") for field in star_fields_bb],
+            [
+                ref_stellar_power
+                if ref_stellar_power is not None
+                else _total_power(field, "stellar_fields_per_wl")
+                for field in star_fields_bb
+            ],
             dtype=np.float64,
         )
         total_planet_bb = np.asarray(
@@ -752,7 +998,9 @@ def optimize_characterization(
             )
         selection_total_stellar = np.asarray(
             [
-                _total_power(field, "selection_stellar_fields_per_wl")
+                ref_stellar_power
+                if ref_stellar_power is not None
+                else _total_power(field, "selection_stellar_fields_per_wl")
                 for field in selection_star_fields
             ],
             dtype=np.float64,
@@ -806,37 +1054,74 @@ def optimize_characterization(
         *,
         objective_value: float,
         constraint_margin: float,
+        tracker_margin: float,
         science_score_value: float,
-    ) -> tuple[int, float, float, float]:
+    ) -> tuple[int, float, float, float, float]:
         score = float(science_score_value) if np.isfinite(science_score_value) else 0.0
-        constraint_ok = (
+        null_ok = (
             (not enforce_null_constraint) or constraint_margin >= -feasibility_tol
         )
-        if constraint_ok:
-            return (0, -score, float(objective_value), 0.0)
-        return (1, float(-constraint_margin), -score, float(objective_value))
+        tracker_ok = (
+            tracker_observability_crlb_constraint_nm is None
+            or tracker_margin >= -feasibility_tol
+        )
+        if null_ok and tracker_ok:
+            return (0, 0.0, -score, float(objective_value), 0.0)
+        null_viol = 0.0 if null_ok else max(0.0, float(-constraint_margin))
+        tracker_viol = (
+            0.0
+            if tracker_ok
+            else max(
+                0.0,
+                float(-tracker_margin)
+                / max(float(tracker_observability_crlb_constraint_nm or 1.0), 1.0e-12),
+            )
+        )
+        return (1, null_viol + tracker_viol, -score, float(objective_value), float(-constraint_margin))
 
-    def tracker_constraint(x: NDArray[np.float64]) -> float:
+    def tracker_constraint_vector(x: NDArray[np.float64]) -> NDArray[np.float64]:
         if tracker_observability_crlb_constraint_nm is None:
-            return 1.0
-        _, crlb_rms_nm, _, _ = _tracker_observability_metrics_numpy(
+            return np.array([1.0], dtype=np.float64)
+        crlbs = _tracker_observability_crlbs_per_state_numpy(
             x,
             n_modes=n_modes,
             bright_idx=bright_idx,
-            tracker_active=tracker_active,
             tracker_piston_basis=tracker_piston_basis,
             tracker_field=tracker_field,
             fallback_tracker_field=star_fields[0],
             tracker_wavelength_m=tracker_wavelength_m,
-            tracker_observability_min_singular_per_nm=(
-                tracker_observability_min_singular_per_nm
-            ),
-            tracker_observability_crlb_target_nm=tracker_observability_crlb_target_nm,
             tracker_observability_eps=tracker_observability_eps,
         )
-        if crlb_rms_nm is None or not np.isfinite(crlb_rms_nm):
-            return -np.inf
-        return float(tracker_observability_crlb_constraint_nm) - float(crlb_rms_nm)
+        bound = float(tracker_observability_crlb_constraint_nm)
+        return np.asarray(
+            [bound - c if np.isfinite(c) else -np.inf for c in crlbs],
+            dtype=np.float64,
+        )
+
+    def tracker_constraint(x: NDArray[np.float64]) -> float:
+        if tracker_observability_crlb_constraint_nm is None:
+            return 1.0
+        margins = tracker_constraint_vector(x)
+        return float(np.min(margins))
+
+    def _deployed_candidate(
+        raw_x: NDArray[np.float64],
+    ) -> tuple[NDArray[np.float64], float, float, float, float, bool]:
+        eval_x = (
+            np.mod(_quantize_phases(raw_x, dac_bits), _TWO_PI)
+            if dac_bits is not None
+            else raw_x
+        )
+        fun_val = float(objective(eval_x))
+        null_m = float(constraint(eval_x))
+        trk_m = float(tracker_constraint(eval_x))
+        sci_val = float(science_score(eval_x))
+        null_ok = (not enforce_null_constraint) or null_m >= -feasibility_tol
+        trk_ok = (
+            tracker_observability_crlb_constraint_nm is None
+            or trk_m >= -feasibility_tol
+        )
+        return eval_x, fun_val, null_m, trk_m, sci_val, bool(null_ok and trk_ok)
 
     n_params = _n_params(n_modes)
     starting_points: list[NDArray[np.float64]] = [
@@ -850,23 +1135,43 @@ def optimize_characterization(
     for _ in range(n_restarts):
         starting_points.append(rng.uniform(0.0, _TWO_PI, n_params))
 
-    best_params = starting_points[0].copy()
-    best_objective = objective(best_params)
+    (
+        best_params,
+        best_objective,
+        best_margin,
+        best_tracker_margin,
+        best_science_score,
+        best_is_feasible,
+    ) = _deployed_candidate(starting_points[0].copy())
     n_completed = 0
-    n_feasible = 0
-    best_margin = float(constraint(best_params))
-    best_is_feasible = (not enforce_null_constraint) or best_margin >= -feasibility_tol
-    best_science_score = science_score(best_params)
+    n_feasible = 1 if best_is_feasible else 0
     best_key = candidate_key(
         objective_value=best_objective,
         constraint_margin=best_margin,
+        tracker_margin=best_tracker_margin,
         science_score_value=best_science_score,
     )
+    def tracker_constraint_slsqp_vector(x: NDArray[np.float64]) -> NDArray[np.float64]:
+        # Finite surrogate for SLSQP finite-difference gradients; exact feasibility
+        # still uses tracker_constraint (which returns -inf on rank deficiency).
+        margins = tracker_constraint_vector(x)
+        cap = -1.0e12 * max(float(tracker_observability_crlb_constraint_nm or 1.0), 1.0)
+        return np.where(np.isfinite(margins), margins, cap)
+
+    def tracker_constraint_slsqp(x: NDArray[np.float64]) -> float:
+        return float(np.min(tracker_constraint_slsqp_vector(x)))
+
     constraints = []
     if enforce_null_constraint:
         constraints.append({"type": "ineq", "fun": constraint})
     if tracker_observability_crlb_constraint_nm is not None:
-        constraints.append({"type": "ineq", "fun": tracker_constraint})
+        n_tracker_states = _normalize_tracker_fields_3d(
+            tracker_field, star_fields[0], n_modes
+        ).shape[0]
+        if n_tracker_states == 1:
+            constraints.append({"type": "ineq", "fun": tracker_constraint_slsqp})
+        else:
+            constraints.append({"type": "ineq", "fun": tracker_constraint_slsqp_vector})
     for x0 in starting_points:
         result = minimize(
             objective,
@@ -876,45 +1181,47 @@ def optimize_characterization(
             options={"maxiter": max_iter, "ftol": 1.0e-9},
         )
         n_completed += 1
-        result_x = np.asarray(result.x, dtype=np.float64)
-        result_fun = float(objective(result_x))
-        result_margin = float(constraint(result_x))
-        result_science_score = science_score(result_x)
+        result_x_raw = np.asarray(result.x, dtype=np.float64)
+        (
+            result_x,
+            result_fun,
+            result_margin,
+            result_tracker_margin,
+            result_science_score,
+            result_is_feasible,
+        ) = _deployed_candidate(result_x_raw)
         if (
             not np.isfinite(result_fun)
             or not np.isfinite(result_margin)
             or not np.isfinite(result_science_score)
         ):
             continue
-        result_is_feasible = (
-            (not enforce_null_constraint) or result_margin >= -feasibility_tol
-        )
         if result_is_feasible:
             n_feasible += 1
         result_key = candidate_key(
             objective_value=result_fun,
             constraint_margin=result_margin,
+            tracker_margin=result_tracker_margin,
             science_score_value=result_science_score,
         )
         if result_key < best_key:
             best_key = result_key
             best_objective = result_fun
             best_margin = result_margin
+            best_tracker_margin = result_tracker_margin
             best_science_score = result_science_score
             best_params = result_x
             best_is_feasible = result_is_feasible
 
-    if dac_bits is not None:
-        best_params = _quantize_phases(best_params, dac_bits)
-        best_objective = float(objective(best_params))
-        best_margin = float(constraint(best_params))
-        best_is_feasible = best_margin >= -feasibility_tol
+    has_active_constraints = (
+        enforce_null_constraint or tracker_observability_crlb_constraint_nm is not None
+    )
 
     unitary = build_unitary_from_params(best_params, n_modes)
-    spectro_null = _null_depth(unitary, star_fields, spectro_idx)
-    dark_null = _null_depth(unitary, star_fields, dark_idx)
+    spectro_null = _null_depth(unitary, star_fields, spectro_idx, total_stellar)
+    dark_null = _null_depth(unitary, star_fields, dark_idx, total_stellar)
     spectro_throughput = _throughput(unitary, planet_fields, spectro_idx)
-    bright_fraction = _throughput(unitary, star_fields, bright_idx)
+    bright_fraction = _throughput(unitary, star_fields, bright_idx, total_stellar)
     (
         tracker_singular,
         tracker_crlb_rms_nm,
@@ -945,7 +1252,7 @@ def optimize_characterization(
         objective_value=float(best_objective),
         n_restarts_completed=n_completed,
         optimization_success=bool(
-            (not enforce_null_constraint or (n_feasible > 0 and best_is_feasible))
+            (not has_active_constraints or (n_feasible > 0 and best_is_feasible))
         ),
         constraint_margin=float(best_margin),
         tracker_singular_values_per_nm=tracker_singular,
@@ -988,6 +1295,7 @@ def _optimize_preserving_bright_rows(
     tracker_observability_crlb_constraint_nm: float | None,
     tracker_observability_eps: float,
     chromaticity: PhysicalMZIChromaticity | None = None,
+    stellar_reference_power: float | None = None,
 ) -> CharacterizationResult:
     if spectro_idx.size != 1:
         raise ValueError("preserve_bright_rows currently supports one spectro port.")
@@ -1006,7 +1314,16 @@ def _optimize_preserving_bright_rows(
 
     star_fields = np.atleast_2d(np.asarray(stellar_field, dtype=np.complex128))
     planet_fields = np.atleast_2d(np.asarray(planet_field, dtype=np.complex128))
-    total_stellar = _total_power(star_fields, "stellar_field")
+    ref_stellar_power = (
+        float(stellar_reference_power)
+        if stellar_reference_power is not None and float(stellar_reference_power) > 0.0
+        else None
+    )
+    total_stellar = (
+        ref_stellar_power
+        if ref_stellar_power is not None
+        else _total_power(star_fields, "stellar_field")
+    )
     total_planet = _total_power(planet_fields, "planet_field")
 
     broadband_mode = (
@@ -1039,7 +1356,12 @@ def _optimize_preserving_bright_rows(
         if len(planet_fields_bb) != wavelengths.size:
             raise ValueError("planet_fields_per_wl length must match wavelengths_m.")
         total_stellar_bb = np.asarray(
-            [_total_power(field, "stellar_fields_per_wl") for field in star_fields_bb],
+            [
+                ref_stellar_power
+                if ref_stellar_power is not None
+                else _total_power(field, "stellar_fields_per_wl")
+                for field in star_fields_bb
+            ],
             dtype=np.float64,
         )
         total_planet_bb = np.asarray(
@@ -1158,8 +1480,13 @@ def _optimize_preserving_bright_rows(
         constraint_margin=best_margin,
         feasibility_tol=feasibility_tol,
     )
+    best_is_feasible = (
+        np.isfinite(best_objective)
+        and np.isfinite(best_margin)
+        and best_margin >= -feasibility_tol
+    )
     n_completed = 0
-    n_feasible = 0
+    n_feasible = 1 if best_is_feasible else 0
     for x0 in starts:
         result = minimize(
             objective,
@@ -1200,7 +1527,7 @@ def _optimize_preserving_bright_rows(
         )
     )
     if dac_bits is not None:
-        best_params = _quantize_phases(best_params, dac_bits)
+        best_params = np.mod(_quantize_phases(best_params, dac_bits), _TWO_PI)
         best_margin = float(constraint(best_x))
 
     unitary = build_unitary_from_params(best_params, n_modes)
@@ -1264,10 +1591,10 @@ def _optimize_preserving_bright_rows(
         - float(snr_proxy_weight)
         * _snr_proxy(deployed_throughput, deployed_leak, null_floor)
     )
-    spectro_null = _null_depth(unitary, star_fields, spectro_idx)
-    dark_null = _null_depth(unitary, star_fields, dark_idx)
+    spectro_null = _null_depth(unitary, star_fields, spectro_idx, total_stellar)
+    dark_null = _null_depth(unitary, star_fields, dark_idx, total_stellar)
     spectro_throughput = _throughput(unitary, planet_fields, spectro_idx)
-    bright_fraction = _throughput(unitary, star_fields, bright_idx)
+    bright_fraction = _throughput(unitary, star_fields, bright_idx, total_stellar)
     (
         tracker_singular,
         tracker_crlb_rms_nm,
@@ -1622,6 +1949,115 @@ def _tracker_observability_penalty_numpy(
     )
 
 
+def _normalize_tracker_fields_3d(
+    tracker_field: NDArray[np.complex128] | None,
+    fallback_tracker_field: NDArray[np.complex128],
+    n_modes: int,
+) -> NDArray[np.complex128]:
+    """Normalize tracker field to ``(n_az, n_arms, n_modes)``."""
+
+    field = (
+        np.asarray(tracker_field, dtype=np.complex128)
+        if tracker_field is not None
+        else np.asarray(fallback_tracker_field, dtype=np.complex128)
+    )
+    if field.ndim == 1 and field.shape[0] == n_modes:
+        return field[np.newaxis, np.newaxis, :]
+    if field.ndim == 2 and field.shape[0] == n_modes:
+        # Legacy (n_modes, n_arms) layout: columns are separately detected arms.
+        return field.T[np.newaxis, :, :]
+    if field.ndim == 3 and field.shape[2] == n_modes and field.shape[0] >= 1 and field.shape[1] >= 1:
+        return field
+    raise ValueError(
+        "tracker_field must have shape (n_modes,), "
+        f"({n_modes}, n_arms), or (n_az, n_arms, {n_modes})."
+    )
+
+
+def _tracker_observability_matrices_numpy(
+    params: NDArray[np.float64],
+    *,
+    n_modes: int,
+    bright_idx: NDArray[np.intp],
+    tracker_piston_basis: NDArray[np.float64],
+    tracker_field: NDArray[np.complex128] | None,
+    fallback_tracker_field: NDArray[np.complex128],
+    tracker_wavelength_m: float,
+    eps: float,
+) -> list[NDArray[np.float64]]:
+    basis = np.asarray(tracker_piston_basis, dtype=np.float64)
+    if basis.ndim != 2 or basis.shape[0] != n_modes:
+        raise ValueError(
+            "tracker_piston_basis must have shape "
+            f"({n_modes}, n_differential_modes)."
+        )
+    fields_3d = _normalize_tracker_fields_3d(
+        tracker_field, fallback_tracker_field, n_modes
+    )
+    n_az, n_arms, _ = fields_3d.shape
+    unitary = build_unitary_from_params(params, n_modes)
+    u_arms = np.repeat(unitary[:, :, np.newaxis], n_arms, axis=2)
+    wl_arms = np.full(n_arms, float(tracker_wavelength_m), dtype=np.float64)
+    matrices: list[NDArray[np.float64]] = []
+    for az_idx in range(n_az):
+        # Stack arms along the wavelength axis of intensity_response_matrix so
+        # each (arm, bright_port) detector channel is whitened independently.
+        field_by_arm = fields_3d[az_idx].T[:, :, np.newaxis]
+        response = intensity_response_matrix(
+            u_stack=u_arms,
+            input_fields=field_by_arm,
+            wavelengths_m=wl_arms,
+            port_indices=bright_idx,
+        )
+        denom = np.sqrt(np.maximum(response.reference_power, float(eps)))
+        matrices.append(
+            (response.response_power_per_m @ basis)
+            / denom[:, np.newaxis]
+            * 1.0e-9
+        )
+    return matrices
+
+
+def _tracker_observability_crlbs_per_state_numpy(
+    params: NDArray[np.float64],
+    *,
+    n_modes: int,
+    bright_idx: NDArray[np.intp],
+    tracker_piston_basis: NDArray[np.float64] | None,
+    tracker_field: NDArray[np.complex128] | None,
+    fallback_tracker_field: NDArray[np.complex128],
+    tracker_wavelength_m: float | None,
+    tracker_observability_eps: float,
+) -> list[float]:
+    if tracker_piston_basis is None or tracker_wavelength_m is None:
+        raise ValueError(
+            "tracker_piston_basis and tracker_wavelength_m are required "
+            "when characterization tracker observability is enabled."
+        )
+    matrices = _tracker_observability_matrices_numpy(
+        params,
+        n_modes=n_modes,
+        bright_idx=bright_idx,
+        tracker_piston_basis=tracker_piston_basis,
+        tracker_field=tracker_field,
+        fallback_tracker_field=fallback_tracker_field,
+        tracker_wavelength_m=tracker_wavelength_m,
+        eps=tracker_observability_eps,
+    )
+    crlbs: list[float] = []
+    for matrix in matrices:
+        singular = np.linalg.svd(matrix, compute_uv=False)
+        n_dof = int(matrix.shape[1])
+        singular_full = np.zeros(n_dof, dtype=np.float64)
+        singular_full[: singular.size] = singular
+        crlbs.append(
+            _tracker_crlb_rms_nm_from_singular_values(
+                singular_full, eps=tracker_observability_eps
+            )
+        )
+    return crlbs
+
+
 def _tracker_observability_metrics_numpy(
     params: NDArray[np.float64],
     *,
@@ -1643,7 +2079,7 @@ def _tracker_observability_metrics_numpy(
             "tracker_piston_basis and tracker_wavelength_m are required "
             "when characterization tracker observability is enabled."
         )
-    matrix = _tracker_observability_matrix_numpy(
+    matrices = _tracker_observability_matrices_numpy(
         params,
         n_modes=n_modes,
         bright_idx=bright_idx,
@@ -1653,31 +2089,48 @@ def _tracker_observability_metrics_numpy(
         tracker_wavelength_m=tracker_wavelength_m,
         eps=tracker_observability_eps,
     )
-    singular = np.linalg.svd(matrix, compute_uv=False)
-    regularized = _regularized_singular_values_numpy(
-        matrix,
-        eps=tracker_observability_eps,
-    )
     target = float(tracker_observability_min_singular_per_nm)
     tiny = float(tracker_observability_eps)
-    log_deficit = np.maximum(
-        np.log(target) - np.log(regularized + tiny),
-        0.0,
-    )
-    n_dof = int(matrix.shape[1])
-    tracker_loss = float(np.sum(log_deficit**2) / float(n_dof))
-    std_nm = 1.0 / np.maximum(regularized, tiny)
-    tracker_crlb_loss = float(
-        np.mean((std_nm / float(tracker_observability_crlb_target_nm)) ** 2)
-    )
-    return (
-        singular.astype(np.float64, copy=True),
-        _tracker_crlb_rms_nm_from_singular_values(
-            singular,
+    target_crlb = float(tracker_observability_crlb_target_nm)
+
+    worst_singular: NDArray[np.float64] | None = None
+    worst_crlb = -1.0
+    worst_min_sv = float("inf")
+    losses: list[float] = []
+    crlb_losses: list[float] = []
+    for matrix in matrices:
+        singular = np.linalg.svd(matrix, compute_uv=False)
+        regularized = _regularized_singular_values_numpy(
+            matrix,
             eps=tracker_observability_eps,
-        ),
-        tracker_loss,
-        tracker_crlb_loss,
+        )
+        log_deficit = np.maximum(
+            np.log(target) - np.log(regularized + tiny),
+            0.0,
+        )
+        n_dof = int(matrix.shape[1])
+        singular_full = np.zeros(n_dof, dtype=np.float64)
+        singular_full[: singular.size] = singular
+        losses.append(float(np.sum(log_deficit**2) / float(n_dof)))
+        std_nm = 1.0 / np.maximum(regularized, tiny)
+        crlb_losses.append(float(np.mean((std_nm / target_crlb) ** 2)))
+        state_crlb = _tracker_crlb_rms_nm_from_singular_values(
+            singular_full,
+            eps=tracker_observability_eps,
+        )
+        state_min_sv = float(np.min(singular_full)) if singular_full.size else 0.0
+        if worst_singular is None or state_crlb > worst_crlb or (
+            state_crlb == worst_crlb and state_min_sv < worst_min_sv
+        ):
+            worst_singular = singular_full
+            worst_crlb = state_crlb
+            worst_min_sv = state_min_sv
+    assert worst_singular is not None
+    return (
+        worst_singular.astype(np.float64, copy=True),
+        float(worst_crlb),
+        float(np.mean(losses)),
+        float(np.mean(crlb_losses)),
     )
 
 
@@ -1692,39 +2145,17 @@ def _tracker_observability_matrix_numpy(
     tracker_wavelength_m: float,
     eps: float,
 ) -> NDArray[np.float64]:
-    basis = np.asarray(tracker_piston_basis, dtype=np.float64)
-    if basis.ndim != 2 or basis.shape[0] != n_modes:
-        raise ValueError(
-            "tracker_piston_basis must have shape "
-            f"({n_modes}, n_differential_modes)."
-        )
-    field = (
-        np.asarray(tracker_field, dtype=np.complex128)
-        if tracker_field is not None
-        else np.asarray(fallback_tracker_field, dtype=np.complex128)
+    matrices = _tracker_observability_matrices_numpy(
+        params,
+        n_modes=n_modes,
+        bright_idx=bright_idx,
+        tracker_piston_basis=tracker_piston_basis,
+        tracker_field=tracker_field,
+        fallback_tracker_field=fallback_tracker_field,
+        tracker_wavelength_m=tracker_wavelength_m,
+        eps=eps,
     )
-    if field.ndim == 1:
-        field_by_wl = field[:, np.newaxis, np.newaxis]
-    elif field.ndim == 2 and field.shape[0] == n_modes:
-        field_by_wl = field[:, np.newaxis, :]
-    else:
-        raise ValueError(
-            "tracker_field must have shape (n_modes,) or "
-            f"({n_modes}, n_states)."
-        )
-    unitary = build_unitary_from_params(params, n_modes)
-    response = intensity_response_matrix(
-        u_stack=unitary[:, :, np.newaxis],
-        input_fields=field_by_wl,
-        wavelengths_m=np.array([float(tracker_wavelength_m)], dtype=np.float64),
-        port_indices=bright_idx,
-    )
-    denom = np.sqrt(np.maximum(response.reference_power, float(eps)))
-    return (
-        (response.response_power_per_m @ basis)
-        / denom[:, np.newaxis]
-        * 1.0e-9
-    )
+    return matrices[0] if len(matrices) == 1 else np.vstack(matrices)
 
 
 def _regularized_singular_values_numpy(
@@ -1742,11 +2173,11 @@ def _tracker_crlb_rms_nm_from_singular_values(
     *,
     eps: float,
 ) -> float:
+    del eps
     values = np.asarray(singular_values_per_nm, dtype=np.float64).reshape(-1)
-    if values.size == 0:
+    if values.size == 0 or bool(np.any(values <= 1.0e-15)):
         return float("inf")
-    clipped = np.maximum(values, float(eps))
-    return float(np.sqrt(np.mean(1.0 / (clipped * clipped))))
+    return float(np.sqrt(np.mean(1.0 / (values * values))))
 
 
 def _throughput(
@@ -1862,7 +2293,9 @@ def _quantize_phases(
     raw_params: NDArray[np.float64],
     dac_bits: int,
 ) -> NDArray[np.float64]:
+    """Round phases onto the DAC grid without wrapping physical 2*pi branches."""
+
     if dac_bits <= 0:
         raise ValueError("dac_bits must be positive when set.")
     step = _TWO_PI / (1 << dac_bits)
-    return np.mod(step * np.round(raw_params / step), _TWO_PI)
+    return step * np.round(np.asarray(raw_params, dtype=np.float64) / step)

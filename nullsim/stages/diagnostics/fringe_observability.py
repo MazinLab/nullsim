@@ -465,6 +465,7 @@ class FringeObservability(BaseStage):
         (
             cophasing_counts,
             cophasing_counts_by_wavelength,
+            cophasing_counts_by_wavelength_per_arm,
             cophasing_dark_counts,
             cophasing_count_cap,
             cophasing_metadata,
@@ -479,6 +480,9 @@ class FringeObservability(BaseStage):
             wavelengths_m=wavelengths_m,
             cophasing_counts_per_channel=cophasing_counts,
             cophasing_counts_by_wavelength=cophasing_counts_by_wavelength,
+            cophasing_counts_by_wavelength_per_arm=(
+                cophasing_counts_by_wavelength_per_arm
+            ),
             wavelength_groups=wavelength_groups,
             piston_basis=basis_set.physical_basis,
             science_whitened_response_per_m=whitened_fisher,
@@ -1173,6 +1177,7 @@ def _cophasing_count_budget(
 ) -> tuple[
     NDArray[np.float64],
     NDArray[np.float64],
+    NDArray[np.float64] | None,
     float,
     float | None,
     dict[str, Any],
@@ -1200,6 +1205,23 @@ def _cophasing_count_budget(
     if not np.all(np.isfinite(total_rates)) or np.any(total_rates < 0.0):
         raise ValueError(f"{stage_name} expects finite non-negative cophasing rates.")
 
+    n_pol_arms_coph = int(source_metadata.get("polarization_arms_summed", 1))
+    arm_rates_by_wavelength: NDArray[np.float64] | None = None
+    if n_pol_arms_coph > 1:
+        arm_rows = [
+            np.asarray(
+                _detector_signal_rate_matrix(
+                    state,
+                    stage_name=stage_name,
+                    source_mode=str(params.count_rate_source),
+                    arm=arm_i,
+                )[0],
+                dtype=np.float64,
+            ).sum(axis=0)
+            for arm_i in range(n_pol_arms_coph)
+        ]
+        arm_rates_by_wavelength = np.stack(arm_rows, axis=0)
+
     upstream_qe, detector_component = _upstream_detector_qe(state)
     if params.tracker_qe is None:
         qe_scale = 1.0
@@ -1215,6 +1237,8 @@ def _cophasing_count_budget(
         qe_scale = tracker_qe / upstream_qe
         total_rates *= qe_scale
         total_rates_by_wavelength *= qe_scale
+        if arm_rates_by_wavelength is not None:
+            arm_rates_by_wavelength *= qe_scale
         count_source = (
             f"{source_metadata['rate_source']} summed over all science ports and "
             "scaled to tracker_qe"
@@ -1222,7 +1246,13 @@ def _cophasing_count_budget(
 
     dark_counts = float(params.dark_rate_hz_per_channel) * float(frame_time_s)
     cap = params.tracker_count_rate_cap_hz_per_channel
-    cap_counts = None if cap is None else float(cap) * float(frame_time_s)
+    # tracker_count_rate_cap_hz_per_channel is the pooled ceiling across PBS
+    # arms; each arm's independent ABCD detectors clip at cap / n_pol_arms.
+    cap_counts = (
+        None
+        if cap is None
+        else (float(cap) / float(max(n_pol_arms_coph, 1))) * float(frame_time_s)
+    )
     metadata = {
         "cophasing_count_source": count_source,
         "cophasing_upstream_detector_component": detector_component,
@@ -1243,6 +1273,13 @@ def _cophasing_count_budget(
             np.float64,
             copy=False,
         ),
+        (
+            None
+            if arm_rates_by_wavelength is None
+            else (arm_rates_by_wavelength * float(frame_time_s)).astype(
+                np.float64, copy=False,
+            )
+        ),
         dark_counts,
         cap_counts,
         metadata,
@@ -1258,6 +1295,51 @@ def _signal_rate_channels_hz(
     stage_name: str,
     arm: int | None = None,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], dict[str, Any]]:
+    # Each PBS polarization arm has its own independent SNSPD channels, so
+    # pooled dual-pol diagnostics clip each arm against the per-detector
+    # channel cap before summing arms rather than applying one detector's
+    # ceiling to the sum of both arms.
+    n_pol_arms = detector_n_pol_arms(state)
+    if arm is None and n_pol_arms > 1:
+        selected_sum: NDArray[np.float64] | None = None
+        selected_by_wl_sum: NDArray[np.float64] | None = None
+        saturated_any: NDArray[np.bool_] | None = None
+        last_meta: dict[str, Any] = {}
+        for arm_i in range(n_pol_arms):
+            sel_i, sel_wl_i, meta_i = _signal_rate_channels_hz(
+                state=state,
+                port_indices=port_indices,
+                wavelength_groups=wavelength_groups,
+                params=params,
+                stage_name=stage_name,
+                arm=arm_i,
+            )
+            if selected_sum is None:
+                selected_sum = sel_i.copy()
+                selected_by_wl_sum = sel_wl_i.copy()
+                saturated_any = np.asarray(
+                    meta_i["tracker_saturated_channels"], dtype=bool
+                ).copy()
+            else:
+                selected_sum += sel_i
+                selected_by_wl_sum += sel_wl_i
+                saturated_any |= np.asarray(
+                    meta_i["tracker_saturated_channels"], dtype=bool
+                )
+            last_meta = meta_i
+        assert (
+            selected_sum is not None
+            and selected_by_wl_sum is not None
+            and saturated_any is not None
+        )
+        pooled_meta = {
+            **last_meta,
+            "polarization_arms_summed": int(n_pol_arms),
+            "tracker_saturated_channels": saturated_any,
+            "n_tracker_saturated_channels": int(np.count_nonzero(saturated_any)),
+        }
+        return selected_sum, selected_by_wl_sum, pooled_meta
+
     rate_arr, source_metadata = _detector_signal_rate_matrix(
         state,
         stage_name=stage_name,
@@ -1300,20 +1382,35 @@ def _signal_rate_channels_hz(
         count_source = f"{source_metadata['rate_source']} scaled to tracker_qe"
 
     cap = params.tracker_count_rate_cap_hz_per_channel
+    # tracker_count_rate_cap_hz_per_channel is specified as the pooled ceiling
+    # per physical port and spectral channel across PBS arms (e.g., 8e8 cps in
+    # kilo_keck_6.toml = 4 SNSPDs/arm x 1e8 x 2 arms; 2e8 cps in
+    # kilo_keck_6_upgraded.toml = 1 SNSPD/arm/channel x 1e8 x 2 arms). When
+    # evaluating an individual arm, divide by n_pol_arms so each arm clips at
+    # its own physical detector ceiling.
+    effective_cap = (
+        None
+        if cap is None
+        else (
+            float(cap) / float(n_pol_arms)
+            if arm is not None and n_pol_arms > 1
+            else float(cap)
+        )
+    )
     saturated = np.zeros_like(selected, dtype=bool)
-    if cap is not None:
-        saturated = selected > float(cap)
+    if effective_cap is not None:
+        saturated = selected > effective_cap
         for channel_i, group in enumerate(wavelength_groups):
             channel_rates = selected[:, channel_i]
             with np.errstate(divide="ignore", invalid="ignore"):
                 scale = np.where(
-                    channel_rates > float(cap),
-                    float(cap) / channel_rates,
+                    channel_rates > effective_cap,
+                    effective_cap / channel_rates,
                     1.0,
                 )
             scale = np.where(np.isfinite(scale), scale, 1.0)
             selected_by_wavelength[:, group] *= scale[:, np.newaxis]
-            selected[:, channel_i] = np.minimum(channel_rates, float(cap))
+            selected[:, channel_i] = np.minimum(channel_rates, effective_cap)
 
     metadata: dict[str, Any] = {
         "count_source": count_source,

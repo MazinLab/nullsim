@@ -241,13 +241,44 @@ def test_exozodi_weight_matches_quadrature_over_mode_envelope(tmp_path: Path) ->
         numerator / norm, rel=2e-3
     )
 
+    # Per-bin exozodi rates preserve each wavelength bin's own disk-overlap
+    # weight (0.78 um > 0.82 um) and match the resolved per-port spectrum.
+    per_wl_weights = []
+    for wl_um in _WAVELENGTHS_UM:
+        def _env_w(t: float, wl: float = wl_um) -> float:
+            return float(angular_coupling_factor(t, 1.12, wl * 1e-6))
+
+        norm_w = quad(lambda t: _env_w(t) * t, 0.0, upper, limit=200)[0]
+        num_w = quad(
+            lambda t: _env_w(t) * t / radius_au(t) ** 2,
+            theta_inner,
+            upper,
+            limit=500,
+            points=np.geomspace(theta_inner, upper, 20)[1:-1],
+        )[0]
+        per_wl_weights.append(num_w / norm_w)
     expected = (
         _rate(payload["exozodi_mag_arcsec2"])
-        * payload["exozodi_profile_weight_dark"]
+        * np.asarray(per_wl_weights, dtype=np.float64)
         * _etendue_m2_arcsec2()
         * np.array([0.5, 0.25])
     )
-    np.testing.assert_allclose(payload["exozodi_rate_hz_per_bin"], expected, rtol=1e-12)
+    np.testing.assert_allclose(payload["exozodi_rate_hz_per_bin"], expected, rtol=2e-3)
+    resolved = payload["zodi_rate_hz_per_dark_port_wl"]
+    np.testing.assert_allclose(resolved[0], payload["zodi_rate_hz_per_bin"], rtol=1e-12)
+    assert np.sum(resolved) == pytest.approx(
+        payload["zodi_rate_hz_per_dark_port"], rel=1e-12
+    )
+    # True chromatic disk weight ratio (~9.46 / 8.58 = 1.103), not flat.
+    sb_route = (
+        _rate(payload["exozodi_mag_arcsec2"])
+        * _etendue_m2_arcsec2()
+        * np.array([0.5, 0.25])
+    )
+    assert (resolved[0, 0] / sb_route[0]) / (resolved[0, 1] / sb_route[1]) == pytest.approx(
+        per_wl_weights[0] / per_wl_weights[1], rel=2e-3
+    )
+    assert payload["zodi_dark_port_indices"].tolist() == [0]
 
 
 def test_space_zodi_can_sample_hosts_level_and_inclined_morphology(

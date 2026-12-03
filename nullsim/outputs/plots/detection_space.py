@@ -1092,6 +1092,7 @@ def _load_planet_overlay(
             latitude_deg=obs.latitude_deg,
             min_altitude_deg=obs.min_altitude_deg,
             geometric_albedo=GEOMETRIC_ALBEDO_DEFAULT,
+            phase_convention=catalog.phase_convention,
         )
     if not _BUNDLED_PLANET_CATALOG.exists():
         return ()

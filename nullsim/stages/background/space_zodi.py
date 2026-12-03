@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any, Literal, cast
 
@@ -30,7 +31,6 @@ from nullsim.physics.photometry import (
     photon_rate_per_m2_per_bin,
     stellar_band_magnitude_from_jmag,
 )
-from nullsim.physics.planet_throughput import compute_planet_throughput_vs_separation
 from nullsim.pipeline import BaseStage, SimulationState, register_stage
 from nullsim.stages._mode_splitter import (
     component_mode_areas_m2,
@@ -42,7 +42,7 @@ from nullsim.physics.ruilier_cassaing import DIFFUSE_SINGLE_MODE_ACCEPTANCE
 from nullsim.stages.background.nayra_sky import (
     ARCSEC2_PER_STERADIAN,
     _bandwidth_per_bin_um,
-    _diffuse_port_routing,
+    _diffuse_port_routing_with_arms,
     _latest_chip_transfer,
     _rate_throughput_or_unity,
     _require_wavelength_grid_um,
@@ -189,7 +189,9 @@ class SpaceZodiBackground(BaseStage):
         throughput = _rate_throughput_or_unity(state, n_bins)
         # m^2 arcsec^2 collected by one physical input (per PBS arm).
         per_input_etendue = float(area_per_sub_m2) * spaxel_arcsec2 * throughput
-        routing, dark_indices, routing_source = _diffuse_port_routing(state, n_bins)
+        routing, dark_indices, routing_source, routing_per_arm_opt = (
+            _diffuse_port_routing_with_arms(state, n_bins)
+        )
         route_dark = np.mean(routing[dark_indices], axis=0)
         route_all = np.mean(routing, axis=0)
         n_dark_ports, _n_total_ports = _detector_port_counts(state)
@@ -227,33 +229,92 @@ class SpaceZodiBackground(BaseStage):
                     "background.space_zodi requires scene.star_distance_pc for a "
                     "nonzero exozodi level."
                 )
-            profile_dark, profile_all = (
-                _exozodi_profile_weight(
-                    state,
-                    wavelength_grid_um=wavelength_grid_um,
-                    port_indices=indices,
-                    distance_pc=float(distance_pc),
-                    inner_radius_au=inner_radius_au,
-                )
-                for indices in (dark_indices, np.arange(routing.shape[0]))
+            (
+                profile_dark,
+                profile_dark_per_arm_port_wl,
+                profile_all,
+                profile_all_per_arm_port_wl,
+            ) = _exozodi_profile_weights_dark_and_all(
+                state,
+                wavelength_grid_um=wavelength_grid_um,
+                dark_indices=dark_indices,
+                n_total_ports=routing.shape[0],
+                distance_pc=float(distance_pc),
+                inner_radius_au=inner_radius_au,
             )
         else:
             profile_dark = profile_all = 0.0
+            n_empty_arms = (
+                int(routing_per_arm_opt.shape[0])
+                if routing_per_arm_opt is not None
+                else 1
+            )
+            profile_dark_per_arm_port_wl = np.zeros(
+                (n_empty_arms, dark_indices.size, n_bins), dtype=np.float64
+            )
+            profile_all_per_arm_port_wl = np.zeros(
+                (n_empty_arms, routing.shape[0], n_bins), dtype=np.float64
+            )
 
         local_rate_per_bin_hz = local_sb_per_bin * per_input_etendue * route_dark
+        # Per-(arm, port, wl) zodi rates keep the wavelength-resolved exozodi
+        # disk overlap profile in every bin for both dark and all-output
+        # (spectro) selections; per-bin means aggregate directly from these
+        # resolved rates so scalar and per-port payloads match identically.
+        n_zodi_arms = int(profile_dark_per_arm_port_wl.shape[0])
+        if (
+            routing_per_arm_opt is not None
+            and routing_per_arm_opt.shape[0] == n_zodi_arms
+        ):
+            route_dark_apw = routing_per_arm_opt[:, dark_indices, :]
+            route_all_apw = routing_per_arm_opt
+        else:
+            route_dark_apw = np.broadcast_to(
+                routing[dark_indices, :][np.newaxis, :, :],
+                (n_zodi_arms, dark_indices.size, n_bins),
+            ).copy()
+            route_all_apw = np.broadcast_to(
+                routing[np.newaxis, :, :],
+                (n_zodi_arms, routing.shape[0], n_bins),
+            ).copy()
+        local_apw = (
+            local_sb_per_bin[np.newaxis, np.newaxis, :]
+            * per_input_etendue[np.newaxis, np.newaxis, :]
+            * route_dark_apw
+        )
+        exo_apw = (
+            exozodi_sb_1au_per_bin[np.newaxis, np.newaxis, :]
+            * profile_dark_per_arm_port_wl
+            * per_input_etendue[np.newaxis, np.newaxis, :]
+            * route_dark_apw
+        )
         exozodi_rate_per_bin_hz = (
-            exozodi_sb_1au_per_bin * profile_dark * per_input_etendue * route_dark
+            np.mean(exo_apw, axis=(0, 1))
+            if exo_apw.shape[1] > 0
+            else np.zeros(n_bins, dtype=np.float64)
         )
         total_rate_per_bin_hz = local_rate_per_bin_hz + exozodi_rate_per_bin_hz
-        local_rate_hz_per_port = float(np.sum(local_rate_per_bin_hz))
         exozodi_rate_hz_per_port = float(np.sum(exozodi_rate_per_bin_hz))
+        zodi_rate_per_dark_port_wl_hz = (
+            (local_apw + exo_apw)[0] if n_zodi_arms == 1 else (local_apw + exo_apw)
+        )
+        local_rate_hz_per_port = float(np.sum(local_rate_per_bin_hz))
         background_rate_hz_per_port = float(np.sum(total_rate_per_bin_hz))
-        spectro_rate_hz_per_port = float(
-            np.sum(
-                (local_sb_per_bin + exozodi_sb_1au_per_bin * profile_all)
-                * per_input_etendue
-                * route_all
-            )
+        local_all_apw = (
+            local_sb_per_bin[np.newaxis, np.newaxis, :]
+            * per_input_etendue[np.newaxis, np.newaxis, :]
+            * route_all_apw
+        )
+        exo_all_apw = (
+            exozodi_sb_1au_per_bin[np.newaxis, np.newaxis, :]
+            * profile_all_per_arm_port_wl
+            * per_input_etendue[np.newaxis, np.newaxis, :]
+            * route_all_apw
+        )
+        spectro_rate_hz_per_port = (
+            float(np.sum(np.mean(local_all_apw + exo_all_apw, axis=(0, 1))))
+            if routing.shape[0] > 0
+            else 0.0
         )
 
         component_name = unique_component_name(
@@ -339,6 +400,11 @@ class SpaceZodiBackground(BaseStage):
                 np.float64,
                 copy=True,
             ),
+            "zodi_rate_hz_per_dark_port_wl": zodi_rate_per_dark_port_wl_hz.astype(
+                np.float64,
+                copy=True,
+            ),
+            "zodi_dark_port_indices": dark_indices.astype(np.intp, copy=True),
             "local_zodi_rate_hz_per_dark_port": local_rate_hz_per_port,
             "exozodi_rate_hz_per_dark_port": exozodi_rate_hz_per_port,
             "zodi_rate_hz_per_dark_port": background_rate_hz_per_port,
@@ -549,22 +615,169 @@ def _exozodi_profile_weight(
     angular-coupling envelope (review 2026-11-07 Issue 2a).
     """
 
+    scalar_weight, _ = _exozodi_profile_weight_per_port_wl(
+        state,
+        wavelength_grid_um=wavelength_grid_um,
+        port_indices=port_indices,
+        distance_pc=distance_pc,
+        inner_radius_au=inner_radius_au,
+    )
+    return scalar_weight
+
+
+def _exozodi_profile_weights_dark_and_all(
+    state: SimulationState,
+    *,
+    wavelength_grid_um: tuple[float, ...],
+    dark_indices: NDArray[np.intp],
+    n_total_ports: int,
+    distance_pc: float,
+    inner_radius_au: float,
+) -> tuple[float, NDArray[np.float64], float, NDArray[np.float64]]:
+    """Compute dark-port and all-port exozodi weights in one angular/radial pass."""
+
+    all_ports = np.arange(int(n_total_ports), dtype=np.intp)
+    profile_all, profile_all_adw, norm_all_adw, num_all_adw = (
+        _exozodi_profile_integrals_per_port_wl(
+            state,
+            wavelength_grid_um=wavelength_grid_um,
+            port_indices=all_ports,
+            distance_pc=distance_pc,
+            inner_radius_au=inner_radius_au,
+        )
+    )
+    dark_idx = np.asarray(dark_indices, dtype=np.intp)
+    profile_dark_adw = profile_all_adw[:, dark_idx, :]
+    norm_dark = float(np.sum(norm_all_adw[:, dark_idx, :]))
+    num_dark = float(np.sum(num_all_adw[:, dark_idx, :]))
+    profile_dark = num_dark / norm_dark if norm_dark > 0.0 else 0.0
+    return profile_dark, profile_dark_adw, profile_all, profile_all_adw
+
+
+def _exozodi_profile_weight_per_port_wl(
+    state: SimulationState,
+    *,
+    wavelength_grid_um: tuple[float, ...],
+    port_indices: NDArray[np.intp],
+    distance_pc: float,
+    inner_radius_au: float,
+) -> tuple[float, NDArray[np.float64]]:
+    """Return both the port-averaged scalar and per-(arm, port, wl) exozodi weights."""
+
+    scalar_weight, profile_adw, _, _ = _exozodi_profile_integrals_per_port_wl(
+        state,
+        wavelength_grid_um=wavelength_grid_um,
+        port_indices=port_indices,
+        distance_pc=distance_pc,
+        inner_radius_au=inner_radius_au,
+    )
+    return scalar_weight, profile_adw
+
+
+def _exozodi_profile_integrals_per_port_wl(
+    state: SimulationState,
+    *,
+    wavelength_grid_um: tuple[float, ...],
+    port_indices: NDArray[np.intp],
+    distance_pc: float,
+    inner_radius_au: float,
+) -> tuple[float, NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """Return ``(scalar_weight, profile_adw, norm_adw, num_adw)`` in one pass.
+
+    Evaluates PA-averaged transmission ``T_{a, d, w}(r)`` for every polarization
+    arm ``a``, dark port ``d``, and wavelength bin ``w``, carrying per-arm chip
+    stacks and power-normalized upstream static field factors so downstream
+    matched-filter whitening gets each output's structured-disk variance while
+    the scalar weight stays consistent across arms and ports.
+    """
+
+    from nullsim.physics.ruilier_cassaing import angular_coupling_amplitude
+    from nullsim.stages._static_field import (
+        chip_static_field_factors,
+        power_normalized_factors,
+    )
+
     chip = _latest_chip_transfer(state)
     if chip is None:
         raise ValueError(
             "background.space_zodi needs an upstream chip transfer stack to "
             "route exozodi."
         )
-    u_stack = np.asarray(chip[1]["u_stack"], dtype=np.complex128)
-    n_modes = u_stack.shape[1]
+    chip_payload = chip[1]
+    raw_arm_stacks = chip_payload.get("u_stack_per_arm")
+    if raw_arm_stacks is not None:
+        stacks = np.asarray(raw_arm_stacks, dtype=np.complex128)
+        raw_correction = chip_payload.get("input_phase_correction")
+        if raw_correction is not None:
+            correction = np.asarray(raw_correction, dtype=np.complex128)
+            expected_shape = (stacks.shape[2], stacks.shape[0])
+            if correction.shape == expected_shape:
+                stacks = stacks * np.conj(correction).T[:, np.newaxis, :, np.newaxis]
+            ref_idx = chip_payload.get("phase_reference_wavelength_index")
+            design_index: int | None = int(ref_idx) if ref_idx is not None else None
+        else:
+            design_index = None
+        arm_stacks = [stacks[a] for a in range(stacks.shape[0])]
+    else:
+        u_shared = np.asarray(chip_payload["u_stack"], dtype=np.complex128)
+        n_pol_shared = 1
+        if state.field.amplitudes is not None:
+            f_arr = np.asarray(state.field.amplitudes)
+            if f_arr.ndim == 3 and f_arr.shape[2] > 1:
+                n_pol_shared = int(f_arr.shape[2])
+        for comp_payload in state.field.components.values():
+            if isinstance(comp_payload, Mapping) and "static_field_factor" in comp_payload:
+                sf_arr = np.asarray(comp_payload["static_field_factor"])
+                if sf_arr.ndim == 3 and sf_arr.shape[2] > n_pol_shared:
+                    n_pol_shared = int(sf_arr.shape[2])
+        arm_stacks = [u_shared] * n_pol_shared
+        design_index = None
+    n_arms = len(arm_stacks)
+    n_modes = arm_stacks[0].shape[1]
+    n_wl = arm_stacks[0].shape[2]
     positions = state.geometry.aperture_positions_pupil_m
     if positions is None or np.asarray(positions).shape != (n_modes, 2):
         raise ValueError(
             "background.space_zodi requires geometry.aperture_positions_pupil_m "
             f"with shape ({n_modes}, 2) to route exozodi."
         )
+    pos = np.asarray(positions, dtype=np.float64)
     areas_m2, diameters_m = _mode_areas_and_diameters_m(state, n_modes)
     wavelengths_m = np.asarray(wavelength_grid_um, dtype=np.float64) * 1.0e-6
+    base_amp = np.sqrt(areas_m2)
+    from nullsim.stages._static_field import delay_line_complex_factors
+
+    delay_factors = delay_line_complex_factors(
+        state,
+        n_modes=n_modes,
+        n_wl=n_wl,
+        design_index=design_index,
+    )
+    raw_static_factors, _ = chip_static_field_factors(
+        state,
+        n_arms=n_arms,
+        n_wl=n_wl,
+        n_chip_modes=n_modes,
+        design_index=design_index,
+    )
+    combined_factors: NDArray[np.complex128] | None
+    if raw_static_factors is not None and delay_factors is not None:
+        combined_factors = raw_static_factors * np.broadcast_to(
+            delay_factors, raw_static_factors.shape
+        )
+    elif raw_static_factors is not None:
+        combined_factors = raw_static_factors
+    elif delay_factors is not None:
+        combined_factors = np.broadcast_to(
+            delay_factors, (n_arms, n_wl, n_modes)
+        ).copy()
+    else:
+        combined_factors = None
+    static_factors = (
+        power_normalized_factors(combined_factors, base_amp)
+        if combined_factors is not None
+        else None
+    )
     theta_max_rad = (
         _EXOZODI_PROFILE_MAX_LAMBDA_OVER_D
         * float(np.max(wavelengths_m))
@@ -576,23 +789,69 @@ def _exozodi_profile_weight(
     )
     if theta_inner_rad < theta_max_rad:
         theta_rad = np.union1d(theta_rad, [theta_inner_rad])
-    transmission = compute_planet_throughput_vs_separation(
-        u_stack=u_stack,
-        wavelengths_m=wavelengths_m,
-        positions_m=np.asarray(positions, dtype=np.float64),
-        dark_indices=port_indices,
-        coupling_per_sub=np.ones(n_modes, dtype=np.float64),
-        sub_areas_m2=areas_m2,
-        sub_diameters_m=diameters_m,
-        separations_rad=theta_rad,
-        n_pa_samples=_EXOZODI_PROFILE_N_PA,
+
+    dark_idx = np.asarray(port_indices, dtype=np.intp)
+    n_dark = int(dark_idx.size)
+    star_power = float(np.sum(areas_m2))
+    baseline_max_m = float(
+        np.max(np.linalg.norm(pos[:, None, :] - pos[None, :, :], axis=-1))
     )
-    weight = transmission * theta_rad
-    norm = float(np.trapezoid(weight, theta_rad))
-    if norm <= 0.0:
-        return 0.0
+    wl_min_m = float(np.min(wavelengths_m))
+    n_pa_per_sep = np.maximum(
+        int(_EXOZODI_PROFILE_N_PA),
+        np.minimum(
+            np.ceil(4.0 * np.pi * baseline_max_m * np.abs(theta_rad) / wl_min_m),
+            4096,
+        ).astype(int),
+    )
+    pa_trig = [
+        (np.sin(pa), np.cos(pa))
+        for pa in (
+            np.linspace(0.0, 2.0 * np.pi, int(n_pa), endpoint=False)
+            for n_pa in n_pa_per_sep
+        )
+    ]
+
+    trans_adw = np.zeros((n_arms, n_dark, n_wl, theta_rad.size), dtype=np.float64)
+    for arm_idx, u_arm in enumerate(arm_stacks):
+        for w_idx in range(n_wl):
+            wl = float(wavelengths_m[w_idx])
+            u_dark = u_arm[dark_idx, :, w_idx]
+            sf_wl = (
+                static_factors[arm_idx, w_idx, :]
+                if static_factors is not None
+                else np.ones(n_modes, dtype=np.complex128)
+            )
+            eff_star_power = float(np.sum(areas_m2 * (np.abs(sf_wl) ** 2)))
+            denom = eff_star_power if eff_star_power > 0.0 else star_power
+            for i, sep in enumerate(theta_rad):
+                sin_pa, cos_pa = pa_trig[i]
+                opd = float(sep) * (np.outer(sin_pa, pos[:, 0]) + np.outer(cos_pa, pos[:, 1]))
+                ang = np.asarray(
+                    angular_coupling_amplitude(float(sep), diameters_m, wl),
+                    dtype=np.float64,
+                )
+                fields = (
+                    (base_amp * ang * sf_wl)[np.newaxis, :]
+                    * np.exp(1j * (2.0 * np.pi / wl) * opd)
+                )
+                outputs = fields @ u_dark.T  # (n_pa, n_dark)
+                trans_adw[arm_idx, :, w_idx, i] = np.mean(np.abs(outputs) ** 2, axis=0) / denom
+
     profile = _exozodi_profile(theta_rad * _ARCSEC_PER_RAD * distance_pc, inner_radius_au)
-    return float(np.trapezoid(profile * weight, theta_rad)) / norm
+    weight_adw = trans_adw * theta_rad[np.newaxis, np.newaxis, np.newaxis, :]
+    norm_adw = np.trapezoid(weight_adw, theta_rad, axis=3)
+    num_adw = np.trapezoid(
+        profile[np.newaxis, np.newaxis, np.newaxis, :] * weight_adw, theta_rad, axis=3
+    )
+    profile_adw = np.where(
+        norm_adw > 0.0, num_adw / np.where(norm_adw > 0.0, norm_adw, 1.0), 0.0
+    )
+
+    # Exact scalar port-summed, arm/wavelength-averaged weight matching _exozodi_profile_weight.
+    norm_tot = float(np.sum(norm_adw))
+    scalar_weight = float(np.sum(num_adw)) / norm_tot if norm_tot > 0.0 else 0.0
+    return scalar_weight, profile_adw, norm_adw, num_adw
 
 
 def _mode_areas_and_diameters_m(

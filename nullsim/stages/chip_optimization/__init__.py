@@ -57,6 +57,9 @@ from nullsim.physics.planet_throughput import planet_input_field
 from nullsim.physics.ruilier_cassaing import angular_coupling_amplitude
 from nullsim.pipeline import SimulationState
 from nullsim.stages._mode_splitter import (
+    aperture_indices_for_chip_modes as _aperture_indices_for_chip_modes,
+)
+from nullsim.stages._mode_splitter import (
     component_mode_areas_m2 as _component_mode_areas_m2,
 )
 from nullsim.stages._mode_splitter import (
@@ -67,6 +70,9 @@ from nullsim.stages._mode_splitter import (
 )
 from nullsim.stages._static_field import chip_static_field_factors
 from nullsim.stages._utils import (
+    sector_bisector_angles_from_state,
+    sector_coupling_design_wavelength_m,
+    subaperture_shape_from_state,
     torch_compile_env_enabled as _torch_compile_env_enabled,
 )
 from nullsim.stages._utils import unique_component_name
@@ -278,7 +284,29 @@ class ChipOptimizationParams(BaseModel):
         default=0,
         ge=0,
     )
+    # When True, sums bright-port powers and signed piston derivatives within
+    # contiguous AWG channel groups across all optimizer wavelengths (conserving
+    # total optical power across channels) instead of sampling unnormalized bins.
+    tracker_observability_grouped_channels: bool = False
     tracker_observability_eps: float = PydanticField(default=1.0e-12, gt=0.0)
+    # Kernel-null subspace basis: ``"taylor"`` uses polynomial pupil moments
+    # (order 0/2/3/4); ``"disk_eigenmodes"`` retains exact on-axis nulling plus
+    # the top ``disk_eigenmode_count - 1`` orthogonal uniform-disk coherence
+    # eigenmodes.
+    kernel_basis: Literal["taylor", "disk_eigenmodes"] = "taylor"
+    disk_eigenmode_count: int = PydanticField(default=4, ge=1)
+    # Minimal-branch random initialization for physical_mzi: draws theta in
+    # [0, pi/2] (delta = 2*theta in [0, pi]) and phi, alpha in [-pi/2, pi/2]
+    # instead of [0, 2*pi], avoiding multi-wave wrap inflation without
+    # constraining post-init optimization.
+    minimal_branch_init: bool = False
+    # Phase reference for geometric delay-state replay:
+    # - ``"auto"`` trims deployed design-bin delay phase for dual-pol fields
+    #   (matching ``per_pol_arm`` input phase correction) and keeps absolute
+    #   delay phase for single-pol ``shared`` fields.
+    # - ``"design_bin"`` always trims at the full-grid design bin.
+    # - ``"absolute"`` keeps absolute delay phase (use for dual-pol ``shared``).
+    delay_state_phase_reference_mode: Literal["auto", "design_bin", "absolute"] = "auto"
     # Torch backend only: optional regularizer for scintillation / differential
     # amplitude robustness. It minimizes the first-order field response of
     # null ports to physical fractional-intensity modes and can require a
@@ -626,6 +654,7 @@ def _require_field(
     n_modes: int,
     *,
     wl_design_um: float | None = None,
+    preserve_design_bin_phase: bool = False,
 ) -> NDArray[np.complex128]:
     """Return the on-axis nominal stellar field for chip optimization.
 
@@ -716,7 +745,18 @@ def _require_field(
     )
     if factors is None:
         return nominal
-    relative = factors / factors[:, design_idx : design_idx + 1, :]
+    if preserve_design_bin_phase:
+        # Shared deployment applies no input phase trim: divide out only the
+        # design-bin magnitude already carried in per_mode_mag while retaining
+        # absolute per-mode static fiber phase.
+        ref_mag = np.abs(factors[:, design_idx : design_idx + 1, :])
+        relative = np.where(
+            ref_mag > 0.0,
+            factors / np.where(ref_mag > 0.0, ref_mag, 1.0),
+            factors,
+        )
+    else:
+        relative = factors / factors[:, design_idx : design_idx + 1, :]
     return nominal * np.transpose(relative, (2, 1, 0))
 
 
@@ -1051,23 +1091,23 @@ def _build_unitary_stack_numpy(
     wl_design_um: float,
     dac_bits: int | None,
     chromaticity_params: Any | None = None,
+    wrap_phases: bool = True,
 ) -> NDArray[np.complex128]:
     """Numpy reference Clements stack used by the scipy backend.
 
     Quantization is applied at the design wavelength BEFORE the
     ``phi``+``alpha`` rescaling (notes §1). The quantized phases are
-    wrapped to ``[0, 2*pi)`` here — NOT inside ``_quantize_phases`` —
-    because the wrap is a property of the per-wavelength rescaling
+    wrapped to ``[0, 2*pi)`` here by default — NOT inside ``_quantize_phases``
+    — because the wrap is a property of the per-wavelength rescaling
     (negative or super-2pi phases collide at the design wavelength but
     diverge at off-design once multiplied by ``wl_design / wl_target``).
-    The torch backends bypass this helper and publish a
-    ``u_stack`` built from unwrapped phases the autograd objective
-    actually minimized; the kernel uses that ``u_stack`` verbatim so
-    no extra wrap is required there.
+    Pass ``wrap_phases=False`` for minimal-branch unwrapped optimization
+    (which publishes its ``u_stack`` verbatim, matching torch).
     """
 
     quantized = _quantize_phases(np.asarray(params_vec, dtype=np.float64), dac_bits)
-    quantized = np.mod(quantized, _TWO_PI)
+    if wrap_phases:
+        quantized = np.mod(quantized, _TWO_PI)
     n_mzi = n_modes * (n_modes - 1) // 2
     theta = quantized[0:n_mzi]
     phi = quantized[n_mzi : 2 * n_mzi]
@@ -1267,6 +1307,11 @@ def _loss_numpy(
     stellar_radius_rad: float = 0.0,
     delay_state_fields: NDArray[np.complex128] | None = None,
     throughput_penalty_fields: NDArray[np.complex128] | None = None,
+    subaperture_shape: Literal["circle", "sector"] = "circle",
+    sector_bisector_angles_rad: NDArray[np.float64] | None = None,
+    sector_design_wavelength_m: float | None = None,
+    wrap_phases: bool = True,
+    precomputed_null_field_stack: NDArray[np.complex128] | None = None,
 ) -> float:
     """Broadband absolute dark-port leakage (KILO numerical convention).
 
@@ -1293,11 +1338,17 @@ def _loss_numpy(
         wl_design_um=params.wl_design_um,
         dac_bits=params.dac_bits,
         chromaticity_params=params,
+        wrap_phases=wrap_phases,
     )
 
     active_disk_samples = _uses_disk_samples(params) and stellar_radius_rad > 0.0
     active_delay_states = delay_state_fields is not None
-    if params.kernel_order == 0 and not active_disk_samples and not active_delay_states:
+    if (
+        params.kernel_order == 0
+        and params.kernel_basis != "disk_eigenmodes"
+        and not active_disk_samples
+        and not active_delay_states
+    ):
         # output[i, wl, pol] = sum_j U[i, j, wl] * field[j, wl, pol]
         output = np.einsum("ijw,jwp->iwp", u_stack, field_array)
         leak_per_wl = np.sum(np.abs(output[null_idx, :, :]) ** 2, axis=(0, 2))
@@ -1314,23 +1365,33 @@ def _loss_numpy(
             throughput_penalty_fields=throughput_penalty_fields,
         )
 
-    if (params.kernel_order > 0 or active_disk_samples) and aperture_positions_pupil_m is None:
-        raise ValueError(
-            f"chip_optimization with kernel_order={params.kernel_order} "
-            "or disk samples requires "
-            "state.geometry.aperture_positions_pupil_m to be populated by an "
-            "upstream stage (e.g. ao.pyramid_wfs). Set kernel_order=0 to "
-            "fall back to on-axis-only nulling and disable disk samples."
+    if precomputed_null_field_stack is not None:
+        field_stack = precomputed_null_field_stack
+    else:
+        if (
+            params.kernel_order > 0
+            or params.kernel_basis == "disk_eigenmodes"
+            or active_disk_samples
+        ) and aperture_positions_pupil_m is None:
+            raise ValueError(
+                f"chip_optimization with kernel_order={params.kernel_order}, "
+                f"kernel_basis={params.kernel_basis!r}, or disk samples requires "
+                "state.geometry.aperture_positions_pupil_m to be populated by an "
+                "upstream stage (e.g. ao.pyramid_wfs). Set kernel_order=0 and "
+                "kernel_basis='taylor' to fall back to on-axis-only nulling."
+            )
+        field_stack = _optimizer_null_field_stack(
+            on_axis_field=field_array,
+            params=params,
+            aperture_positions_pupil_m=aperture_positions_pupil_m,
+            wavelength_grid_um=wavelength_grid_um,
+            sub_diameters_m=sub_diameters_m,
+            stellar_radius_rad=stellar_radius_rad,
+            delay_state_fields=delay_state_fields,
+            subaperture_shape=subaperture_shape,
+            sector_bisector_angles_rad=sector_bisector_angles_rad,
+            sector_design_wavelength_m=sector_design_wavelength_m,
         )
-    field_stack = _optimizer_null_field_stack(
-        on_axis_field=field_array,
-        params=params,
-        aperture_positions_pupil_m=aperture_positions_pupil_m,
-        wavelength_grid_um=wavelength_grid_um,
-        sub_diameters_m=sub_diameters_m,
-        stellar_radius_rad=stellar_radius_rad,
-        delay_state_fields=delay_state_fields,
-    )
     # output_stack[r, i, wl, pol] = sum_j U[i, j, wl] * field_stack[r, j, wl, pol]
     output = np.einsum("ijw,rjwp->riwp", u_stack, field_stack)
     leak_per_wl_per_row = np.sum(
@@ -1524,6 +1585,141 @@ def _kernel_null_field_stack(
     return np.stack(rows, axis=0)
 
 
+def _disk_eigenmode_field_stack(
+    on_axis_field: NDArray[np.complex128],
+    aperture_positions_pupil_m: NDArray[np.floating],
+    *,
+    wavelength_m: float,
+    stellar_diameter_rad: float,
+    n_eigenmodes: int,
+    subaperture_shape: Literal["circle", "sector"] = "circle",
+    sector_bisector_angles_rad: NDArray[np.float64] | None = None,
+    sector_design_wavelength_m: float | None = None,
+) -> NDArray[np.complex128]:
+    """Build exact on-axis + top orthogonal uniform-disk coherence eigenmodes.
+
+    Row 0 is the exact on-axis stellar field (guaranteeing zero on-axis
+    leakage). Rows 1..(k-1) are the top ``k - 1`` eigenvectors of the
+    projected uniform-disk coherence matrix ``(I - P_0) C_disk (I - P_0)``,
+    carried across wavelength with the on-axis field's static fiber phases and
+    L2-equalized to row 0. Uses exact complex sector overlaps when
+    ``subaperture_shape == "sector"`` and the Van Cittert-Zernike Airy
+    visibility otherwise.
+    """
+
+    from scipy.special import j1
+
+    on_axis = np.asarray(on_axis_field, dtype=np.complex128)
+    n_modes = on_axis.shape[0]
+    k = int(n_eigenmodes)
+    if k <= 1 or n_modes <= 1:
+        return on_axis[np.newaxis, ...]
+
+    pos = np.asarray(aperture_positions_pupil_m, dtype=np.float64)[:, :2]
+    if pos.shape[0] != n_modes:
+        raise ValueError(
+            f"on_axis_field axis 0 ({n_modes}) must match "
+            f"aperture_positions_pupil_m rows ({pos.shape[0]})."
+        )
+    on_axis_norm = float(np.linalg.norm(on_axis))
+    if on_axis_norm <= 0.0:
+        return on_axis[np.newaxis, ...]
+
+    # Reference per-mode field magnitude from mean power across trailing axes.
+    if on_axis.ndim == 1:
+        amp = np.abs(on_axis)
+    else:
+        amp = np.sqrt(np.mean(np.abs(on_axis) ** 2, axis=tuple(range(1, on_axis.ndim))))
+    amp_norm = float(np.linalg.norm(amp))
+    if amp_norm <= 0.0:
+        return on_axis[np.newaxis, ...]
+    e0 = amp / amp_norm
+
+    theta_rad = float(stellar_diameter_rad)
+    if theta_rad <= 0.0:
+        # Unresolved point source: spend zero extra bright-port dimensions on a
+        # fictitious disk.
+        return on_axis[np.newaxis, ...]
+    if subaperture_shape == "sector":
+        from nullsim.physics.pupil_geometry import (
+            keck_sector_angular_coupling_amplitude,
+            keck_sector_smf_geometry,
+        )
+
+        if sector_bisector_angles_rad is not None:
+            bisectors = np.asarray(sector_bisector_angles_rad, dtype=np.float64)
+        else:
+            base_bis = np.asarray(
+                keck_sector_smf_geometry().bisector_angles_rad, dtype=np.float64
+            )
+            bisectors = base_bis[np.arange(n_modes) % base_bis.size]
+        unique_bis, inv_idx = np.unique(bisectors, return_inverse=True)
+        diff = pos[:, np.newaxis, :] - pos[np.newaxis, :, :]
+        max_baseline = float(np.max(np.hypot(diff[:, :, 0], diff[:, :, 1])))
+        x_max = math.pi * max_baseline * theta_rad / float(wavelength_m)
+        n_r_q = max(4, int(math.ceil(1.5 * x_max / math.pi)) + 4)
+        n_pa_q = max(12, 2 * int(math.ceil(2.5 * x_max)) + 12)
+        gl_x, gl_w = np.polynomial.legendre.leggauss(n_r_q)
+        u_nodes = 0.5 * (gl_x + 1.0)
+        u_weights = 0.5 * gl_w
+        pa_q = np.linspace(0.0, _TWO_PI, n_pa_q, endpoint=False)
+        sin_pa = np.sin(pa_q)
+        cos_pa = np.cos(pa_q)
+        c_disk = np.zeros((n_modes, n_modes), dtype=np.complex128)
+        r_star = 0.5 * theta_rad
+        for u_val, w_r in zip(u_nodes, u_weights, strict=True):
+            rad = r_star * float(np.sqrt(max(float(u_val), 0.0)))
+            sec_u = np.asarray(
+                keck_sector_angular_coupling_amplitude(
+                    rad,
+                    float(wavelength_m),
+                    position_angle_rad=pa_q[:, np.newaxis],
+                    bisector_angle_rad=unique_bis[np.newaxis, :],
+                    return_complex=True,
+                    design_wavelength_m=sector_design_wavelength_m,
+                ),
+                dtype=np.complex128,
+            )[:, inv_idx]
+            opd = rad * (np.outer(sin_pa, pos[:, 0]) + np.outer(cos_pa, pos[:, 1]))
+            f_pa = amp[np.newaxis, :] * sec_u * np.exp(1j * _TWO_PI * opd / float(wavelength_m))
+            c_disk += (float(w_r) / float(n_pa_q)) * (f_pa.T @ f_pa.conj())
+        proj = np.eye(n_modes, dtype=np.complex128) - np.outer(e0, e0.conj())
+        c_perp = proj @ c_disk @ proj
+        c_perp = 0.5 * (c_perp + c_perp.conj().T)
+    else:
+        diff = pos[:, np.newaxis, :] - pos[np.newaxis, :, :]
+        baselines = np.hypot(diff[:, :, 0], diff[:, :, 1])
+        x = math.pi * baselines * theta_rad / float(wavelength_m)
+        vis = np.ones_like(x)
+        nz = x > 1.0e-12
+        vis[nz] = 2.0 * j1(x[nz]) / x[nz]
+        c_disk = (amp[:, np.newaxis] * vis) * amp[np.newaxis, :]
+        proj = np.eye(n_modes, dtype=np.float64) - np.outer(e0, e0)
+        c_perp = proj @ c_disk @ proj
+        c_perp = 0.5 * (c_perp + c_perp.T)
+    evals, evecs = np.linalg.eigh(c_perp)
+    order = np.argsort(evals)[::-1]
+
+    rows = [on_axis]
+    weight_shape: tuple[int, ...] = (n_modes,) + (1,) * (on_axis.ndim - 1)
+    safe_amp = np.where(amp > 1.0e-15, amp, 1.0)
+    for idx in order:
+        if len(rows) >= k:
+            break
+        if float(evals[idx]) <= 1.0e-15 * float(max(evals[order[0]], 1.0)):
+            break
+        vec = evecs[:, idx]
+        # Spatial weight multiplying on_axis preserves static fiber phase dispersion
+        # and produces magnitude |vec| at design wavelength even for unequal amps.
+        w = np.where(amp > 1.0e-15, vec / safe_amp, 0.0)
+        row = w.reshape(weight_shape) * on_axis
+        norm = float(np.linalg.norm(row))
+        if norm <= 0.0:
+            continue
+        rows.append(row * (on_axis_norm / norm))
+    return np.stack(rows, axis=0)
+
+
 def _uses_disk_samples(params: ChipOptimizationParams) -> bool:
     return (
         params.disk_weight > 0.0
@@ -1532,18 +1728,29 @@ def _uses_disk_samples(params: ChipOptimizationParams) -> bool:
     )
 
 
-def _delay_line_diagnostic_payload(state: SimulationState) -> dict[str, Any] | None:
-    """Return the newest geometric-delay diagnostic payload, if present."""
+def _delay_line_diagnostic_payloads(state: SimulationState) -> list[dict[str, Any]]:
+    """Return all geometric-delay diagnostic payloads in pipeline order."""
 
-    for name, payload in reversed(state.throughput.components.items()):
+    payloads: list[dict[str, Any]] = []
+    for name, payload in state.throughput.components.items():
         if not name.startswith("delay_line_loss"):
             continue
         if not isinstance(payload, dict):
             continue
         per_aperture = payload.get("per_aperture")
-        if isinstance(per_aperture, dict):
-            return per_aperture
-    return None
+        if not isinstance(per_aperture, dict):
+            continue
+        if payload.get("field_applied_loss") is False:
+            continue
+        payloads.append(per_aperture)
+    return payloads
+
+
+def _delay_line_diagnostic_payload(state: SimulationState) -> dict[str, Any] | None:
+    """Return the newest geometric-delay diagnostic payload, if present."""
+
+    payloads = _delay_line_diagnostic_payloads(state)
+    return payloads[-1] if payloads else None
 
 
 def _delay_state_azimuths_deg(n_azimuths: int) -> tuple[float, ...]:
@@ -1562,14 +1769,8 @@ def _fixed_loss_tuple(raw: Any) -> tuple[float | None, ...] | None:
 
 
 @dataclass(frozen=True)
-class _DelayStateReplay:
-    n_azimuths: int
-    n_modes: int
-    n_wavelengths: int
-    wavelength_grid_um: tuple[float, ...]
-    aperture_positions_enu_m: NDArray[np.float64]
+class _DelayStageReplay:
     fiber_lengths_m: NDArray[np.float64]
-    modes_per_aperture: int
     phase_index_ref: float
     group_index_ref: float
     dispersion_ps_nm_km: float
@@ -1582,11 +1783,24 @@ class _DelayStateReplay:
     fixed_loss_mode: str
 
 
+@dataclass(frozen=True)
+class _DelayStateReplay:
+    n_azimuths: int
+    n_modes: int
+    n_wavelengths: int
+    wavelength_grid_um: tuple[float, ...]
+    aperture_positions_enu_m: NDArray[np.float64]
+    aperture_indices: NDArray[np.intp]
+    stages: tuple[_DelayStageReplay, ...]
+    deployed_design_phase_rad: NDArray[np.float64]
+    current_azimuth_deg: float
+
+
 def _delay_state_transport_scale(
     *,
     aperture_positions_enu_m: NDArray[np.float64],
     fiber_lengths_m: NDArray[np.float64],
-    modes_per_aperture: int,
+    aperture_indices: NDArray[np.intp],
     wavelength_grid_um: tuple[float, ...],
     phase_index_ref: float,
     group_index_ref: float,
@@ -1630,8 +1844,8 @@ def _delay_state_transport_scale(
         fixed_loss_db=fixed_loss_db,
         fixed_loss_mode=fixed_loss_mode,
     )
-    per_mode_amp = np.sqrt(np.repeat(transmission, modes_per_aperture))
-    per_mode_phase = np.repeat(phase, modes_per_aperture, axis=0)
+    per_mode_amp = np.sqrt(transmission[aperture_indices])
+    per_mode_phase = phase[aperture_indices, :]
     return (
         per_mode_amp[:, np.newaxis]
         * np.exp(1j * per_mode_phase)
@@ -1644,6 +1858,7 @@ def _delay_state_replay_from_state(
     field_shape: tuple[int, int, int],
     params: ChipOptimizationParams,
     wavelength_grid_um: tuple[float, ...],
+    full_wavelength_grid_um: tuple[float, ...] | None = None,
 ) -> _DelayStateReplay | None:
     n_azimuths = int(params.delay_state_n_azimuths)
     if n_azimuths <= 0:
@@ -1660,13 +1875,15 @@ def _delay_state_replay_from_state(
             "match the field wavelength axis."
         )
 
-    delay_diag = _delay_line_diagnostic_payload(state)
-    if delay_diag is None:
+    delay_diags = _delay_line_diagnostic_payloads(state)
+    if not delay_diags:
         raise ValueError(
             "chip_optimization delay_state_n_azimuths > 0 requires an "
             "upstream delay_lines.geometric diagnostic component."
         )
-    if delay_diag.get("per_mode_field_amplitude_applied") is False:
+    if any(
+        diag.get("per_mode_field_amplitude_applied") is False for diag in delay_diags
+    ):
         raise ValueError(
             "chip_optimization delay-state replay requires delay_lines.geometric "
             "to apply per-mode field amplitudes; aggregate-smearing diagnostics "
@@ -1686,61 +1903,123 @@ def _delay_state_replay_from_state(
             "geometry.aperture_positions_enu_m with shape (n_apertures, 3)."
         )
     n_apertures = aperture_positions_enu_m.shape[0]
-    if field_shape[0] % n_apertures != 0:
-        raise ValueError(
-            "chip_optimization delay-state replay requires n_modes to be an "
-            "integer multiple of the physical aperture count."
-        )
-    modes_per_aperture = field_shape[0] // n_apertures
-
-    fiber_lengths_m = np.asarray(
-        delay_diag.get("fiber_lengths_m", ()),
-        dtype=np.float64,
+    aperture_indices = _aperture_indices_for_chip_modes(
+        state, field_shape[0], n_apertures
     )
-    if fiber_lengths_m.shape != (n_apertures,):
+    if aperture_indices is None:
         raise ValueError(
-            "chip_optimization delay-state replay requires delay_line_loss "
-            f"fiber_lengths_m shape ({n_apertures},); got {fiber_lengths_m.shape}."
+            "chip_optimization delay-state replay requires n_modes to map "
+            "cleanly to physical apertures."
         )
 
-    phase_index_ref = float(
-        delay_diag.get("phase_index_ref", delay_diag.get("n_eff", 1.4682))
+    stages: list[_DelayStageReplay] = []
+    for delay_diag in delay_diags:
+        fiber_lengths_m = np.asarray(
+            delay_diag.get("fiber_lengths_m", ()),
+            dtype=np.float64,
+        )
+        if fiber_lengths_m.shape != (n_apertures,):
+            raise ValueError(
+                "chip_optimization delay-state replay requires delay_line_loss "
+                f"fiber_lengths_m shape ({n_apertures},); got {fiber_lengths_m.shape}."
+            )
+        phase_index_ref = float(
+            delay_diag.get("phase_index_ref", delay_diag.get("n_eff", 1.4682))
+        )
+        group_index_ref = float(delay_diag.get("group_index_ref", phase_index_ref))
+        stages.append(
+            _DelayStageReplay(
+                fiber_lengths_m=fiber_lengths_m,
+                phase_index_ref=phase_index_ref,
+                group_index_ref=group_index_ref,
+                dispersion_ps_nm_km=float(delay_diag.get("dispersion_ps_nm_km", 0.0)),
+                chromatic_control=str(delay_diag.get("chromatic_control", "none")),
+                reference_wavelength_um=float(
+                    delay_diag.get(
+                        "reference_wavelength_um", np.median(wavelength_grid_um)
+                    )
+                ),
+                attenuation_db_per_m=float(
+                    delay_diag.get("attenuation_db_per_m", 0.0)
+                ),
+                altitude_deg=float(
+                    delay_diag.get(
+                        "altitude_deg",
+                        90.0
+                        if state.scene.altitude_deg is None
+                        else state.scene.altitude_deg,
+                    )
+                ),
+                current_azimuth_deg=float(
+                    delay_diag.get(
+                        "azimuth_deg",
+                        0.0
+                        if state.scene.azimuth_deg is None
+                        else state.scene.azimuth_deg,
+                    )
+                ),
+                fixed_loss_db=_fixed_loss_tuple(
+                    delay_diag.get("fixed_delay_line_loss_db_per_telescope")
+                ),
+                fixed_loss_mode=str(
+                    delay_diag.get("fixed_delay_line_loss_mode", "replace_delay")
+                ),
+            )
+        )
+
+    # Reference replayed chromatic delay phase to the deployed pointing's
+    # full-detector-grid design-bin phase when per-arm input phase trim will
+    # run (dual-pol "auto" or explicit "design_bin"); keep absolute phase for
+    # single-pol / explicit "shared" deployments.
+    apply_design_bin_trim = _delay_state_uses_design_bin_trim(
+        params, int(field_shape[2])
     )
-    group_index_ref = float(delay_diag.get("group_index_ref", phase_index_ref))
+    deployed_design_phase = np.zeros(field_shape[0], dtype=np.float64)
+    if apply_design_bin_trim:
+        ref_grid = (
+            full_wavelength_grid_um
+            if full_wavelength_grid_um
+            else (
+                state.field.wavelength_grid_um
+                or state.throughput.wavelength_grid_um
+                or wavelength_grid_um
+            )
+        )
+        ref_grid_arr = np.asarray(ref_grid, dtype=np.float64)
+        ref_wl_um = float(
+            ref_grid_arr[int(np.argmin(np.abs(ref_grid_arr - float(params.wl_design_um))))]
+        )
+        for stage_spec in stages:
+            if stage_spec.chromatic_control == "none":
+                continue
+            stage_scale_curr = _delay_state_transport_scale(
+                aperture_positions_enu_m=aperture_positions_enu_m,
+                fiber_lengths_m=stage_spec.fiber_lengths_m,
+                aperture_indices=aperture_indices,
+                wavelength_grid_um=(ref_wl_um,),
+                phase_index_ref=stage_spec.phase_index_ref,
+                group_index_ref=stage_spec.group_index_ref,
+                dispersion_ps_nm_km=stage_spec.dispersion_ps_nm_km,
+                chromatic_control=stage_spec.chromatic_control,
+                reference_wavelength_um=stage_spec.reference_wavelength_um,
+                attenuation_db_per_m=stage_spec.attenuation_db_per_m,
+                altitude_deg=stage_spec.altitude_deg,
+                azimuth_deg=stage_spec.current_azimuth_deg,
+                fixed_loss_db=stage_spec.fixed_loss_db,
+                fixed_loss_mode=stage_spec.fixed_loss_mode,
+            )
+            deployed_design_phase += np.angle(stage_scale_curr[:, 0])
+
     return _DelayStateReplay(
         n_azimuths=n_azimuths,
         n_modes=field_shape[0],
         n_wavelengths=field_shape[1],
         wavelength_grid_um=wavelength_grid_um,
         aperture_positions_enu_m=aperture_positions_enu_m,
-        fiber_lengths_m=fiber_lengths_m,
-        modes_per_aperture=modes_per_aperture,
-        phase_index_ref=phase_index_ref,
-        group_index_ref=group_index_ref,
-        dispersion_ps_nm_km=float(delay_diag.get("dispersion_ps_nm_km", 0.0)),
-        chromatic_control=str(delay_diag.get("chromatic_control", "none")),
-        reference_wavelength_um=float(
-            delay_diag.get("reference_wavelength_um", np.median(wavelength_grid_um))
-        ),
-        attenuation_db_per_m=float(delay_diag.get("attenuation_db_per_m", 0.0)),
-        altitude_deg=float(
-            delay_diag.get(
-                "altitude_deg",
-                90.0 if state.scene.altitude_deg is None else state.scene.altitude_deg,
-            )
-        ),
-        current_azimuth_deg=float(
-            delay_diag.get(
-                "azimuth_deg",
-                0.0 if state.scene.azimuth_deg is None else state.scene.azimuth_deg,
-            )
-        ),
-        fixed_loss_db=_fixed_loss_tuple(
-            delay_diag.get("fixed_delay_line_loss_db_per_telescope")
-        ),
-        fixed_loss_mode=str(
-            delay_diag.get("fixed_delay_line_loss_mode", "replace_delay")
-        ),
+        aperture_indices=aperture_indices,
+        stages=tuple(stages),
+        deployed_design_phase_rad=deployed_design_phase,
+        current_azimuth_deg=stages[-1].current_azimuth_deg,
     )
 
 
@@ -1748,22 +2027,27 @@ def _delay_state_transport_scale_from_replay(
     replay: _DelayStateReplay,
     azimuth_deg: float,
 ) -> NDArray[np.complex128]:
-    return _delay_state_transport_scale(
-        aperture_positions_enu_m=replay.aperture_positions_enu_m,
-        fiber_lengths_m=replay.fiber_lengths_m,
-        modes_per_aperture=replay.modes_per_aperture,
-        wavelength_grid_um=replay.wavelength_grid_um,
-        phase_index_ref=replay.phase_index_ref,
-        group_index_ref=replay.group_index_ref,
-        dispersion_ps_nm_km=replay.dispersion_ps_nm_km,
-        chromatic_control=replay.chromatic_control,
-        reference_wavelength_um=replay.reference_wavelength_um,
-        attenuation_db_per_m=replay.attenuation_db_per_m,
-        altitude_deg=replay.altitude_deg,
-        azimuth_deg=azimuth_deg,
-        fixed_loss_db=replay.fixed_loss_db,
-        fixed_loss_mode=replay.fixed_loss_mode,
-    )
+    total = np.ones((replay.n_modes, replay.n_wavelengths), dtype=np.complex128)
+    for stage_spec in replay.stages:
+        total *= _delay_state_transport_scale(
+            aperture_positions_enu_m=replay.aperture_positions_enu_m,
+            fiber_lengths_m=stage_spec.fiber_lengths_m,
+            aperture_indices=replay.aperture_indices,
+            wavelength_grid_um=replay.wavelength_grid_um,
+            phase_index_ref=stage_spec.phase_index_ref,
+            group_index_ref=stage_spec.group_index_ref,
+            dispersion_ps_nm_km=stage_spec.dispersion_ps_nm_km,
+            chromatic_control=stage_spec.chromatic_control,
+            reference_wavelength_um=stage_spec.reference_wavelength_um,
+            attenuation_db_per_m=stage_spec.attenuation_db_per_m,
+            altitude_deg=stage_spec.altitude_deg,
+            azimuth_deg=azimuth_deg,
+            fixed_loss_db=stage_spec.fixed_loss_db,
+            fixed_loss_mode=stage_spec.fixed_loss_mode,
+        )
+    if np.any(replay.deployed_design_phase_rad):
+        total *= np.exp(-1j * replay.deployed_design_phase_rad)[:, np.newaxis]
+    return total
 
 
 def _delay_state_transport_scales_from_state(
@@ -1772,6 +2056,7 @@ def _delay_state_transport_scales_from_state(
     field_shape: tuple[int, int, int],
     params: ChipOptimizationParams,
     wavelength_grid_um: tuple[float, ...],
+    full_wavelength_grid_um: tuple[float, ...] | None = None,
 ) -> NDArray[np.complex128] | None:
     """Return absolute delay-line transport scales at optimizer delay states."""
 
@@ -1780,6 +2065,7 @@ def _delay_state_transport_scales_from_state(
         field_shape=field_shape,
         params=params,
         wavelength_grid_um=wavelength_grid_um,
+        full_wavelength_grid_um=full_wavelength_grid_um,
     )
     if replay is None:
         return None
@@ -1801,6 +2087,7 @@ def _delay_state_current_transport_scale_from_state(
     field_shape: tuple[int, int, int],
     params: ChipOptimizationParams,
     wavelength_grid_um: tuple[float, ...],
+    full_wavelength_grid_um: tuple[float, ...] | None = None,
 ) -> NDArray[np.complex128] | None:
     """Return the current pointing's delay-line transport scale."""
 
@@ -1809,6 +2096,7 @@ def _delay_state_current_transport_scale_from_state(
         field_shape=field_shape,
         params=params,
         wavelength_grid_um=wavelength_grid_um,
+        full_wavelength_grid_um=full_wavelength_grid_um,
     )
     if replay is None:
         return None
@@ -1897,6 +2185,9 @@ def _throughput_penalty_fields(
     )
     planet_fields_per_wl: list[NDArray[np.complex128]] = []
     positions = np.asarray(aperture_positions_pupil_m, dtype=np.float64)
+    subaperture_shape = subaperture_shape_from_state(state)
+    sector_bisectors = sector_bisector_angles_from_state(state, params.n_modes)
+    sector_design_wl_m = sector_coupling_design_wavelength_m(state)
     for wavelength_index, wl_um in enumerate(wavelength_grid_um):
         rows = []
         wl_m = float(wl_um) * 1.0e-6
@@ -1911,6 +2202,9 @@ def _throughput_penalty_fields(
                         wl_m,
                         float(sep_rad),
                         float(pa),
+                        subaperture_shape=subaperture_shape,
+                        sector_bisector_angles_rad=sector_bisectors,
+                        sector_design_wavelength_m=sector_design_wl_m,
                     )
                 )
         rows_array = np.stack(rows, axis=0)
@@ -1936,6 +2230,7 @@ def _delay_state_fields_from_state(
     field_array: NDArray[np.complex128],
     params: ChipOptimizationParams,
     wavelength_grid_um: tuple[float, ...],
+    full_wavelength_grid_um: tuple[float, ...] | None = None,
 ) -> NDArray[np.complex128] | None:
     """Replay geometric-delay transport at representative azimuth states.
 
@@ -1943,9 +2238,7 @@ def _delay_state_fields_from_state(
     intentionally strips upstream phases but keeps the current pointing's
     delay-line attenuation in the per-mode magnitudes. Reconstruct the nominal
     pre-delay amplitude by removing only that attenuation, then apply the
-    absolute delay-line complex scale at each sampled azimuth. Dividing by the
-    current complex phase would train the mesh on phase ratios relative to the
-    current pointing rather than the physical fields the deployed chip sees.
+    delay-line complex scale at each sampled azimuth.
     """
 
     n_azimuths = int(params.delay_state_n_azimuths)
@@ -1958,6 +2251,7 @@ def _delay_state_fields_from_state(
         field_shape=tuple(int(value) for value in field.shape),
         params=params,
         wavelength_grid_um=wavelength_grid_um,
+        full_wavelength_grid_um=full_wavelength_grid_um,
     )
     if replay is None:
         return None
@@ -1995,13 +2289,110 @@ def _normalization_field_array(
     return delay_state_fields / math.sqrt(float(n_states))
 
 
+def _delay_state_uses_design_bin_trim(
+    params: ChipOptimizationParams,
+    n_pol: int,
+) -> bool:
+    """Return True when the optimizer trims input phase at ``wl_design_um``."""
+
+    return params.delay_state_phase_reference_mode == "design_bin" or (
+        params.delay_state_phase_reference_mode == "auto" and int(n_pol) == 2
+    )
+
+
+def _state_n_pol(state: SimulationState | None) -> int:
+    if state is not None and state.field.amplitudes is not None:
+        arr = np.asarray(state.field.amplitudes)
+        if arr.ndim >= 3:
+            return int(arr.shape[2])
+    return 1
+
+
+def _static_field_phase_flags(
+    state: SimulationState | None,
+    n_modes: int,
+    wl_design_um: float,
+) -> tuple[bool, bool]:
+    """Return ``(has_design_bin_diff_phase, has_any_wl_diff_phase)`` for static factors."""
+
+    if state is None or state.field.amplitudes is None:
+        return False, False
+    arr = np.asarray(state.field.amplitudes)
+    if arr.ndim != 3 or arr.shape[0] != int(n_modes):
+        return False, False
+    n_wl = int(arr.shape[1])
+    factors, _ = chip_static_field_factors(
+        state,
+        n_arms=int(arr.shape[2]),
+        n_wl=n_wl,
+        n_chip_modes=int(n_modes),
+        design_index=None,
+    )
+    if factors is None:
+        return False, False
+    mags = np.abs(factors)
+    unit = np.where(
+        mags > 0.0, factors / np.where(mags > 0.0, mags, 1.0), 1.0 + 0.0j
+    )
+    has_any = not bool(np.allclose(unit, unit[:, :, 0:1], rtol=0.0, atol=1.0e-12))
+    if not has_any:
+        return False, False
+    ref_grid = state.field.wavelength_grid_um or state.throughput.wavelength_grid_um
+    if ref_grid and len(ref_grid) == n_wl:
+        ref_arr = np.asarray(ref_grid, dtype=np.float64)
+        design_idx = int(np.argmin(np.abs(ref_arr - float(wl_design_um))))
+    else:
+        design_idx = n_wl // 2
+    u_des = unit[:, design_idx, :]
+    has_design = not bool(np.allclose(u_des, u_des[:, 0:1], rtol=0.0, atol=1.0e-12))
+    return has_design, has_any
+
+
 def _delay_state_metadata(
     params: ChipOptimizationParams,
     delay_state_fields: NDArray[np.complex128] | None,
+    *,
+    state: SimulationState | None = None,
 ) -> dict[str, Any]:
     metadata: dict[str, Any] = {
         "delay_state_n_azimuths": int(params.delay_state_n_azimuths),
     }
+    n_pol = (
+        int(delay_state_fields.shape[3])
+        if (delay_state_fields is not None and delay_state_fields.ndim >= 4)
+        else _state_n_pol(state)
+    )
+    apply_trim = _delay_state_uses_design_bin_trim(params, n_pol)
+    has_chromatic_delay = (
+        delay_state_fields is not None
+        and (
+            any(
+                str(diag.get("chromatic_control", "none")) != "none"
+                for diag in _delay_line_diagnostic_payloads(state)
+            )
+            if state is not None
+            else True
+        )
+    )
+    has_static_design_phase, has_static_any_phase = _static_field_phase_flags(
+        state, int(params.n_modes), float(params.wl_design_um)
+    )
+    metadata["delay_state_phase_reference_mode_used"] = (
+        "design_bin" if apply_trim else "absolute"
+    )
+    metadata["delay_state_has_design_bin_phase"] = bool(
+        has_chromatic_delay or has_static_design_phase
+    )
+    metadata["delay_state_has_chromatic_phase"] = bool(
+        has_chromatic_delay or has_static_any_phase
+    )
+    if apply_trim and state is not None:
+        ref_grid = state.field.wavelength_grid_um or state.throughput.wavelength_grid_um
+        if ref_grid:
+            ref_arr = np.asarray(ref_grid, dtype=np.float64)
+            metadata["delay_state_phase_reference_wavelength_um"] = float(
+                ref_arr[int(np.argmin(np.abs(ref_arr - float(params.wl_design_um))))]
+            )
     if delay_state_fields is None:
         return metadata
     metadata["delay_state_objective"] = "uniform_azimuth_average"
@@ -2023,6 +2414,9 @@ def _optimizer_null_field_stack(
     sub_diameters_m: NDArray[np.floating] | None,
     stellar_radius_rad: float,
     delay_state_fields: NDArray[np.complex128] | None = None,
+    subaperture_shape: Literal["circle", "sector"] = "circle",
+    sector_bisector_angles_rad: NDArray[np.float64] | None = None,
+    sector_design_wavelength_m: float | None = None,
 ) -> NDArray[np.complex128]:
     """Return derivative and finite-disk stellar rows for det-mode nulling."""
 
@@ -2050,6 +2444,9 @@ def _optimizer_null_field_stack(
             wavelength_grid_um=wavelength_grid_um,
             sub_diameters_m=sub_diameters_m,
             stellar_radius_rad=stellar_radius_rad,
+            subaperture_shape=subaperture_shape,
+            sector_bisector_angles_rad=sector_bisector_angles_rad,
+            sector_design_wavelength_m=sector_design_wavelength_m,
         )
         * state_weight
         for source_field in source_fields
@@ -2065,17 +2462,37 @@ def _single_optimizer_null_field_stack(
     wavelength_grid_um: tuple[float, ...],
     sub_diameters_m: NDArray[np.floating] | None,
     stellar_radius_rad: float,
+    subaperture_shape: Literal["circle", "sector"] = "circle",
+    sector_bisector_angles_rad: NDArray[np.float64] | None = None,
+    sector_design_wavelength_m: float | None = None,
 ) -> NDArray[np.complex128]:
     active_disk_samples = _uses_disk_samples(params) and stellar_radius_rad > 0.0
-    if (params.kernel_order > 0 or active_disk_samples) and aperture_positions_pupil_m is None:
+    needs_positions = (
+        params.kernel_order > 0
+        or params.kernel_basis == "disk_eigenmodes"
+        or active_disk_samples
+    )
+    if needs_positions and aperture_positions_pupil_m is None:
         raise ValueError(
-            f"chip_optimization with kernel_order={params.kernel_order} "
-            "or disk samples requires "
+            f"chip_optimization with kernel_order={params.kernel_order}, "
+            f"kernel_basis={params.kernel_basis!r}, or disk samples requires "
             "state.geometry.aperture_positions_pupil_m to be populated by an "
             "upstream stage (e.g. ao.pyramid_wfs). Set kernel_order=0 to "
             "fall back to on-axis-only nulling and disable disk samples."
         )
-    if params.kernel_order == 0:
+    if params.kernel_basis == "disk_eigenmodes":
+        wl_ref_m = float(params.wl_design_um) * 1.0e-6
+        kernel_stack = _disk_eigenmode_field_stack(
+            on_axis_field,
+            np.asarray(aperture_positions_pupil_m, dtype=np.float64),
+            wavelength_m=wl_ref_m,
+            stellar_diameter_rad=2.0 * float(stellar_radius_rad),
+            n_eigenmodes=int(params.disk_eigenmode_count),
+            subaperture_shape=subaperture_shape,
+            sector_bisector_angles_rad=sector_bisector_angles_rad,
+            sector_design_wavelength_m=sector_design_wavelength_m,
+        )
+    elif params.kernel_order == 0:
         kernel_stack = np.asarray(on_axis_field, dtype=np.complex128)[np.newaxis, ...]
     else:
         kernel_stack = _kernel_null_field_stack(
@@ -2092,6 +2509,9 @@ def _single_optimizer_null_field_stack(
         n_rings=params.disk_n_rings,
         n_azimuths=params.disk_n_azimuths,
         disk_weight=params.disk_weight,
+        subaperture_shape=subaperture_shape,
+        sector_bisector_angles_rad=sector_bisector_angles_rad,
+        sector_design_wavelength_m=sector_design_wavelength_m,
     )
     if disk_stack.shape[0] == 0:
         return kernel_stack
@@ -2108,6 +2528,9 @@ def _stellar_disk_field_stack(
     n_rings: int,
     n_azimuths: int,
     disk_weight: float,
+    subaperture_shape: Literal["circle", "sector"] = "circle",
+    sector_bisector_angles_rad: NDArray[np.float64] | None = None,
+    sector_design_wavelength_m: float | None = None,
 ) -> NDArray[np.complex128]:
     """Return L2-equalized finite stellar-disk rows for det-mode nulling."""
 
@@ -2146,6 +2569,14 @@ def _stellar_disk_field_stack(
         return np.empty(empty_shape, dtype=np.complex128)
 
     weight_scale = math.sqrt(float(disk_weight))
+    sector_bisectors = None
+    if subaperture_shape == "sector":
+        from nullsim.physics.planet_throughput import _default_sector_bisectors
+        from nullsim.physics.pupil_geometry import keck_sector_angular_coupling_amplitude
+
+        sector_bisectors = _default_sector_bisectors(
+            positions.shape[0], sector_bisector_angles_rad,
+        )
     rows: list[NDArray[np.complex128]] = []
     for ring_index in range(int(n_rings)):
         radius_rad = stellar_radius_rad * (ring_index + 1) / int(n_rings)
@@ -2161,15 +2592,35 @@ def _stellar_disk_field_stack(
             odd = np.empty_like(on_axis, dtype=np.complex128)
             for wavelength_index, wavelength_um in enumerate(wavelength_grid_um):
                 wavelength_m = float(wavelength_um) * 1.0e-6
-                angular_amplitude = np.asarray(
-                    angular_coupling_amplitude(radius_rad, diameters, wavelength_m),
-                    dtype=np.float64,
-                )
                 opd_m = positions[:, 0] * alpha_rad + positions[:, 1] * beta_rad
                 phase = _TWO_PI * opd_m / wavelength_m
-                envelope = on_axis[:, wavelength_index, :] * angular_amplitude[:, np.newaxis]
-                even[:, wavelength_index, :] = envelope * np.cos(phase)[:, np.newaxis]
-                odd[:, wavelength_index, :] = envelope * np.sin(phase)[:, np.newaxis]
+                if subaperture_shape == "sector" and sector_bisectors is not None:
+                    sec_ang = np.asarray(
+                        keck_sector_angular_coupling_amplitude(
+                            radius_rad,
+                            wavelength_m,
+                            position_angle_rad=angle,
+                            bisector_angle_rad=sector_bisectors,
+                            return_complex=True,
+                            design_wavelength_m=sector_design_wavelength_m,
+                        ),
+                        dtype=np.complex128,
+                    )
+                    off_factor = sec_ang * np.exp(1j * phase)
+                    even[:, wavelength_index, :] = (
+                        on_axis[:, wavelength_index, :] * off_factor.real[:, np.newaxis]
+                    )
+                    odd[:, wavelength_index, :] = (
+                        on_axis[:, wavelength_index, :] * off_factor.imag[:, np.newaxis]
+                    )
+                else:
+                    angular_amplitude = np.asarray(
+                        angular_coupling_amplitude(radius_rad, diameters, wavelength_m),
+                        dtype=np.float64,
+                    )
+                    envelope = on_axis[:, wavelength_index, :] * angular_amplitude[:, np.newaxis]
+                    even[:, wavelength_index, :] = envelope * np.cos(phase)[:, np.newaxis]
+                    odd[:, wavelength_index, :] = envelope * np.sin(phase)[:, np.newaxis]
             for part in (even, odd):
                 norm = float(np.linalg.norm(part))
                 if norm > 0.0:
@@ -2379,11 +2830,14 @@ __all__ = [
     "_delay_state_current_transport_scale_from_state",
     "_delay_state_fields_from_state",
     "_delay_state_metadata",
+    "_delay_state_uses_design_bin_trim",
+    "_state_n_pol",
     "_delay_state_transport_scales_from_state",
     "_null_indices",
     "_optimizer_null_field_stack",
     "_phase_scale_factors_numpy",
     "_physical_mzi_chromaticity",
+    "_disk_eigenmode_field_stack",
     "_kernel_null_field_stack",
     "_loss_numpy",
     "_mode_diameters_m",

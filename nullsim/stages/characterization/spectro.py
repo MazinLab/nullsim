@@ -25,7 +25,12 @@ from nullsim.physics.clements import PhysicalMZIChromaticity
 from nullsim.physics.mkid import mkid_resolving_power
 from nullsim.physics.photometry import photon_rate_per_m2_per_bin
 from nullsim.physics.planet_throughput import planet_input_field
-from nullsim.physics.realized_null import bias_cross_variance, realized_null_depth_mc
+from nullsim.physics.pupil_geometry import keck_sector_angular_coupling_amplitude
+from nullsim.physics.realized_null import (
+    bias_cross_moments,
+    draw_correlated_opd_realizations,
+    realized_null_depth_mc,
+)
 from nullsim.physics.ruilier_cassaing import angular_coupling_factor
 from nullsim.physics.spectroscopy import (
     AWGSpectrum,
@@ -33,14 +38,25 @@ from nullsim.physics.spectroscopy import (
     max_spectral_resolution,
     per_bin_snr,
 )
+from nullsim.physics.systematic_bandwidth import (
+    SystematicBandwidthSplit,
+    equivalent_bandwidth_at_exposure_hz,
+    split_systematic_bandwidth_hz,
+)
 from nullsim.pipeline import BaseStage, SimulationState, register_stage
 from nullsim.stages._static_field import power_normalized_factors
 from nullsim.stages.background.nayra_sky import _diffuse_port_routing
+from nullsim.stages.sensitivity.detection_curve import (
+    _fiber_effective_bandwidths_from_chip,
+    _piston_dc_leakage_static_fraction,
+)
 from nullsim.stages._utils import (
     mode_origin_positions_m,
     project_aperture_positions_for_pointing,
-    torch_compile_env_enabled,
+    sector_bisector_angles_from_state,
+    sector_coupling_design_wavelength_m,
     unique_component_name,
+    torch_compile_env_enabled,
 )
 from nullsim.stages.chip_optimization import (
     PhysicalMZIChromaticityParams,
@@ -138,6 +154,7 @@ class SpectroCharacterization(BaseStage):
         disk_n_rings: int = PydanticField(default=3, ge=0)
         disk_n_azimuths: int = PydanticField(default=4, ge=0)
         disk_kernel_order: int = PydanticField(default=0, ge=0, le=4)
+        disk_weighting: Literal["equalized", "physical"] | None = None
         disk_integral_n_radial: int = PydanticField(default=21, ge=2)
         disk_integral_n_pa: int = PydanticField(default=16, ge=1)
         broadband_n_wavelengths: int = PydanticField(default=1, ge=1)
@@ -210,6 +227,12 @@ class SpectroCharacterization(BaseStage):
                     "supports exactly one spectro port; multi-port MKID "
                     "aggregation has not been defined yet."
                 )
+            if self.disk_weighting == "physical" and self.disk_kernel_order >= 2:
+                raise ValueError(
+                    "disk_weighting='physical' cannot be combined with "
+                    "disk_kernel_order >= 2; use disk_weighting='equalized' "
+                    "for Taylor derivative constraints."
+                )
             return self
 
     def apply(self, state: SimulationState) -> SimulationState:
@@ -231,6 +254,11 @@ class SpectroCharacterization(BaseStage):
         sub_diameters_m = _payload_array(
             sensitivity, "sub_diameters_m", params.n_modes, dtype=np.float64,
         )
+        subaperture_shape = _resolve_subaperture_shape(state, sensitivity)
+        sector_bisector_angles_rad = sector_bisector_angles_from_state(
+            state, params.n_modes,
+        )
+        sector_design_wavelength_m = sector_coupling_design_wavelength_m(state)
         base_amplitudes = np.sqrt(coupling_per_sub * sub_areas_m2)
 
         wavelengths_m = _resolve_wavelengths_m(state, sensitivity)
@@ -245,7 +273,9 @@ class SpectroCharacterization(BaseStage):
             center_wavelength_m=wl_design_m,
         )
         design_index = int(np.argmin(np.abs(wavelengths_m - wl_design_m)))
-        arms = _static_arm_factors(sensitivity, base_amplitudes, wavelengths_m.size)
+        arms = _static_arm_factors(
+            sensitivity, base_amplitudes, wavelengths_m.size, state=state,
+        )
 
         separation_rad = _require_scene_float(
             state.scene.planet_separation_mas,
@@ -265,6 +295,9 @@ class SpectroCharacterization(BaseStage):
             wavelength_m=wl_design_m,
             separation_rad=separation_rad,
             position_angle_rad=position_angle_rad,
+            subaperture_shape=subaperture_shape,
+            sector_bisector_angles_rad=sector_bisector_angles_rad,
+            sector_design_wavelength_m=sector_design_wavelength_m,
         )
         planet_field = _with_static_factor(planet_field, arms, design_index)
 
@@ -285,35 +318,15 @@ class SpectroCharacterization(BaseStage):
         aperture_weight_sum = float(np.sum(aperture_weight))
         if aperture_weight_sum <= 0.0:
             raise ValueError("characterization.spectro aperture weights sum to zero.")
-        planet_weight_per_wl = np.asarray(
-            [
-                float(
-                    np.sum(
-                        aperture_weight
-                        * np.asarray(
-                            angular_coupling_factor(
-                                separation_rad,
-                                sub_diameters_m,
-                                float(wavelength_m),
-                            ),
-                            dtype=np.float64,
-                        )
-                    )
-                    / aperture_weight_sum
-                )
-                for wavelength_m in broadband_wavelengths_m
-            ],
-            dtype=np.float64,
-        )
-        optimization_planet_weights = (
-            optimization_stellar_weights * planet_weight_per_wl
-        )
 
         stellar_radius_rad = 0.0
         if state.scene.star_angular_diameter_mas is not None:
             stellar_radius_rad = (
                 float(state.scene.star_angular_diameter_mas) * _RAD_PER_MAS / 2.0
             )
+        disk_weighting = _resolved_disk_weighting(
+            params.disk_weighting, params.disk_kernel_order
+        )
         stellar_stack = disk_sample_stellar_stack(
             positions_m=positions_m,
             base_amplitudes=base_amplitudes,
@@ -323,6 +336,10 @@ class SpectroCharacterization(BaseStage):
             n_rings=params.disk_n_rings,
             n_azimuths=params.disk_n_azimuths,
             kernel_order=params.disk_kernel_order,
+            disk_weighting=disk_weighting,
+            subaperture_shape=subaperture_shape,
+            sector_bisector_angles_rad=sector_bisector_angles_rad,
+            sector_design_wavelength_m=sector_design_wavelength_m,
         )
         stellar_stack = _with_static_factor(stellar_stack, arms, design_index)
         selection_stellar_fields_per_wl = [
@@ -336,6 +353,10 @@ class SpectroCharacterization(BaseStage):
                     n_rings=params.disk_n_rings,
                     n_azimuths=params.disk_n_azimuths,
                     kernel_order=params.disk_kernel_order,
+                    disk_weighting=disk_weighting,
+                    subaperture_shape=subaperture_shape,
+                    sector_bisector_angles_rad=sector_bisector_angles_rad,
+                    sector_design_wavelength_m=sector_design_wavelength_m,
                 ),
                 arms,
                 wl_index,
@@ -352,29 +373,23 @@ class SpectroCharacterization(BaseStage):
                     wavelength_m=float(wavelength_m),
                     separation_rad=separation_rad,
                     position_angle_rad=position_angle_rad,
+                    subaperture_shape=subaperture_shape,
+                    sector_bisector_angles_rad=sector_bisector_angles_rad,
+                    sector_design_wavelength_m=sector_design_wavelength_m,
                 ),
                 arms,
                 wl_index,
             )
             for wl_index, wavelength_m in enumerate(wavelengths_m)
         ]
+        # Weight each wavelength's normalized optimizer planet throughput by
+        # the post-transport planet-to-star input power ratio so unequal mode
+        # transport cancels the optimizer's transported-field normalization
+        # and matches _band_evaluated_spectro_metrics's planet_signal_rate_hz.
         selection_planet_weight_per_wl = np.asarray(
             [
-                float(
-                    np.sum(
-                        aperture_weight
-                        * np.asarray(
-                            angular_coupling_factor(
-                                separation_rad,
-                                sub_diameters_m,
-                                float(wavelength_m),
-                            ),
-                            dtype=np.float64,
-                        )
-                    )
-                    / aperture_weight_sum
-                )
-                for wavelength_m in wavelengths_m
+                float(np.sum(np.abs(field) ** 2)) / aperture_weight_sum
+                for field in selection_planet_fields_per_wl
             ],
             dtype=np.float64,
         )
@@ -406,6 +421,10 @@ class SpectroCharacterization(BaseStage):
                         n_rings=params.disk_n_rings,
                         n_azimuths=params.disk_n_azimuths,
                         kernel_order=params.disk_kernel_order,
+                        disk_weighting=disk_weighting,
+                        subaperture_shape=subaperture_shape,
+                        sector_bisector_angles_rad=sector_bisector_angles_rad,
+                        sector_design_wavelength_m=sector_design_wavelength_m,
                     ),
                     arms,
                     int(wl_index),
@@ -424,6 +443,9 @@ class SpectroCharacterization(BaseStage):
                         wavelength_m=float(wavelength_m),
                         separation_rad=separation_rad,
                         position_angle_rad=position_angle_rad,
+                        subaperture_shape=subaperture_shape,
+                        sector_bisector_angles_rad=sector_bisector_angles_rad,
+                        sector_design_wavelength_m=sector_design_wavelength_m,
                     ),
                     arms,
                     int(wl_index),
@@ -432,6 +454,16 @@ class SpectroCharacterization(BaseStage):
                     broadband_indices, broadband_wavelengths_m, strict=True,
                 )
             ]
+            planet_weight_per_wl = np.asarray(
+                [
+                    float(np.sum(np.abs(field) ** 2)) / aperture_weight_sum
+                    for field in planet_fields_per_wl
+                ],
+                dtype=np.float64,
+            )
+            optimization_planet_weights = (
+                optimization_stellar_weights * planet_weight_per_wl
+            )
             broadband_kwargs = {
                 "wavelengths_m": broadband_wavelengths_m,
                 "stellar_fields_per_wl": stellar_fields_per_wl,
@@ -493,6 +525,11 @@ class SpectroCharacterization(BaseStage):
             enforce_null_constraint=params.enforce_null_constraint,
             deployment_wavelengths_m=wavelengths_m,
             chromaticity=_physical_mzi_chromaticity(params),
+            stellar_reference_power=(
+                float(np.sum(base_amplitudes ** 2))
+                if disk_weighting == "physical"
+                else None
+            ),
             **selection_kwargs,
             **broadband_kwargs,
         )
@@ -509,114 +546,206 @@ class SpectroCharacterization(BaseStage):
             "scene.planet_contrast",
         )
         stellar_radius_mas = float(state.scene.star_angular_diameter_mas or 0.0) / 2.0
-        piston_opd_covariance_m2 = _mc_piston_opd_covariance_m2(sensitivity, params.n_modes)
 
-        def evaluate(u_eval: NDArray[np.complex128]) -> dict[str, Any]:
-            """Leak metrics of one chip arm. The evaluators rebuild fields from
-            base_amplitudes, so the arm's static factors come folded into
-            ``u_eval``."""
-
-            if params.broadband_n_wavelengths > 1:
-                disk_leak, disk_leak_per_wl = spectro_disk_leak_from_stack(
-                    u_stack=u_eval[:, :, broadband_indices],
-                    positions_m=positions_m,
-                    base_amplitudes=base_amplitudes,
-                    spectro_port_indices=spectro_idx,
-                    wavelengths_m=broadband_wavelengths_m,
-                    sub_diameters_m=sub_diameters_m,
-                    stellar_radius_mas=stellar_radius_mas,
-                    n_radial=params.disk_integral_n_radial,
-                    n_pa=params.disk_integral_n_pa,
-                )
-            else:
-                disk_leak = spectro_disk_leak(
-                    unitary=u_eval[:, :, design_index],
-                    positions_m=positions_m,
-                    base_amplitudes=base_amplitudes,
-                    spectro_port_indices=spectro_idx,
-                    wavelength_m=wl_design_m,
-                    sub_diameters_m=sub_diameters_m,
-                    stellar_radius_mas=stellar_radius_mas,
-                    n_radial=params.disk_integral_n_radial,
-                    n_pa=params.disk_integral_n_pa,
-                )
-                disk_leak_per_wl = np.array([disk_leak], dtype=np.float64)
-            band_disk_leak, band_disk_leak_per_wl = spectro_disk_leak_from_stack(
-                u_stack=u_eval,
-                positions_m=positions_m,
-                base_amplitudes=base_amplitudes,
-                spectro_port_indices=spectro_idx,
-                wavelengths_m=wavelengths_m,
-                sub_diameters_m=sub_diameters_m,
-                stellar_radius_mas=stellar_radius_mas,
-                n_radial=params.disk_integral_n_radial,
-                n_pa=params.disk_integral_n_pa,
+        arm_share_wl_char, arm_comb_weights_char, arm_cond_rate_wl_char = (
+            _chromatic_arm_rate_split(
+                state, arms, detected_stellar_rate_by_wavelength_hz,
             )
-            on_axis_field = base_amplitudes.astype(np.complex128)
-            on_axis_total = float(np.sum(np.abs(on_axis_field) ** 2))
-            if on_axis_total > 0.0:
-                on_axis_output = u_eval[:, :, design_index] @ on_axis_field
-                on_axis_null = float(
-                    np.sum(np.abs(on_axis_output[spectro_idx]) ** 2)
-                ) / on_axis_total
-            else:
-                on_axis_null = 0.0
-            return {
-                "disk_leak": disk_leak,
-                "disk_leak_per_wl": disk_leak_per_wl,
-                "realized_floor": _realized_spectro_floor_for_stack(
-                    sensitivity=sensitivity,
-                    u_stack=u_eval,
-                    base_amplitudes=base_amplitudes,
-                    spectro_idx=spectro_idx,
-                    wavelengths_m=wavelengths_m,
-                    stellar_rate_weights=detected_stellar_rate_by_wavelength_hz,
-                    n_dark_ports=params.n_dark_ports,
-                    n_spectro_ports=params.n_spectro_ports,
-                ),
-                "band_disk_leak": band_disk_leak,
-                "band_disk_leak_per_wl": band_disk_leak_per_wl,
-                "on_axis_null": on_axis_null,
-                "static_leak_fraction": _static_spectro_leak_fraction(
-                    on_axis_null=on_axis_null,
-                    disk_leak=disk_leak,
-                    stellar_angular_diameter_mas=state.scene.star_angular_diameter_mas,
-                ),
-                "band_metrics": _band_evaluated_spectro_metrics(
-                    u_stack=u_eval,
-                    wavelengths_m=wavelengths_m,
-                    detected_stellar_rate_by_wavelength_hz=(
-                        detected_stellar_rate_by_wavelength_hz
-                    ),
-                    positions_m=positions_m,
-                    coupling_per_sub=coupling_per_sub,
-                    sub_areas_m2=sub_areas_m2,
-                    sub_diameters_m=sub_diameters_m,
-                    base_amplitudes=base_amplitudes,
-                    spectro_idx=spectro_idx,
-                    separation_rad=separation_rad,
-                    position_angle_rad=position_angle_rad,
-                    planet_contrast=planet_contrast,
-                    disk_leak_per_wavelength=band_disk_leak_per_wl,
-                    stellar_angular_diameter_mas=state.scene.star_angular_diameter_mas,
-                    piston_opd_covariance_m2=piston_opd_covariance_m2,
-                    fiber_phase_noise_rms_rad=float(
-                        _optional_float(sensitivity.get("fiber_phase_noise_rms_rad"))
-                        or 0.0
-                    ),
-                ),
-            }
+        )
 
-        metrics = _arm_combined(evaluate, u_stack, arms)
-        disk_leak = metrics["disk_leak"]
-        disk_leak_per_wl = metrics["disk_leak_per_wl"]
+        def evaluate(
+            u_eval: NDArray[np.complex128],
+            arm_index: int = 0,
+        ) -> dict[str, Any]:
+            """Leak metrics of one chip arm. The evaluators rebuild fields from
+            base_amplitudes, so static and transport factors come folded into
+            per-azimuth stacks."""
+
+            piston_cov_arm = _mc_piston_opd_covariance_m2(
+                sensitivity, params.n_modes, arm_index=arm_index,
+            )
+            if arms is not None and arms.arm_az_factors is not None:
+                az_factors = arms.arm_az_factors[arm_index]
+                u_az_list = [
+                    u_stack * az_factors[az_idx].T[np.newaxis]
+                    for az_idx in range(az_factors.shape[0])
+                ]
+                mc_u_stack = u_stack
+                mc_stellar_factors: NDArray[np.complex128] | None = az_factors
+            else:
+                u_az_list = [u_eval]
+                mc_u_stack = u_eval
+                mc_stellar_factors = None
+
+            mode_group_indices_arm = _optional_index_array(
+                sensitivity.get("realized_null_mode_group_indices"),
+                n_modes=params.n_modes,
+            )
+            az_results: list[dict[str, Any]] = []
+            for u_az in u_az_list:
+                _, az_band_disk_leak_per_wl = spectro_disk_leak_from_stack(
+                    u_stack=u_az,
+                    positions_m=positions_m,
+                    base_amplitudes=base_amplitudes,
+                    spectro_port_indices=spectro_idx,
+                    wavelengths_m=wavelengths_m,
+                    sub_diameters_m=sub_diameters_m,
+                    stellar_radius_mas=stellar_radius_mas,
+                    n_radial=params.disk_integral_n_radial,
+                    n_pa=params.disk_integral_n_pa,
+                    subaperture_shape=subaperture_shape,
+                    sector_bisector_angles_rad=sector_bisector_angles_rad,
+                    sector_design_wavelength_m=sector_design_wavelength_m,
+                )
+                if params.broadband_n_wavelengths > 1:
+                    if np.allclose(
+                        broadband_wavelengths_m,
+                        wavelengths_m[broadband_indices],
+                        rtol=0.0,
+                        atol=1.0e-15,
+                    ):
+                        az_disk_leak_per_wl = az_band_disk_leak_per_wl[
+                            broadband_indices
+                        ].copy()
+                    else:
+                        _, az_disk_leak_per_wl = spectro_disk_leak_from_stack(
+                            u_stack=u_az[:, :, broadband_indices],
+                            positions_m=positions_m,
+                            base_amplitudes=base_amplitudes,
+                            spectro_port_indices=spectro_idx,
+                            wavelengths_m=broadband_wavelengths_m,
+                            sub_diameters_m=sub_diameters_m,
+                            stellar_radius_mas=stellar_radius_mas,
+                            n_radial=params.disk_integral_n_radial,
+                            n_pa=params.disk_integral_n_pa,
+                            subaperture_shape=subaperture_shape,
+                            sector_bisector_angles_rad=sector_bisector_angles_rad,
+                            sector_design_wavelength_m=sector_design_wavelength_m,
+                        )
+                else:
+                    if math.isclose(
+                        wl_design_m,
+                        float(wavelengths_m[design_index]),
+                        rel_tol=0.0,
+                        abs_tol=1.0e-15,
+                    ):
+                        az_disk_leak = float(az_band_disk_leak_per_wl[design_index])
+                    else:
+                        az_disk_leak = spectro_disk_leak(
+                            unitary=u_az[:, :, design_index],
+                            positions_m=positions_m,
+                            base_amplitudes=base_amplitudes,
+                            spectro_port_indices=spectro_idx,
+                            wavelength_m=wl_design_m,
+                            sub_diameters_m=sub_diameters_m,
+                            stellar_radius_mas=stellar_radius_mas,
+                            n_radial=params.disk_integral_n_radial,
+                            n_pa=params.disk_integral_n_pa,
+                            subaperture_shape=subaperture_shape,
+                            sector_bisector_angles_rad=sector_bisector_angles_rad,
+                            sector_design_wavelength_m=sector_design_wavelength_m,
+                        )
+                    az_disk_leak_per_wl = np.array([az_disk_leak], dtype=np.float64)
+                on_axis_field = base_amplitudes.astype(np.complex128)
+                on_axis_total = float(np.sum(np.abs(on_axis_field) ** 2))
+                if on_axis_total > 0.0:
+                    on_axis_output = u_az[:, :, design_index] @ on_axis_field
+                    az_on_axis_null = float(
+                        np.sum(np.abs(on_axis_output[spectro_idx]) ** 2)
+                    ) / on_axis_total
+                else:
+                    az_on_axis_null = 0.0
+                az_results.append({
+                    "disk_leak_per_wl": az_disk_leak_per_wl,
+                    "band_disk_leak_per_wl": az_band_disk_leak_per_wl,
+                    "on_axis_null": az_on_axis_null,
+                    "band_metrics": _band_evaluated_spectro_metrics(
+                        u_stack=u_az,
+                        wavelengths_m=wavelengths_m,
+                        detected_stellar_rate_by_wavelength_hz=(
+                            arm_cond_rate_wl_char[arm_index]
+                        ),
+                        positions_m=positions_m,
+                        coupling_per_sub=coupling_per_sub,
+                        sub_areas_m2=sub_areas_m2,
+                        sub_diameters_m=sub_diameters_m,
+                        base_amplitudes=base_amplitudes,
+                        spectro_idx=spectro_idx,
+                        separation_rad=separation_rad,
+                        position_angle_rad=position_angle_rad,
+                        planet_contrast=planet_contrast,
+                        disk_leak_per_wavelength=az_band_disk_leak_per_wl,
+                        stellar_angular_diameter_mas=state.scene.star_angular_diameter_mas,
+                        piston_opd_covariance_m2=piston_cov_arm,
+                        fiber_phase_noise_rms_rad=float(
+                            _optional_float(sensitivity.get("fiber_phase_noise_rms_rad"))
+                            or 0.0
+                        ),
+                        mode_group_indices=mode_group_indices_arm,
+                        subaperture_shape=subaperture_shape,
+                        sector_bisector_angles_rad=sector_bisector_angles_rad,
+                        sector_design_wavelength_m=sector_design_wavelength_m,
+                    ),
+                })
+
+            if len(az_results) == 1:
+                combined_az = az_results[0]
+            else:
+                az_weights = np.full(len(az_results), 1.0 / len(az_results), dtype=np.float64)
+                combined_az = _weighted_combine(az_results, az_weights)
+            combined_az["realized_floor_detail"] = _realized_spectro_floor_detail_for_stack(
+                sensitivity=sensitivity,
+                u_stack=mc_u_stack,
+                base_amplitudes=base_amplitudes,
+                spectro_idx=spectro_idx,
+                wavelengths_m=wavelengths_m,
+                stellar_rate_weights=arm_cond_rate_wl_char[arm_index],
+                n_dark_ports=params.n_dark_ports,
+                n_spectro_ports=params.n_spectro_ports,
+                arm_index=arm_index,
+                n_arms=len(arms.weights) if arms is not None else 1,
+                stellar_field_factors=mc_stellar_factors,
+            )
+            return combined_az
+
+        arms_for_combine = (
+            None
+            if arms is None
+            else replace(
+                arms,
+                weights=arm_comb_weights_char,
+                weights_per_wl=arm_share_wl_char,
+            )
+        )
+        key_weights: dict[str, NDArray[np.float64]] | None = None
+        if arms_for_combine is not None:
+            arm_share_bb = (
+                arm_share_wl_char[:, broadband_indices]
+                if params.broadband_n_wavelengths > 1
+                else arm_share_wl_char[:, [design_index]]
+            )
+            key_weights = {
+                "disk_leak_per_wl": arm_share_bb,
+                "on_axis_null": arm_share_wl_char[:, design_index],
+            }
+        metrics = _arm_combined_with_index(
+            evaluate, u_stack, arms_for_combine, key_weights=key_weights,
+        )
+        disk_leak_per_wl = np.asarray(metrics["disk_leak_per_wl"], dtype=np.float64)
+        disk_leak = float(np.mean(disk_leak_per_wl))
         realized_spectro_floor, realized_spectro_floor_model, spectro_leak_rms = (
             metrics["realized_floor"]
         )
-        band_disk_leak = metrics["band_disk_leak"]
-        band_disk_leak_per_wl = metrics["band_disk_leak_per_wl"]
-        on_axis_null = metrics["on_axis_null"]
-        static_leak_fraction = metrics["static_leak_fraction"]
+        band_disk_leak_per_wl = np.asarray(
+            metrics["band_disk_leak_per_wl"], dtype=np.float64
+        )
+        band_disk_leak = float(np.mean(band_disk_leak_per_wl))
+        on_axis_null = float(metrics["on_axis_null"])
+        static_leak_fraction = _static_spectro_leak_fraction(
+            on_axis_null=on_axis_null,
+            disk_leak=disk_leak,
+            stellar_angular_diameter_mas=state.scene.star_angular_diameter_mas,
+        )
         band_metrics = metrics["band_metrics"]
         static_leak_fraction_for_rates = float(
             band_metrics["static_leak_fraction"]
@@ -640,7 +769,26 @@ class SpectroCharacterization(BaseStage):
                 params.residual_speckle_stability_factor
             ),
         )
-        servo_bw_hz = _servo_bw_hz(sensitivity, params)
+        bw_split = _retuned_servo_bw_split(
+            state=state,
+            sensitivity=sensitivity,
+            params=params,
+            u_stack=u_stack,
+            arms=arms_for_combine,
+            base_amplitudes=base_amplitudes,
+            spectro_idx=spectro_idx,
+            wavelengths_m=wavelengths_m,
+            detected_stellar_rate_by_wavelength_hz=(
+                detected_stellar_rate_by_wavelength_hz
+            ),
+            realized_floor_details=metrics["realized_floor_details"],
+        )
+        servo_bw_hz = float(bw_split.effective_bandwidth_hz)
+        spectro_fast_bw_hz = float(bw_split.fast_bandwidth_hz)
+        spectro_static_var_frac = float(bw_split.static_variance_fraction)
+        if spectro_static_var_frac > 0.0 and eps_systematic > 0.0:
+            eps_instab_s = float(null_instability) / float(params.nsc_systematic_reduction)
+            spectro_static_var_frac *= min(1.0, (eps_instab_s / float(eps_systematic)) ** 2)
         n_pol_arms, sky_rate_hz_per_spectro_arm, sky_rate_hz_per_spectro_port, (
             sky_rate_source
         ) = _spectro_sky_rate_hz(
@@ -653,13 +801,15 @@ class SpectroCharacterization(BaseStage):
         snr_breakdown = _compute_snr(
             planet_rate_hz=planet_signal_rate_hz,
             leakage_rate_hz=leakage_rate_hz,
-            dark_rate_hz_per_port=params.n_dark_count_hz,
+            dark_rate_hz_per_port=params.n_dark_count_hz * n_pol_arms,
             sky_rate_hz_per_port=sky_rate_hz_per_spectro_port,
             n_dark_ports=params.n_spectro_ports,
             integration_time_s=float(detector["integration_time_s"]),
             eps=eps_systematic,
             with_fringe_tracking=params.with_fringe_tracking,
             servo_bw_hz=servo_bw_hz,
+            static_variance_fraction=spectro_static_var_frac,
+            fast_servo_bw_hz=spectro_fast_bw_hz,
             drift_eps=float(params.leakage_drift_fraction),
             drift_correlation_time_s=float(params.leakage_drift_correlation_time_s),
         )
@@ -674,11 +824,16 @@ class SpectroCharacterization(BaseStage):
             if params.spectrograph == "mkid"
             else int(params.awg_pixels_per_resolution_element)
         )
-        # Use the SAME combined systematic eps as the headline SNR
-        # (NSC-reduced null instability + speckle stability in quadrature).
-        # Pre-fix the per-bin/max-R spectrograph metrics used the raw
-        # null_instability — a 100x larger systematic variance in the same
-        # payload row (review 2026-06-10 Issue 3).
+        # Use the SAME combined systematic eps and exposure-equivalent bandwidth
+        # as the headline SNR so per-bin/max-R metrics match mixed static+fast
+        # systematic variance identically.
+        servo_bw_for_bins_hz = equivalent_bandwidth_at_exposure_hz(
+            servo_bw_hz=servo_bw_hz,
+            static_variance_fraction=spectro_static_var_frac,
+            fast_bandwidth_hz=spectro_fast_bw_hz,
+            integration_time_s=integration_time_s,
+            with_fringe_tracking=params.with_fringe_tracking,
+        )
         snr_limited_max_r = _snr_limited_max_spectral_resolution(
             params=params,
             planet_signal_rate_hz=planet_signal_rate_hz,
@@ -687,9 +842,10 @@ class SpectroCharacterization(BaseStage):
             band_bandwidth_m=band_bandwidth_m,
             integration_time_s=integration_time_s,
             null_instability=eps_systematic,
-            servo_bw_hz=servo_bw_hz,
+            servo_bw_hz=servo_bw_for_bins_hz,
             sky_rate_hz_per_spectro_port=sky_rate_hz_per_spectro_port,
             pixels_per_resolution_element=spectro_pixels_per_resolution_element,
+            n_pol_arms=n_pol_arms,
         )
         if params.spectrograph == "mkid":
             achievable_max_r, spectrograph_payload = _mkid_spectrograph_payload(
@@ -701,9 +857,10 @@ class SpectroCharacterization(BaseStage):
                 band_bandwidth_m=band_bandwidth_m,
                 integration_time_s=integration_time_s,
                 null_instability=eps_systematic,
-                servo_bw_hz=servo_bw_hz,
+                servo_bw_hz=servo_bw_for_bins_hz,
                 sky_rate_hz_per_spectro_port=sky_rate_hz_per_spectro_port,
                 snr_limited_max_r=snr_limited_max_r,
+                n_pol_arms=n_pol_arms,
             )
         else:
             achievable_max_r, spectrograph_payload = _awg_spectrograph_payload(
@@ -714,9 +871,10 @@ class SpectroCharacterization(BaseStage):
                 band_bandwidth_m=band_bandwidth_m,
                 integration_time_s=integration_time_s,
                 null_instability=eps_systematic,
-                servo_bw_hz=servo_bw_hz,
+                servo_bw_hz=servo_bw_for_bins_hz,
                 sky_rate_hz_per_spectro_port=sky_rate_hz_per_spectro_port,
                 snr_limited_max_r=snr_limited_max_r,
+                n_pol_arms=n_pol_arms,
             )
 
         component_name = unique_component_name(
@@ -856,11 +1014,17 @@ class SpectroCharacterization(BaseStage):
             "null_floor": float(params.null_floor),
             # 0 when with_fringe_tracking is false: the quasi-static branch.
             "servo_bw_hz": float(servo_bw_hz),
+            "systematic_fast_bandwidth_hz": float(spectro_fast_bw_hz),
+            "systematic_static_variance_fraction": float(spectro_static_var_frac),
             # Which branch of _systematic_variance produced systematic_var.
             # Downstream consumers (characterization.hdc_ccf) otherwise have to
             # infer it by matching the published variance against both closed
-            # forms, which is ambiguous at 2 * servo_bw_hz * t == 1.
-            "with_fringe_tracking": bool(params.with_fringe_tracking),
+            # forms, which is ambiguous at 2 * servo_bw_hz * t == 1. When
+            # servo_bw_hz == 0 and no fast leg averages down, publish False to
+            # match physics.hdc's validation contract.
+            "with_fringe_tracking": bool(
+                params.with_fringe_tracking and servo_bw_for_bins_hz > 0.0
+            ),
             "optimal_chip_params": tuple(float(v) for v in result.params),
             "optimal_u_stack": u_stack.astype(np.complex128, copy=True),
             "wavelengths_m": tuple(float(w) for w in wavelengths_m),
@@ -916,10 +1080,11 @@ def _snr_limited_max_spectral_resolution(
     servo_bw_hz: float,
     sky_rate_hz_per_spectro_port: float,
     pixels_per_resolution_element: int,
+    n_pol_arms: int = 1,
 ) -> float:
     # Rates are pre-spectrograph; the AWG's optical throughput applies to
-    # every optical term, as in ``awg_spectrum``. Sky is summed over all
-    # spectro ports to match the summed planet and leakage rates.
+    # every optical term, as in ``awg_spectrum``. Sky and dark pixels are
+    # summed over all physical spectro ports and polarization arms.
     return max_spectral_resolution(
         planet_rate_total_hz=planet_signal_rate_hz,
         leakage_rate_total_hz=leakage_rate_hz,
@@ -930,7 +1095,11 @@ def _snr_limited_max_spectral_resolution(
         band_bandwidth_m=band_bandwidth_m,
         integration_time_s=integration_time_s,
         dark_rate_hz_per_pixel=params.n_dark_count_hz,
-        n_spectro_pixels=params.n_spectro_pixels,
+        n_spectro_pixels=(
+            int(params.n_spectro_pixels)
+            * max(int(params.n_spectro_ports), 1)
+            * max(int(n_pol_arms), 1)
+        ),
         null_instability=null_instability,
         servo_bandwidth_hz=servo_bw_hz,
         snr_min=params.snr_min_per_bin,
@@ -945,19 +1114,515 @@ def _snr_limited_max_spectral_resolution(
     )
 
 
-def _servo_bw_hz(sensitivity: dict[str, Any], params: Any) -> float:
+def _servo_bw_hz(
+    sensitivity: dict[str, Any],
+    params: Any,
+    state: SimulationState | None = None,
+) -> float:
     """Systematic averaging bandwidth, or 0 (quasi-static) without fringe tracking.
 
     ``physics.spectroscopy`` treats a zero bandwidth as the unaveraged
     systematic branch, so every spectrograph SNR call honors
     ``with_fringe_tracking`` the way the headline ``_compute_snr`` does.
+    When ``sensitivity`` publishes no effective blend (for example when
+    ``auto_amplitude_servo_residual=False``), read the newest upstream
+    ``fringe_tracking.*`` stage's ``f_3db_hz`` / ``servo_bandwidth_hz`` /
+    ``effective_common_bandwidth_hz`` before falling back to
+    ``params.default_servo_bw_hz``.
     """
 
     if not params.with_fringe_tracking:
         return 0.0
-    return float(
-        sensitivity.get("effective_systematic_bandwidth_hz")
-        or params.default_servo_bw_hz
+    sens_bw = sensitivity.get("effective_systematic_bandwidth_hz")
+    if sens_bw is not None:
+        val = float(sens_bw)
+        if math.isfinite(val) and val >= 0.0:
+            return val
+    if state is not None:
+        for name, payload in reversed(tuple(state.results.components.items())):
+            if not name.startswith("fringe_tracking.") or not isinstance(payload, Mapping):
+                continue
+            for key in ("f_3db_hz", "servo_bandwidth_hz"):
+                bw = payload.get(key)
+                if isinstance(bw, (int, float)) and math.isfinite(float(bw)) and float(bw) > 0.0:
+                    return float(bw)
+            eff_open = payload.get("effective_common_bandwidth_hz")
+            if (
+                isinstance(eff_open, (int, float))
+                and math.isfinite(float(eff_open))
+                and float(eff_open) > 0.0
+            ):
+                return float(eff_open)
+            if any(
+                k in payload
+                for k in ("f_3db_hz", "servo_bandwidth_hz", "effective_common_bandwidth_hz")
+            ):
+                return 0.0
+            break
+    return float(params.default_servo_bw_hz)
+
+
+def _retuned_servo_bw_split(
+    *,
+    state: SimulationState,
+    sensitivity: dict[str, Any],
+    params: Any,
+    u_stack: NDArray[np.complex128],
+    arms: _ArmFactors | None,
+    base_amplitudes: NDArray[np.float64],
+    spectro_idx: NDArray[np.intp],
+    wavelengths_m: NDArray[np.float64],
+    detected_stellar_rate_by_wavelength_hz: NDArray[np.float64],
+    realized_floor_details: list[dict[str, Any]],
+) -> SystematicBandwidthSplit:
+    """Systematic averaging bandwidth split recomputed for the retuned spectro ports."""
+
+    if not params.with_fringe_tracking:
+        return SystematicBandwidthSplit(0.0, 0.0, 1.0)
+    fallback_bw = _servo_bw_hz(sensitivity, params, state=state)
+    sens_fast = _optional_float(sensitivity.get("systematic_fast_bandwidth_hz"))
+    sens_static = _optional_float(
+        sensitivity.get("systematic_static_variance_fraction")
+    )
+    ft_opd_s_fb: float | None = None
+    if fallback_bw <= 0.0:
+        for name, payload in reversed(tuple(state.results.components.items())):
+            if name.startswith("fringe_tracking.") and isinstance(payload, Mapping):
+                ft_fast = _optional_float(
+                    payload.get("effective_common_fast_bandwidth_hz")
+                )
+                ft_opd_s = _optional_float(
+                    payload.get("effective_common_opd_static_variance_fraction")
+                )
+                if ft_opd_s is None:
+                    ft_opd_s = _optional_float(
+                        payload.get("effective_common_static_variance_fraction")
+                    )
+                if ft_opd_s is not None and math.isfinite(ft_opd_s):
+                    ft_opd_s_fb = min(max(float(ft_opd_s), 0.0), 1.0)
+                if (
+                    sens_fast is None
+                    and ft_fast is not None
+                    and math.isfinite(ft_fast)
+                    and ft_fast > 0.0
+                    and ft_opd_s_fb is not None
+                    and 0.0 < ft_opd_s_fb < 1.0
+                ):
+                    sens_fast = float(ft_fast)
+                    if sens_static is None:
+                        sens_static = ft_opd_s_fb * ft_opd_s_fb
+                break
+    fallback_split = SystematicBandwidthSplit(
+        effective_bandwidth_hz=fallback_bw,
+        fast_bandwidth_hz=(
+            float(sens_fast)
+            if sens_fast is not None and math.isfinite(sens_fast) and sens_fast >= 0.0
+            else (fallback_bw if fallback_bw > 0.0 else 0.0)
+        ),
+        static_variance_fraction=(
+            min(max(float(sens_static), 0.0), 1.0)
+            if sens_static is not None and math.isfinite(sens_static)
+            else (0.0 if fallback_bw > 0.0 else 1.0)
+        ),
+    )
+    bw_diag = sensitivity.get("effective_systematic_bandwidth_diagnostics")
+    is_variance_blend = (
+        isinstance(bw_diag, Mapping)
+        and bw_diag.get("source")
+        == "leakage_variance_weighted_piston_scintillation_blend"
+    )
+    if not is_variance_blend:
+        if (
+            fallback_bw <= 0.0
+            and fallback_split.fast_bandwidth_hz > 0.0
+            and ft_opd_s_fb is not None
+            and ft_opd_s_fb > 0.0
+            and realized_floor_details
+            and all(d.get("mc_result") is not None for d in realized_floor_details)
+        ):
+            weights_wl_fb = np.asarray(
+                detected_stellar_rate_by_wavelength_hz, dtype=np.float64
+            )
+            wl_sum_fb = float(np.sum(weights_wl_fb))
+            shared_cov_fb = _optional_matrix(
+                sensitivity.get("shared_piston_opd_covariance_m2")
+            )
+            if shared_cov_fb is None:
+                shared_cov_fb = _optional_matrix(
+                    sensitivity.get("ao_piston_opd_covariance_m2")
+                )
+            common_cov_fb = _optional_matrix(
+                sensitivity.get("common_piston_opd_covariance_m2")
+            )
+            if wl_sum_fb > 0.0 and math.isfinite(wl_sum_fb) and shared_cov_fb is not None:
+                weights_wl_fb = weights_wl_fb / wl_sum_fb
+                if arms is None:
+                    n_arms_fb = 1
+                    mc_u_fb = [u_stack]
+                    fields_fb = [np.asarray(base_amplitudes, dtype=np.complex128)]
+                else:
+                    n_arms_fb = int(np.asarray(arms.weights).size)
+                    if arms.arm_az_factors is not None:
+                        mc_u_fb = [u_stack] * n_arms_fb
+                        fields_fb = [
+                            np.asarray(base_amplitudes, dtype=np.complex128)[
+                                np.newaxis, np.newaxis, :
+                            ]
+                            * arms.arm_az_factors[a]
+                            for a in range(n_arms_fb)
+                        ]
+                    else:
+                        mc_u_fb = [
+                            u_stack * arms.factors[a].T[np.newaxis]
+                            for a in range(n_arms_fb)
+                        ]
+                        fields_fb = [
+                            np.asarray(base_amplitudes, dtype=np.complex128)
+                        ] * n_arms_fb
+                if len(realized_floor_details) == n_arms_fb:
+                    arm_share_fb, arm_w_fb, _ = _chromatic_arm_rate_split(
+                        state, arms, detected_stellar_rate_by_wavelength_hz
+                    )
+                    arm_wl_fb = arm_share_fb * weights_wl_fb[np.newaxis, :]
+                    if float(np.sum(arm_wl_fb)) > 0.0:
+                        arm_wl_fb = arm_wl_fb / float(np.sum(arm_wl_fb))
+                    retuned_s_fb = _piston_dc_leakage_static_fraction(
+                        opd_static_fraction=ft_opd_s_fb,
+                        unitary_stacks=np.stack(mc_u_fb, axis=0),
+                        unitary_arm_weights=arm_w_fb,
+                        stellar_fields_per_arm=fields_fb,
+                        dark_indices=spectro_idx,
+                        wavelengths_m=wavelengths_m,
+                        wavelength_weights=weights_wl_fb,
+                        arm_wl_weights=arm_wl_fb,
+                        mode_group_indices=_optional_index_array(
+                            sensitivity.get("realized_null_mode_group_indices"),
+                            n_modes=int(base_amplitudes.size),
+                        ),
+                        bias_leakage_per_arm=tuple(
+                            float(d.get("bias_leakage", 0.0))
+                            for d in realized_floor_details
+                        ),
+                        mc_per_arm=[d["mc_result"] for d in realized_floor_details],
+                        shared_piston_covariance_m2=shared_cov_fb,
+                        common_piston_covariance_m2=common_cov_fb,
+                    )
+                    return SystematicBandwidthSplit(
+                        effective_bandwidth_hz=(
+                            0.0
+                            if retuned_s_fb > 0.0
+                            else fallback_split.fast_bandwidth_hz
+                        ),
+                        fast_bandwidth_hz=fallback_split.fast_bandwidth_hz,
+                        static_variance_fraction=retuned_s_fb,
+                    )
+        return fallback_split
+    n_per_az = _optional_int(sensitivity.get("n_realizations_per_azimuth"))
+    if n_per_az is None or n_per_az <= 0:
+        return fallback_split
+    if not realized_floor_details or any(
+        d.get("mc_result") is None for d in realized_floor_details
+    ):
+        return fallback_split
+
+    f_piston_hz = _optional_float(bw_diag.get("f_piston_hz"))
+    f_amp_hz = _optional_float(bw_diag.get("resolved_amp_servo_bandwidth_hz"))
+    if f_piston_hz is None or not (math.isfinite(f_piston_hz) and f_piston_hz >= 0.0):
+        return fallback_split
+    piston_fast_bw_hz = _optional_float(bw_diag.get("piston_fast_bandwidth_hz"))
+    piston_opd_static_frac = _optional_float(
+        bw_diag.get("piston_opd_static_variance_fraction")
+    )
+    if piston_fast_bw_hz is None or piston_opd_static_frac is None:
+        for name, payload in reversed(tuple(state.results.components.items())):
+            if name.startswith("fringe_tracking.") and isinstance(payload, Mapping):
+                if piston_fast_bw_hz is None:
+                    piston_fast_bw_hz = _optional_float(
+                        payload.get("effective_common_fast_bandwidth_hz")
+                    )
+                if piston_opd_static_frac is None:
+                    piston_opd_static_frac = _optional_float(
+                        payload.get("effective_common_opd_static_variance_fraction")
+                    )
+                break
+    piston_opd_static_val = (
+        min(max(float(piston_opd_static_frac), 0.0), 1.0)
+        if (piston_opd_static_frac is not None and math.isfinite(piston_opd_static_frac))
+        else (
+            float(_optional_float(bw_diag.get("piston_static_variance_fraction")) or 0.0)
+        )
+    )
+    f_piston_for_cross = (
+        float(piston_fast_bw_hz)
+        if (piston_fast_bw_hz is not None and math.isfinite(piston_fast_bw_hz) and piston_fast_bw_hz > 0.0)
+        else float(f_piston_hz)
+    )
+    weights_wl = np.asarray(detected_stellar_rate_by_wavelength_hz, dtype=np.float64)
+    wl_sum = float(np.sum(weights_wl))
+    if wl_sum <= 0.0 or not math.isfinite(wl_sum):
+        return fallback_split
+    weights_wl = weights_wl / wl_sum
+
+    if arms is None:
+        arm_weights = np.array([1.0], dtype=np.float64)
+        n_arms = 1
+        mc_u_stacks = [u_stack]
+        mc_factors_list: list[NDArray[np.complex128] | None] = [None]
+        stellar_fields_per_arm = [np.asarray(base_amplitudes, dtype=np.complex128)]
+    else:
+        arm_weights = np.asarray(arms.weights, dtype=np.float64)
+        n_arms = int(arm_weights.size)
+        if arms.arm_az_factors is not None:
+            mc_u_stacks = [u_stack] * n_arms
+            mc_factors_list = [arms.arm_az_factors[a] for a in range(n_arms)]
+            stellar_fields_per_arm = [
+                np.asarray(base_amplitudes, dtype=np.complex128)[
+                    np.newaxis, np.newaxis, :
+                ]
+                * arms.arm_az_factors[a]
+                for a in range(n_arms)
+            ]
+        else:
+            mc_u_stacks = [
+                u_stack * arms.factors[a].T[np.newaxis] for a in range(n_arms)
+            ]
+            mc_factors_list = [None] * n_arms
+            stellar_fields_per_arm = [
+                np.asarray(base_amplitudes, dtype=np.complex128)
+            ] * n_arms
+    if len(realized_floor_details) != n_arms:
+        return fallback_split
+
+    arm_share_wl_bw, arm_weights, arm_cond_rate_wl_bw = _chromatic_arm_rate_split(
+        state, arms, detected_stellar_rate_by_wavelength_hz,
+    )
+    arm_wl_joint_bw = arm_share_wl_bw * weights_wl[np.newaxis, :]
+    joint_sum_bw = float(np.sum(arm_wl_joint_bw))
+    if joint_sum_bw > 0.0:
+        arm_wl_joint_bw = arm_wl_joint_bw / joint_sum_bw
+
+    shared_cov = _optional_matrix(sensitivity.get("shared_piston_opd_covariance_m2"))
+    common_cov = _optional_matrix(sensitivity.get("common_piston_opd_covariance_m2"))
+    static_piston_cov: NDArray[np.float64] | None = None
+    if piston_opd_static_val > 0.0 and shared_cov is not None:
+        static_piston_cov = piston_opd_static_val * (
+            common_cov if common_cov is not None else shared_cov
+        )
+    has_fiber_split = shared_cov is not None and any(
+        _arm_local_fiber_cov_for_arm(sensitivity, arm_idx) is not None
+        for arm_idx in range(n_arms)
+    )
+
+    def _leg_variance(
+        *,
+        include_piston: bool,
+        include_fiber: bool,
+        include_amplitude: bool,
+        include_common_local_cross: bool = True,
+    ) -> float:
+        leg_details = [
+            _realized_spectro_floor_detail_for_stack(
+                sensitivity=sensitivity,
+                u_stack=mc_u_stacks[arm_idx],
+                base_amplitudes=base_amplitudes,
+                spectro_idx=spectro_idx,
+                wavelengths_m=wavelengths_m,
+                stellar_rate_weights=arm_cond_rate_wl_bw[arm_idx],
+                n_dark_ports=params.n_dark_ports,
+                n_spectro_ports=params.n_spectro_ports,
+                arm_index=arm_idx,
+                n_arms=n_arms,
+                stellar_field_factors=mc_factors_list[arm_idx],
+                include_piston=include_piston,
+                include_fiber=include_fiber,
+                include_amplitude=include_amplitude,
+                include_fiber_phase_noise=False,
+                include_common_local_cross=include_common_local_cross,
+            )
+            for arm_idx in range(n_arms)
+        ]
+        _, _, leg_rms = _combine_arm_realized_floors(leg_details, arm_weights)
+        return 0.0 if leg_rms is None else float(leg_rms) ** 2
+
+    v_fiber = (
+        _leg_variance(
+            include_piston=False,
+            include_fiber=True,
+            include_amplitude=False,
+        )
+        if has_fiber_split
+        else 0.0
+    )
+    v_piston = _leg_variance(
+        include_piston=True,
+        include_fiber=False,
+        include_amplitude=False,
+    )
+    raw_scint = _optional_array_or_scalar(
+        sensitivity.get("scintillation_index_per_sub"), default=0.0,
+    )
+    has_scint = bool(np.any(np.asarray(raw_scint, dtype=np.float64) > 0.0))
+    if has_scint:
+        v_amp = _leg_variance(
+            include_piston=False,
+            include_fiber=False,
+            include_amplitude=True,
+        )
+    else:
+        v_amp = 0.0
+    v_cross = 0.0
+    if has_fiber_split:
+        v_pf = _leg_variance(
+            include_piston=True,
+            include_fiber=True,
+            include_amplitude=False,
+            include_common_local_cross=False,
+        )
+        v_cross = max(v_pf - v_piston - v_fiber, 0.0)
+    if v_amp > 0.0 and (
+        f_amp_hz is None or not (math.isfinite(f_amp_hz) and f_amp_hz >= 0.0)
+    ):
+        return fallback_split
+    f_amp_resolved = float(f_amp_hz) if (f_amp_hz is not None and f_amp_hz >= 0.0) else 0.0
+
+    f_fiber_resolved = 0.0
+    f_cross_resolved = 0.0
+    if v_fiber > 0.0 or v_cross > 0.0:
+        n_modes = int(base_amplitudes.size)
+        mode_group_indices = _optional_index_array(
+            sensitivity.get("realized_null_mode_group_indices"),
+            n_modes=n_modes,
+        )
+        piston_diag = sensitivity.get("ao_piston_residual")
+        ao_piston_scale = (
+            float(piston_diag.get("ao_piston_scale", 1.0))
+            if isinstance(piston_diag, Mapping)
+            else 1.0
+        )
+        trim_shared_arms = bool(sensitivity.get("trim_shared_arms", False))
+        if trim_shared_arms and n_arms > 1:
+            d_comb = float(
+                sum(
+                    float(w) * float(d.get("bias_d", 0.0))
+                    for w, d in zip(arm_weights, realized_floor_details, strict=True)
+                )
+            )
+            bias_tot = float(
+                sum(
+                    float(w) * float(d.get("bias_leakage", 0.0))
+                    for w, d in zip(arm_weights, realized_floor_details, strict=True)
+                )
+            )
+            if d_comb > 0.0 and bias_tot > 0.0:
+                bias_for_bw = tuple(
+                    bias_tot * float(d.get("bias_d", 0.0)) / d_comb
+                    for d in realized_floor_details
+                )
+            else:
+                bias_for_bw = tuple(
+                    float(d.get("bias_leakage", 0.0)) for d in realized_floor_details
+                )
+        else:
+            bias_for_bw = tuple(
+                float(d.get("bias_leakage", 0.0)) for d in realized_floor_details
+            )
+        chip_f_fiber, chip_f_cross = _fiber_effective_bandwidths_from_chip(
+            state=state,
+            unitary_stacks=np.stack(mc_u_stacks, axis=0),
+            unitary_arm_weights=arm_weights,
+            stellar_fields_per_arm=stellar_fields_per_arm,
+            dark_indices=spectro_idx,
+            wavelengths_m=wavelengths_m,
+            wavelength_weights=weights_wl,
+            arm_wl_weights=arm_wl_joint_bw,
+            mode_group_indices=mode_group_indices,
+            bias_leakage_per_arm=bias_for_bw,
+            mc_per_arm=[d["mc_result"] for d in realized_floor_details],
+            variance_scale=ao_piston_scale * ao_piston_scale,
+            f_piston_hz=f_piston_for_cross,
+            shared_piston_covariance_m2=shared_cov,
+            static_piston_covariance_m2=static_piston_cov,
+        )
+        ft_fiber_opd_bw: float | None = None
+        for name, payload in reversed(tuple(state.results.components.items())):
+            if name.startswith("fringe_tracking.") and isinstance(payload, Mapping):
+                ft_fiber_opd_bw = _optional_float(
+                    payload.get("fiber_per_mode_bandwidth_hz")
+                )
+                break
+        if chip_f_fiber is not None and math.isfinite(chip_f_fiber) and chip_f_fiber >= 0.0:
+            f_fiber_resolved = float(chip_f_fiber)
+        else:
+            f_fiber_diag = _optional_float(bw_diag.get("f_fiber_hz"))
+            if f_fiber_diag is None or not (math.isfinite(f_fiber_diag) and f_fiber_diag >= 0.0):
+                f_fiber_diag = ft_fiber_opd_bw
+            if f_fiber_diag is None or not (math.isfinite(f_fiber_diag) and f_fiber_diag >= 0.0):
+                return fallback_split
+            f_fiber_resolved = float(f_fiber_diag)
+        if v_cross > 0.0:
+            if chip_f_cross is not None and math.isfinite(chip_f_cross) and chip_f_cross >= 0.0:
+                f_cross_resolved = float(chip_f_cross)
+            else:
+                f_fiber_lin_r = (
+                    float(ft_fiber_opd_bw)
+                    if (
+                        ft_fiber_opd_bw is not None
+                        and math.isfinite(ft_fiber_opd_bw)
+                        and ft_fiber_opd_bw >= 0.0
+                    )
+                    else float(f_fiber_resolved)
+                )
+                f_cross_fast_r = f_piston_for_cross + f_fiber_lin_r
+                if (
+                    0.0 < piston_opd_static_val < 1.0
+                    and f_fiber_lin_r > 0.0
+                    and f_cross_fast_r > 0.0
+                ):
+                    f_cross_resolved = float(
+                        1.0
+                        / (
+                            piston_opd_static_val / f_fiber_lin_r
+                            + (1.0 - piston_opd_static_val) / f_cross_fast_r
+                        )
+                    )
+                elif piston_opd_static_val >= 1.0 and f_fiber_lin_r > 0.0:
+                    f_cross_resolved = float(f_fiber_lin_r)
+                else:
+                    f_cross_resolved = float(f_cross_fast_r)
+    n_modes_bw = int(base_amplitudes.size)
+    mode_group_idx_bw = _optional_index_array(
+        sensitivity.get("realized_null_mode_group_indices"),
+        n_modes=n_modes_bw,
+    )
+    bias_for_piston_s = tuple(
+        float(d.get("bias_leakage", 0.0)) for d in realized_floor_details
+    )
+    piston_static_frac = _piston_dc_leakage_static_fraction(
+        opd_static_fraction=piston_opd_static_val,
+        unitary_stacks=np.stack(mc_u_stacks, axis=0),
+        unitary_arm_weights=arm_weights,
+        stellar_fields_per_arm=stellar_fields_per_arm,
+        dark_indices=spectro_idx,
+        wavelengths_m=wavelengths_m,
+        wavelength_weights=weights_wl,
+        arm_wl_weights=arm_wl_joint_bw,
+        mode_group_indices=mode_group_idx_bw,
+        bias_leakage_per_arm=bias_for_piston_s,
+        mc_per_arm=[d["mc_result"] for d in realized_floor_details],
+        shared_piston_covariance_m2=shared_cov,
+        common_piston_covariance_m2=common_cov,
+    )
+    return split_systematic_bandwidth_hz(
+        piston_leakage_variance=v_piston,
+        amplitude_leakage_variance=v_amp,
+        f_piston_hz=float(f_piston_hz),
+        f_amp_hz=f_amp_resolved,
+        fiber_leakage_variance=v_fiber,
+        f_fiber_hz=f_fiber_resolved,
+        cross_leakage_variance=v_cross,
+        f_cross_hz=f_cross_resolved,
+        piston_static_variance_fraction=piston_static_frac,
+        piston_fast_bandwidth_hz=piston_fast_bw_hz,
     )
 
 
@@ -1017,11 +1682,32 @@ def _retuned_spectro_sky_per_arm_hz(
     stack as the newest chip.
     """
 
+    from nullsim.stages.background.nayra_sky import _latest_chip_transfer
+
     n_bins = int(u_stack.shape[2])
+    retuned_payload: dict[str, Any] = {"u_stack": u_stack}
+    prev_chip = _latest_chip_transfer(state)
+    if prev_chip is not None:
+        prev_payload = prev_chip[1]
+        prev_per_arm = prev_payload.get("u_stack_per_arm")
+        if prev_per_arm is not None:
+            n_prev_arms = int(np.asarray(prev_per_arm).shape[0])
+            retuned_payload["u_stack_per_arm"] = np.broadcast_to(
+                u_stack[np.newaxis], (n_prev_arms, *u_stack.shape)
+            )
+        ref_idx = prev_payload.get("phase_reference_wavelength_index")
+        if ref_idx is not None:
+            retuned_payload["phase_reference_wavelength_index"] = int(ref_idx)
+    elif state.field.amplitudes is not None:
+        amp_arr = np.asarray(state.field.amplitudes)
+        if amp_arr.ndim >= 3 and int(amp_arr.shape[2]) > 1:
+            retuned_payload["u_stack_per_arm"] = np.broadcast_to(
+                u_stack[np.newaxis], (int(amp_arr.shape[2]), *u_stack.shape)
+            )
     retuned = replace(
         state,
         results=state.results.add_component(
-            "chip.characterization_retune", {"u_stack": u_stack},
+            "chip.characterization_retune", retuned_payload,
         ),
     )
     routing = _diffuse_port_routing(retuned, n_bins)[0]
@@ -1089,44 +1775,186 @@ def _result_u_stack_or_build(
 
 @dataclass(frozen=True)
 class _ArmFactors:
-    """Per-arm static fiber factors, power-normalized per bin, with arm weights."""
+    """Per-arm static fiber factors (and optional complex transport states),
+    power-normalized per bin, with scalar and per-wavelength arm weights."""
 
     factors: NDArray[np.complex128]  # (n_arms, n_wl, n_modes)
     weights: NDArray[np.float64]  # (n_arms,), summing to one
+    arm_az_factors: NDArray[np.complex128] | None = None  # (n_arms, n_az, n_wl, n_modes)
+    weights_per_wl: NDArray[np.float64] | None = None  # (n_arms, n_wl), summing to one per wl
+
+
+def _chromatic_arm_rate_split(
+    state: SimulationState,
+    arms: _ArmFactors | None,
+    detected_stellar_rate_by_wavelength_hz: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64], list[NDArray[np.float64]]]:
+    """Return ``(arm_share_wl, arm_comb_weights, arm_cond_rate_wl)`` for chromatic arms."""
+
+    from nullsim.stages._static_field import unitary_arm_weights_per_wavelength
+
+    rates = np.asarray(detected_stellar_rate_by_wavelength_hz, dtype=np.float64)
+    n_wl = int(rates.size)
+    n_arms = len(arms.weights) if arms is not None else 1
+    if arms is not None and arms.weights_per_wl is not None and arms.weights_per_wl.shape == (n_arms, n_wl):
+        arm_share_wl = np.asarray(arms.weights_per_wl, dtype=np.float64).copy()
+    elif n_arms > 1:
+        arm_share_wl = unitary_arm_weights_per_wavelength(
+            state,
+            n_arms,
+            n_wl,
+            fallback_weights=arms.weights if arms is not None else None,
+        )
+    else:
+        arm_share_wl = np.ones((1, n_wl), dtype=np.float64)
+    arm_rate_wl = rates[np.newaxis, :] * arm_share_wl
+    arm_rate_totals = np.sum(arm_rate_wl, axis=1)
+    tot_rate = float(np.sum(arm_rate_totals))
+    arm_comb_weights = (
+        arm_rate_totals / tot_rate
+        if tot_rate > 0.0
+        else (arms.weights if arms is not None else np.ones(1, dtype=np.float64))
+    )
+    arm_cond_rate_wl = [
+        (
+            arm_rate_wl[a] / float(arm_comb_weights[a])
+            if float(arm_comb_weights[a]) > 0.0
+            else rates
+        )
+        for a in range(n_arms)
+    ]
+    return arm_share_wl, arm_comb_weights, arm_cond_rate_wl
+
+
+def _transport_scales_for_characterization(
+    *,
+    state: SimulationState | None,
+    sensitivity: Mapping[str, Any],
+    base_amplitudes: NDArray[np.float64],
+    n_wl: int,
+) -> NDArray[np.complex128] | None:
+    """Return complex per-(az, wl, mode) transport scales power-normalized over
+    ``base_amplitudes``, or ``None`` when transport is uniform across modes."""
+
+    n_modes = int(base_amplitudes.size)
+    raw_3d = sensitivity.get("planet_transport_scales")
+    raw_scales: NDArray[np.complex128] | None = None
+    if raw_3d is not None:
+        arr = np.asarray(raw_3d, dtype=np.complex128)
+        if (
+            arr.ndim == 3
+            and arr.shape[0] > 0
+            and arr.shape[1:] == (n_wl, n_modes)
+            and np.all(np.isfinite(arr))
+        ):
+            raw_scales = arr
+    if raw_scales is None:
+        raw_1d = sensitivity.get("mode_transport_amplitude_scale")
+        if raw_1d is not None:
+            arr1 = np.asarray(raw_1d, dtype=np.float64)
+            if arr1.shape == (n_modes,) and np.all(np.isfinite(arr1)) and np.all(arr1 >= 0.0):
+                raw_scales = np.broadcast_to(
+                    arr1.astype(np.complex128)[np.newaxis, np.newaxis, :],
+                    (1, n_wl, n_modes),
+                ).copy()
+    if raw_scales is None and state is not None:
+        from nullsim.stages._static_field import delay_line_complex_factors
+
+        raw_scales = delay_line_complex_factors(
+            state,
+            n_modes=n_modes,
+            n_wl=n_wl,
+            design_index=None,
+            require_field_applied=False,
+        )
+    if raw_scales is None:
+        return None
+    normed = power_normalized_factors(raw_scales, base_amplitudes)
+    if np.allclose(normed, 1.0, rtol=1.0e-12, atol=1.0e-12):
+        return None
+    return normed
 
 
 def _static_arm_factors(
     sensitivity: Mapping[str, Any],
     base_amplitudes: NDArray[np.float64],
     n_wl: int,
+    *,
+    state: SimulationState | None = None,
 ) -> _ArmFactors | None:
-    """The static fiber factors sensitivity applied, one set per chip arm.
+    """Per-arm static fiber factors and optional complex transport states.
 
     Each arm's factors are divided, per bin, by their power-weighted RMS
     over ``base_amplitudes``, so a factor rescales no power: the detected
     stellar rate already carries the field-applied fiber transmission, and
     sensitivity likewise normalizes each arm by its transported stellar
     power. The arms are separate chips whose powers add, so every leak is
-    evaluated per arm and combined with the arm weights.
+    evaluated per arm and combined with the arm weights — including dual-PBS
+    runs with no static fiber dispersion (unity factors, multi-arm weights).
     """
 
-    raw = sensitivity.get("static_field_factors")
-    if raw is None:
-        return None
-    factors = np.asarray(raw, dtype=np.complex128)
     n_modes = int(base_amplitudes.size)
-    if factors.ndim != 3 or factors.shape[1:] != (n_wl, n_modes):
-        raise ValueError(
-            "characterization: sensitivity static_field_factors has shape "
-            f"{factors.shape}; expected (n_arms, {n_wl}, {n_modes})."
-        )
-    weights = np.asarray(
-        sensitivity.get("unitary_arm_weights", np.full(factors.shape[0], 1.0)),
-        dtype=np.float64,
+    raw = sensitivity.get("static_field_factors")
+    raw_weights = sensitivity.get("unitary_arm_weights")
+    transport = _transport_scales_for_characterization(
+        state=state,
+        sensitivity=sensitivity,
+        base_amplitudes=base_amplitudes,
+        n_wl=n_wl,
     )
+    if raw is not None:
+        factors = np.asarray(raw, dtype=np.complex128)
+        if factors.ndim != 3 or factors.shape[1:] != (n_wl, n_modes):
+            raise ValueError(
+                "characterization: sensitivity static_field_factors has shape "
+                f"{factors.shape}; expected (n_arms, {n_wl}, {n_modes})."
+            )
+        norm_factors = power_normalized_factors(factors, base_amplitudes)
+        n_arms = int(norm_factors.shape[0])
+        weights = np.asarray(
+            raw_weights if raw_weights is not None else np.ones(n_arms, dtype=np.float64),
+            dtype=np.float64,
+        )
+        weights = weights / np.sum(weights)
+    else:
+        n_arms = 1
+        weights = np.ones(1, dtype=np.float64)
+        if raw_weights is not None:
+            w_arr = np.asarray(raw_weights, dtype=np.float64)
+            if (
+                w_arr.ndim == 1
+                and w_arr.size > 0
+                and np.all(np.isfinite(w_arr))
+                and np.all(w_arr >= 0.0)
+                and float(np.sum(w_arr)) > 0.0
+            ):
+                n_arms = int(w_arr.size)
+                weights = w_arr / float(np.sum(w_arr))
+        if n_arms <= 1 and transport is None:
+            return None
+        norm_factors = np.ones((n_arms, n_wl, n_modes), dtype=np.complex128)
+
+    arm_az_factors: NDArray[np.complex128] | None = None
+    if transport is not None:
+        n_az = int(transport.shape[0])
+        arm_az_factors = np.empty((n_arms, n_az, n_wl, n_modes), dtype=np.complex128)
+        for arm_idx in range(n_arms):
+            prod = norm_factors[arm_idx][np.newaxis, :, :] * transport
+            arm_az_factors[arm_idx] = power_normalized_factors(prod, base_amplitudes)
+
+    weights_per_wl: NDArray[np.float64] | None = None
+    if state is not None and n_arms > 1:
+        from nullsim.stages._static_field import unitary_arm_weights_per_wavelength
+
+        weights_per_wl = unitary_arm_weights_per_wavelength(
+            state, n_arms, n_wl, fallback_weights=weights,
+        )
+
     return _ArmFactors(
-        factors=power_normalized_factors(factors, base_amplitudes),
-        weights=weights / np.sum(weights),
+        factors=norm_factors,
+        weights=weights,
+        arm_az_factors=arm_az_factors,
+        weights_per_wl=weights_per_wl,
     )
 
 
@@ -1135,20 +1963,47 @@ def _with_static_factor(
     arms: _ArmFactors | None,
     wl_index: int,
 ) -> NDArray[np.complex128]:
-    """Optimizer rows for one bin: the field rows of every arm, stacked.
+    """Optimizer rows for one bin: the field rows of every arm (and transport
+    azimuth state when present), stacked.
 
-    Arm ``a`` contributes ``sqrt(w_a) f_a * rows``. The optimizer's leak is
-    summed row power over summed input power, and each arm's rows carry the
-    same power, so that leak is the arm-weighted sum of per-arm leaks.
+    Arm ``a`` and azimuth ``z`` contribute ``sqrt(w_{a,wl} / n_az) f_{a,z} * rows``.
     """
 
     if arms is None:
         return field
     rows = np.atleast_2d(field)
+    bin_weights = (
+        arms.weights_per_wl[:, wl_index]
+        if arms.weights_per_wl is not None and wl_index < arms.weights_per_wl.shape[1]
+        else arms.weights
+    )
+    if arms.arm_az_factors is not None:
+        n_az = int(arms.arm_az_factors.shape[1])
+        return np.concatenate([
+            math.sqrt(max(float(weight), 0.0) / float(n_az)) * rows * arms.arm_az_factors[arm_idx, az_idx, wl_index]
+            for arm_idx, weight in enumerate(bin_weights)
+            for az_idx in range(n_az)
+        ])
     return np.concatenate([
-        math.sqrt(float(weight)) * rows * arm_factor[wl_index]
-        for weight, arm_factor in zip(arms.weights, arms.factors, strict=True)
+        math.sqrt(max(float(weight), 0.0)) * rows * arm_factor[wl_index]
+        for weight, arm_factor in zip(bin_weights, arms.factors, strict=True)
     ])
+
+
+def _resolved_disk_weighting(
+    disk_weighting: Literal["equalized", "physical"] | None,
+    disk_kernel_order: int,
+) -> Literal["equalized", "physical"]:
+    """Resolve optional ``disk_weighting`` against ``disk_kernel_order``.
+
+    Defaults to ``"physical"`` for ``disk_kernel_order <= 1`` and
+    ``"equalized"`` when Taylor derivative rows (``disk_kernel_order >= 2``)
+    are requested without an explicit weighting override.
+    """
+
+    if disk_weighting is not None:
+        return disk_weighting
+    return "equalized" if int(disk_kernel_order) >= 2 else "physical"
 
 
 def _tracker_field(
@@ -1156,50 +2011,213 @@ def _tracker_field(
     arms: _ArmFactors | None,
     design_index: int,
 ) -> NDArray[np.complex128]:
-    """On-axis field for the tracker terms: the first arm's, at full power."""
+    """On-axis fields for the tracker terms across all arms and delay states.
 
-    field = base_amplitudes.astype(np.complex128)
-    return field if arms is None else field * arms.factors[0, design_index]
-
-
-def _arm_combined(
-    evaluate: Callable[[NDArray[np.complex128]], Any],
-    u_stack: NDArray[np.complex128],
-    arms: _ArmFactors | None,
-) -> Any:
-    """Evaluate on each arm's ``U(l) diag(f_a(l))`` and weight the results.
-
-    Results are power fractions, rates, or (for the realized-floor RMS) a
-    leak RMS; the arms share the piston draws, so their leak fluctuations
-    are combined as fully correlated, ``sum_a w_a rms_a``.
+    Returns ``(n_modes,)`` without arm factors, ``(1, n_arms, n_modes)`` with
+    static per-arm factors, or ``(n_az, n_arms, n_modes)`` when azimuth-resolved
+    delay states are active. Each arm ``a`` is scaled by ``sqrt(w_a)`` so every
+    delay state preserves full starlight power while keeping arms separately
+    detected.
     """
 
+    field = base_amplitudes.astype(np.complex128)
     if arms is None:
-        return evaluate(u_stack)
+        return field
+    if (
+        arms.weights_per_wl is not None
+        and arms.weights_per_wl.ndim == 2
+        and design_index < arms.weights_per_wl.shape[1]
+    ):
+        arm_weights_at_design = np.asarray(
+            arms.weights_per_wl[:, design_index], dtype=np.float64
+        )
+    else:
+        arm_weights_at_design = np.asarray(arms.weights, dtype=np.float64)
+    arm_scales = np.sqrt(np.maximum(arm_weights_at_design, 0.0))
+    if arms.arm_az_factors is not None:
+        factors_at_wl = arms.arm_az_factors[:, :, design_index, :]
+        scaled = (
+            factors_at_wl
+            * arm_scales[:, np.newaxis, np.newaxis]
+            * field[np.newaxis, np.newaxis, :]
+        )
+        return np.transpose(scaled, (1, 0, 2)).astype(np.complex128, copy=False)
+    factors_at_wl = arms.factors[:, design_index, :]
+    scaled = factors_at_wl * arm_scales[:, np.newaxis] * field[np.newaxis, :]
+    return scaled[np.newaxis, :, :].astype(np.complex128, copy=False)
+
+
+def _combine_arm_realized_floors(
+    details: list[dict[str, Any]],
+    weights: NDArray[np.float64],
+) -> tuple[float, str, float | None]:
+    """Combine per-arm retuned realized floors with paired MC samples and
+    shared- or independent-actuator bias cross-variance."""
+
+    floor = float(
+        sum(float(w) * float(d["floor"]) for w, d in zip(weights, details, strict=True))
+    )
+    model = str(details[0]["model"])
+    if any(d["var_mc"] is None for d in details):
+        return floor, model, None
+    if all(d["band_samples"] is not None for d in details):
+        paired = sum(
+            float(w) * np.asarray(d["band_samples"], dtype=np.float64)
+            for w, d in zip(weights, details, strict=True)
+        )
+        var_mc_tot = float(np.mean(np.var(paired, axis=1)))
+    else:
+        rms_mc = sum(
+            float(w) * math.sqrt(max(float(d["var_mc"]), 0.0))
+            for w, d in zip(weights, details, strict=True)
+        )
+        var_mc_tot = float(rms_mc * rms_mc)
+    if len(details) > 1 and bool(details[0].get("trim_shared_arms", False)):
+        d_comb = float(
+            sum(
+                float(w) * float(d.get("bias_d", 0.0))
+                for w, d in zip(weights, details, strict=True)
+            )
+        )
+        bias_tot = float(
+            sum(
+                float(w) * float(d.get("bias_leakage", 0.0))
+                for w, d in zip(weights, details, strict=True)
+            )
+        )
+        if d_comb > 0.0 and bias_tot > 0.0:
+            if all(d.get("bias_g") is not None for d in details):
+                g_comb = sum(
+                    float(w) * np.asarray(d["bias_g"], dtype=np.float64)
+                    for w, d in zip(weights, details, strict=True)
+                )
+                s_comb = float(np.mean(np.sum(np.var(g_comb, axis=1), axis=1)))
+            else:
+                s_comb = float(
+                    sum(
+                        float(w) * math.sqrt(max(float(d.get("bias_s", 0.0)), 0.0))
+                        for w, d in zip(weights, details, strict=True)
+                    )
+                ) ** 2
+            cross_var_tot = 4.0 * bias_tot * s_comb / d_comb
+        else:
+            cross_var_tot = 0.0
+    else:
+        cross_var_tot = float(
+            sum(
+                (float(w) ** 2) * float(d["cross_var"])
+                for w, d in zip(weights, details, strict=True)
+            )
+        )
+    return floor, model, math.sqrt(max(var_mc_tot + cross_var_tot, 0.0))
+
+
+_SCALAR_WEIGHT_ONLY_KEYS: frozenset[str] = frozenset(
+    {"planet_rate_by_wavelength_hz"}
+)
+
+
+def _arm_combined_with_index(
+    evaluate: Callable[[NDArray[np.complex128], int], dict[str, Any]],
+    u_stack: NDArray[np.complex128],
+    arms: _ArmFactors | None,
+    *,
+    key_weights: Mapping[str, NDArray[np.float64]] | None = None,
+) -> dict[str, Any]:
+    """Evaluate per arm with its index and combine paired MC leakage samples
+    plus shared- or independent-actuator bias cross-variance."""
+
+    if arms is None:
+        raw = evaluate(u_stack, 0)
+        out = {k: v for k, v in raw.items() if k != "realized_floor_detail"}
+        details = [raw["realized_floor_detail"]]
+        out["realized_floor"] = _combine_arm_realized_floors(
+            details, np.array([1.0], dtype=np.float64),
+        )
+        out["realized_floor_details"] = details
+        return out
     results = [
-        evaluate(u_stack * arm_factor.T[np.newaxis])
-        for arm_factor in arms.factors
+        evaluate(u_stack * arm_factor.T[np.newaxis], arm_index)
+        for arm_index, arm_factor in enumerate(arms.factors)
     ]
-    return _weighted_combine(results, arms.weights)
+    out = _weighted_combine(
+        [{k: v for k, v in r.items() if k != "realized_floor_detail"} for r in results],
+        arms.weights,
+        per_wl_weights=arms.weights_per_wl,
+        key_weights=key_weights,
+    )
+    details = [r["realized_floor_detail"] for r in results]
+    out["realized_floor"] = _combine_arm_realized_floors(
+        details,
+        arms.weights,
+    )
+    out["realized_floor_details"] = details
+    return out
 
 
-def _weighted_combine(results: list[Any], weights: NDArray[np.float64]) -> Any:
+def _weighted_combine(
+    results: list[Any],
+    weights: NDArray[np.float64],
+    *,
+    per_wl_weights: NDArray[np.float64] | None = None,
+    key_weights: Mapping[str, NDArray[np.float64]] | None = None,
+) -> Any:
     first = results[0]
     if isinstance(first, dict):
-        return {
-            key: _weighted_combine([result[key] for result in results], weights)
-            for key in first
-        }
+        combined_dict: dict[str, Any] = {}
+        for key in first:
+            override = key_weights.get(key) if key_weights is not None else None
+            if override is not None:
+                ov_arr = np.asarray(override, dtype=np.float64)
+                combined_dict[key] = _weighted_combine(
+                    [result[key] for result in results],
+                    ov_arr if ov_arr.ndim == 1 else weights,
+                    per_wl_weights=ov_arr if ov_arr.ndim == 2 else None,
+                    key_weights=key_weights,
+                )
+            elif key in _SCALAR_WEIGHT_ONLY_KEYS:
+                combined_dict[key] = _weighted_combine(
+                    [result[key] for result in results],
+                    weights,
+                    per_wl_weights=None,
+                    key_weights=key_weights,
+                )
+            else:
+                combined_dict[key] = _weighted_combine(
+                    [result[key] for result in results],
+                    weights,
+                    per_wl_weights=per_wl_weights,
+                    key_weights=key_weights,
+                )
+        return combined_dict
     if isinstance(first, tuple):
         return tuple(
-            _weighted_combine(list(parts), weights) for parts in zip(*results, strict=True)
+            _weighted_combine(
+                list(parts),
+                weights,
+                per_wl_weights=per_wl_weights,
+                key_weights=key_weights,
+            )
+            for parts in zip(*results, strict=True)
         )
     if first is None or isinstance(first, str):
         return first
-    combined = sum(
-        float(weight) * np.asarray(result, dtype=np.float64)
-        for weight, result in zip(weights, results, strict=True)
-    )
+    first_arr = np.asarray(first, dtype=np.float64)
+    if (
+        per_wl_weights is not None
+        and first_arr.ndim == 1
+        and per_wl_weights.ndim == 2
+        and per_wl_weights.shape == (len(results), first_arr.size)
+    ):
+        combined = sum(
+            per_wl_weights[idx] * np.asarray(result, dtype=np.float64)
+            for idx, result in enumerate(results)
+        )
+    else:
+        combined = sum(
+            float(weight) * np.asarray(result, dtype=np.float64)
+            for weight, result in zip(weights, results, strict=True)
+        )
     return float(combined) if np.ndim(combined) == 0 else combined
 
 
@@ -1240,6 +2258,7 @@ def _mkid_spectrograph_payload(
     servo_bw_hz: float,
     sky_rate_hz_per_spectro_port: float,
     snr_limited_max_r: float,
+    n_pol_arms: int = 1,
 ) -> tuple[float, dict[str, Any]]:
     mkid_r_ref = float(detector["resolving_power_ref"])
     mkid_lambda_ref_um = float(detector["lambda_ref_um"])
@@ -1250,6 +2269,8 @@ def _mkid_spectrograph_payload(
             mkid_lambda_ref_um,
         )[0]
     )
+    n_ports = max(int(params.n_spectro_ports), 1)
+    n_arms = max(int(n_pol_arms), 1)
     mkid_snr_per_bin = per_bin_snr(
         planet_rate_total_hz=planet_signal_rate_hz,
         leakage_rate_total_hz=leakage_rate_hz,
@@ -1258,12 +2279,12 @@ def _mkid_spectrograph_payload(
         band_bandwidth_m=band_bandwidth_m,
         resolving_power=mkid_r,
         integration_time_s=integration_time_s,
-        dark_rate_hz_per_pixel=params.n_dark_count_hz,
-        n_spectro_pixels=params.n_spectro_pixels,
+        dark_rate_hz_per_pixel=params.n_dark_count_hz * n_arms,
+        n_spectro_pixels=int(params.n_spectro_pixels) * n_ports,
         pixels_per_resolution_element=1,
         null_instability=null_instability,
         servo_bandwidth_hz=servo_bw_hz,
-        sky_rate_hz_per_spectro_port=sky_rate_hz_per_spectro_port,
+        sky_rate_hz_per_spectro_port=sky_rate_hz_per_spectro_port * n_ports,
         leakage_drift_fraction=params.leakage_drift_fraction,
         leakage_drift_correlation_time_s=params.leakage_drift_correlation_time_s,
     )
@@ -1283,15 +2304,10 @@ def _mkid_spectrograph_payload(
         "mkid_lambda_ref_um": mkid_lambda_ref_um,
         "mkid_pixels_per_resolution_element": 1,
         # Per-bin detector dark exactly as per_bin_snr charges it above
-        # (dark_rate_hz_per_pixel * n_spectro_pixels). Published so downstream
-        # consumers do not have to reconstruct it from the band-total D, which
-        # scales with n_spectro_ports rather than n_spectro_pixels and
-        # undercounts whenever n_spectro_pixels > 1. characterization.hdc_ccf
-        # will need this once its phase-2 MKID path lands; it refuses MKID
-        # payloads today.
+        # (dark_rate_hz_per_pixel * n_pol_arms * n_spectro_pixels * n_spectro_ports).
         "mkid_n_spectro_pixels": int(params.n_spectro_pixels),
         "mkid_dark_rate_hz_per_bin_total": float(
-            params.n_dark_count_hz * int(params.n_spectro_pixels)
+            params.n_dark_count_hz * n_arms * int(params.n_spectro_pixels) * n_ports
         ),
         "mkid_snr_per_bin": float(mkid_snr_per_bin),
         "mkid_min_snr_per_bin": float(mkid_snr_per_bin),
@@ -1310,12 +2326,14 @@ def _awg_spectrograph_payload(
     servo_bw_hz: float,
     sky_rate_hz_per_spectro_port: float,
     snr_limited_max_r: float,
+    n_pol_arms: int = 1,
 ) -> tuple[float, dict[str, Any]]:
     awg_resolving_power = (
         float(params.awg_resolving_power)
         if params.awg_resolving_power is not None
         else _DEFAULT_AWG_RESOLVING_POWER
     )
+    n_arms = max(int(n_pol_arms), 1)
     awg = awg_spectrum(
         planet_rate_total_hz=planet_signal_rate_hz,
         leakage_rate_total_hz=leakage_rate_hz,
@@ -1325,7 +2343,7 @@ def _awg_spectrograph_payload(
         band_lambda_m=wl_design_m,
         band_bandwidth_m=band_bandwidth_m,
         integration_time_s=integration_time_s,
-        dark_rate_hz_per_pixel=params.n_dark_count_hz,
+        dark_rate_hz_per_pixel=params.n_dark_count_hz * n_arms,
         n_detector_pixels_per_bin=(
             params.n_spectro_pixels * params.n_spectro_ports
         ),
@@ -1568,6 +2586,121 @@ def _realized_spectro_floor(
     return float(dynamic_floor * spectro_port_count / null_port_count)
 
 
+def _realized_spectro_floor_detail_for_stack(
+    *,
+    sensitivity: dict[str, Any],
+    u_stack: NDArray[np.complex128],
+    base_amplitudes: NDArray[np.float64],
+    spectro_idx: NDArray[np.intp],
+    wavelengths_m: NDArray[np.float64],
+    stellar_rate_weights: NDArray[np.float64],
+    n_dark_ports: int,
+    n_spectro_ports: int,
+    arm_index: int = 0,
+    n_arms: int = 1,
+    stellar_field_factors: NDArray[np.complex128] | None = None,
+    include_piston: bool = True,
+    include_fiber: bool = True,
+    include_amplitude: bool = True,
+    include_fiber_phase_noise: bool = True,
+    include_common_local_cross: bool = True,
+) -> dict[str, Any]:
+    """Return per-arm retuned dynamic floor detail for exact multi-arm combination."""
+
+    retuned = _retuned_spectro_dynamic_floor(
+        sensitivity=sensitivity,
+        u_stack=u_stack,
+        base_amplitudes=base_amplitudes,
+        spectro_idx=spectro_idx,
+        wavelengths_m=wavelengths_m,
+        stellar_rate_weights=stellar_rate_weights,
+        arm_index=arm_index,
+        n_arms=n_arms,
+        stellar_field_factors=stellar_field_factors,
+        include_piston=include_piston,
+        include_fiber=include_fiber,
+        include_amplitude=include_amplitude,
+        include_fiber_phase_noise=include_fiber_phase_noise,
+        include_common_local_cross=include_common_local_cross,
+    )
+    override_extra = _spectro_override_extra(
+        sensitivity=sensitivity,
+        n_dark_ports=n_dark_ports,
+        n_spectro_ports=n_spectro_ports,
+    )
+    if retuned is not None:
+        retuned_floor, var_mc, mc_result, band_samples = retuned
+        bias_leakage = _spectro_bias_leakage(
+            sensitivity=sensitivity,
+            n_dark_ports=n_dark_ports,
+            n_spectro_ports=n_spectro_ports,
+            arm_index=arm_index,
+        )
+        bias_s = 0.0
+        bias_d = 0.0
+        bias_g: NDArray[np.float64] | None = None
+        if mc_result is None:
+            cross_var = 0.0
+        else:
+            norm_weights = (
+                np.asarray(stellar_rate_weights, dtype=np.float64)
+                / float(np.sum(stellar_rate_weights))
+            )
+            bias_s, bias_d = bias_cross_moments(mc_result, norm_weights)
+            cross_var = (
+                4.0 * float(bias_leakage) * bias_s / bias_d
+                if bias_leakage > 0.0 and bias_d > 0.0
+                else 0.0
+            )
+            dev = mc_result.dark_field_deviations
+            resp = mc_result.bias_dark_response
+            if dev is not None and resp is not None:
+                n_az_r = int(mc_result.n_azimuths)
+                n_wl_r, n_samp_r, n_dk_r = dev.shape
+                per_az_r = dev.reshape(
+                    n_wl_r, n_az_r, n_samp_r // n_az_r, n_dk_r,
+                )
+                bias_g = np.einsum(
+                    "l,aldk,lard->ark",
+                    norm_weights,
+                    resp.conj(),
+                    per_az_r,
+                ).imag
+        return {
+            "floor": float(retuned_floor + override_extra),
+            "model": (
+                "retuned spectro unitary realized-null MC using the upstream "
+                "piston/scintillation covariance, with detection-mode static "
+                "terms removed; photon-weighted over the band"
+            ),
+            "var_mc": float(var_mc),
+            "cross_var": float(cross_var),
+            "band_samples": band_samples,
+            "bias_s": float(bias_s),
+            "bias_d": float(bias_d),
+            "bias_g": bias_g,
+            "bias_leakage": float(bias_leakage),
+            "trim_shared_arms": bool(sensitivity.get("trim_shared_arms", False)),
+            "mc_result": mc_result,
+        }
+    return {
+        "floor": _realized_spectro_floor(
+            sensitivity=sensitivity,
+            n_dark_ports=n_dark_ports,
+            n_spectro_ports=n_spectro_ports,
+        ),
+        "model": (
+            "legacy upstream realized dynamic floor after removing detection-chip "
+            "static terms, assigned to retuned spectro ports in proportion to "
+            "their share of the detection dark-port set"
+        ),
+        "var_mc": None,
+        "cross_var": 0.0,
+        "band_samples": None,
+        "mc_result": None,
+    }
+
+
 def _realized_spectro_floor_for_stack(
     *,
     sensitivity: dict[str, Any],
@@ -1586,59 +2719,17 @@ def _realized_spectro_floor_for_stack(
     ``None`` on the legacy path where the retuned MC cannot run.
     """
 
-    retuned = _retuned_spectro_dynamic_floor(
+    detail = _realized_spectro_floor_detail_for_stack(
         sensitivity=sensitivity,
         u_stack=u_stack,
         base_amplitudes=base_amplitudes,
         spectro_idx=spectro_idx,
         wavelengths_m=wavelengths_m,
         stellar_rate_weights=stellar_rate_weights,
-    )
-    override_extra = _spectro_override_extra(
-        sensitivity=sensitivity,
         n_dark_ports=n_dark_ports,
         n_spectro_ports=n_spectro_ports,
     )
-    if retuned is not None:
-        retuned_floor, var_mc, mc_result = retuned
-        # Issue 19 bias cross term (tests/physics/notes/sensitivity_null.md):
-        # the setpoint/dither offset, i.i.d. across chip input phases, beats
-        # linearly with each draw's static-subtracted spectro-row field.
-        bias_leakage = _spectro_bias_leakage(
-            sensitivity=sensitivity,
-            n_dark_ports=n_dark_ports,
-            n_spectro_ports=n_spectro_ports,
-        )
-        cross_var = (
-            0.0
-            if mc_result is None
-            else bias_cross_variance(
-                mc_result,
-                np.asarray(stellar_rate_weights, dtype=np.float64)
-                / float(np.sum(stellar_rate_weights)),
-                bias_leakage,
-            )
-        )
-        leak_rms = math.sqrt(var_mc + cross_var)
-        return (
-            float(retuned_floor + override_extra),
-            "retuned spectro unitary realized-null MC using the upstream "
-            "piston/scintillation covariance, with detection-mode static "
-            "terms removed; photon-weighted over the band",
-            leak_rms,
-        )
-
-    return (
-        _realized_spectro_floor(
-            sensitivity=sensitivity,
-            n_dark_ports=n_dark_ports,
-            n_spectro_ports=n_spectro_ports,
-        ),
-        "legacy upstream realized dynamic floor after removing detection-chip "
-        "static terms, assigned to retuned spectro ports in proportion to "
-        "their share of the detection dark-port set",
-        None,
-    )
+    return _combine_arm_realized_floors([detail], np.array([1.0], dtype=np.float64))
 
 
 def _spectro_null_instability(
@@ -1664,9 +2755,25 @@ def _spectro_null_instability(
     return float(cv), "retuned spectro port band-leakage RMS / spectro_leak_fraction"
 
 
+def _arm_local_fiber_cov_for_arm(
+    sensitivity: Mapping[str, Any],
+    arm_index: int,
+) -> NDArray[np.float64] | None:
+    """Return the per-arm fiber covariance when published, else the shared 2D matrix."""
+
+    per_arm = sensitivity.get("arm_local_fiber_opd_covariance_m2_per_arm")
+    if per_arm is not None:
+        arr = np.asarray(per_arm, dtype=np.float64)
+        if arr.ndim == 3 and 0 <= int(arm_index) < arr.shape[0] and arr.shape[1] == arr.shape[2]:
+            return np.asarray(arr[int(arm_index)], dtype=np.float64)
+    return _optional_matrix(sensitivity.get("arm_local_fiber_opd_covariance_m2"))
+
+
 def _mc_piston_opd_covariance_m2(
     sensitivity: dict[str, Any],
     n_modes: int,
+    *,
+    arm_index: int = 0,
 ) -> NDArray[np.float64] | None:
     """Per-mode piston covariance the retuned realized-floor MC draws from.
 
@@ -1677,14 +2784,39 @@ def _mc_piston_opd_covariance_m2(
     n_per_az = _optional_int(sensitivity.get("n_realizations_per_azimuth"))
     if n_per_az is None or n_per_az <= 0:
         return None
+    shared_cov = _optional_matrix(sensitivity.get("shared_piston_opd_covariance_m2"))
+    arm_local_cov = _arm_local_fiber_cov_for_arm(sensitivity, arm_index)
+    joint_total = _optional_matrix(
+        sensitivity.get("total_piston_opd_covariance_m2_joint")
+    )
+    n_phys_ref = (
+        int(shared_cov.shape[0])
+        if shared_cov is not None
+        else (int(arm_local_cov.shape[0]) if arm_local_cov is not None else 0)
+    )
+    if (
+        joint_total is not None
+        and n_phys_ref > 0
+        and joint_total.shape[0] % n_phys_ref == 0
+        and (int(arm_index) + 1) * n_phys_ref <= joint_total.shape[0]
+    ):
+        sl_a = slice(int(arm_index) * n_phys_ref, (int(arm_index) + 1) * n_phys_ref)
+        blk = joint_total[sl_a, sl_a]
+        total_cov = 0.5 * (blk + blk.T)
+    elif (
+        shared_cov is not None
+        and arm_local_cov is not None
+        and shared_cov.shape == arm_local_cov.shape
+    ):
+        total_cov = shared_cov + arm_local_cov
+    else:
+        total_cov = _optional_matrix(sensitivity.get("ao_piston_opd_covariance_m2"))
     return mode_piston_opd_covariance_m2(
         n_modes=n_modes,
         opd_rms_per_sub_m=_optional_array_or_scalar(
             sensitivity.get("ao_piston_opd_rms_per_sub_m"), default=0.0,
         ),
-        opd_covariance_m2=_optional_matrix(
-            sensitivity.get("ao_piston_opd_covariance_m2")
-        ),
+        opd_covariance_m2=total_cov,
         mode_group_indices=_optional_index_array(
             sensitivity.get("realized_null_mode_group_indices"), n_modes=n_modes,
         ),
@@ -1699,16 +2831,24 @@ def _retuned_spectro_dynamic_floor(
     spectro_idx: NDArray[np.intp],
     wavelengths_m: NDArray[np.float64],
     stellar_rate_weights: NDArray[np.float64],
-) -> tuple[float, float, Any] | None:
+    arm_index: int = 0,
+    n_arms: int = 1,
+    stellar_field_factors: NDArray[np.complex128] | None = None,
+    include_piston: bool = True,
+    include_fiber: bool = True,
+    include_amplitude: bool = True,
+    include_fiber_phase_noise: bool = True,
+    include_common_local_cross: bool = True,
+) -> tuple[float, float, Any, NDArray[np.float64] | None] | None:
     """Return the retuned port's band leakage statistics.
 
-    Returns ``(floor, var_mc, mc)``. Both use per-realization band leakage
-    ``L_r = sum_k w_k N_kr`` with ``w`` the normalized detected stellar rate
-    per bin: the floor is ``E[L] - L_static`` and ``var_mc`` the
+    Returns ``(floor, var_mc, mc, band_samples)``. Both use per-realization
+    band leakage ``L_r = sum_k w_k N_kr`` with ``w`` the normalized detected
+    stellar rate per bin: the floor is ``E[L] - L_static`` and ``var_mc`` the
     within-azimuth variance of ``L_r``. ``mc`` is the MC result with its
     dark fields, which sets the bias cross term (``None`` when the MC is
-    disabled). The MC shares one piston draw across wavelength bins, so the
-    bins are paired realizations.
+    disabled). Shared atmospheric/AO disturbances use ``mc_seed`` while
+    post-PBS arm-local fiber disturbances use a per-arm seed.
     """
 
     n_per_az = _optional_int(sensitivity.get("n_realizations_per_azimuth"))
@@ -1716,59 +2856,161 @@ def _retuned_spectro_dynamic_floor(
         return None
 
     n_modes = int(base_amplitudes.size)
-    piston_covariance = _optional_matrix(
-        sensitivity.get("ao_piston_opd_covariance_m2")
+    shared_covariance = _optional_matrix(
+        sensitivity.get("shared_piston_opd_covariance_m2")
+    )
+    arm_local_covariance = _arm_local_fiber_cov_for_arm(sensitivity, arm_index)
+    if shared_covariance is not None and arm_local_covariance is not None:
+        piston_covariance = shared_covariance if include_piston else None
+        arm_local_covariance = arm_local_covariance if include_fiber else None
+    else:
+        piston_covariance = (
+            _optional_matrix(sensitivity.get("ao_piston_opd_covariance_m2"))
+            if include_piston
+            else None
+        )
+        arm_local_covariance = None
+    piston_rms = (
+        _optional_array_or_scalar(
+            sensitivity.get("ao_piston_opd_rms_per_sub_m"),
+            default=0.0,
+        )
+        if include_piston
+        else 0.0
     )
     mode_group_indices = _optional_index_array(
         sensitivity.get("realized_null_mode_group_indices"),
         n_modes=n_modes,
     )
-    scintillation = _optional_array_or_scalar(
-        sensitivity.get("scintillation_index_per_sub"), default=0.0,
+    scintillation = (
+        _optional_array_or_scalar(
+            sensitivity.get("scintillation_index_per_sub"), default=0.0,
+        )
+        if include_amplitude
+        else 0.0
     )
+    fiber_phase_rms = (
+        float(_optional_float(sensitivity.get("fiber_phase_noise_rms_rad")) or 0.0)
+        if include_fiber_phase_noise
+        else 0.0
+    )
+    base_seed = _optional_int(sensitivity.get("mc_seed"))
+    arm_local_seed = (
+        None
+        if (base_seed is None or (n_arms <= 1 and arm_local_covariance is None))
+        else int(base_seed) + 1_000_003 * (int(arm_index) + 1)
+    )
+    if stellar_field_factors is not None:
+        stellar_field_mc = (
+            np.asarray(base_amplitudes, dtype=np.complex128)[np.newaxis, np.newaxis, :]
+            * np.asarray(stellar_field_factors, dtype=np.complex128)
+        )
+    else:
+        stellar_field_mc = np.asarray(base_amplitudes, dtype=np.complex128)
+
+    arm_local_draws_m: NDArray[np.float64] | None = None
+    joint_seed_offset = 7_919_003
+    total_joint_cov = _optional_matrix(
+        sensitivity.get("total_piston_opd_covariance_m2_joint")
+    )
+    joint_cov = _optional_matrix(
+        sensitivity.get("arm_local_fiber_opd_covariance_m2_joint")
+    )
+    if (
+        include_common_local_cross
+        and include_piston
+        and include_fiber
+        and arm_local_covariance is not None
+        and total_joint_cov is not None
+        and n_per_az > 0
+        and base_seed is not None
+        and total_joint_cov.shape[0] % max(n_arms, 1) == 0
+    ):
+        n_phys_j = total_joint_cov.shape[0] // max(n_arms, 1)
+        n_az_mc = int(stellar_field_mc.shape[0]) if stellar_field_mc.ndim in (2, 3) else 1
+        joint_draws = draw_correlated_opd_realizations(
+            total_joint_cov,
+            n_azimuths=n_az_mc,
+            n_per_az=n_per_az,
+            seed=int(base_seed) + joint_seed_offset,
+        )
+        arm_local_draws_m = joint_draws[
+            :, :, int(arm_index) * n_phys_j : (int(arm_index) + 1) * n_phys_j
+        ]
+        piston_covariance = None
+        piston_rms = 0.0
+        arm_local_covariance = None
+    elif (
+        include_fiber
+        and arm_local_covariance is not None
+        and joint_cov is not None
+        and n_arms > 1
+        and n_per_az > 0
+        and base_seed is not None
+        and joint_cov.shape[0] % n_arms == 0
+    ):
+        n_phys_j = joint_cov.shape[0] // n_arms
+        n_az_mc = int(stellar_field_mc.shape[0]) if stellar_field_mc.ndim in (2, 3) else 1
+        joint_draws = draw_correlated_opd_realizations(
+            joint_cov,
+            n_azimuths=n_az_mc,
+            n_per_az=n_per_az,
+            seed=int(base_seed) + joint_seed_offset,
+        )
+        arm_local_draws_m = joint_draws[
+            :, :, int(arm_index) * n_phys_j : (int(arm_index) + 1) * n_phys_j
+        ]
+        arm_local_covariance = None
 
     def run_mc(scintillation_index_per_sub: Any) -> Any:
         return realized_null_depth_mc(
             return_dark_fields=True,
             u_stack=np.asarray(u_stack, dtype=np.complex128),
-            stellar_field=np.asarray(base_amplitudes, dtype=np.complex128),
+            stellar_field=stellar_field_mc,
             dark_indices=np.asarray(spectro_idx, dtype=np.intp),
-            ao_piston_opd_rms_per_sub_m=_optional_array_or_scalar(
-                sensitivity.get("ao_piston_opd_rms_per_sub_m"),
-                default=0.0,
-            ),
+            ao_piston_opd_rms_per_sub_m=piston_rms,
             ao_piston_opd_covariance_m2=piston_covariance,
+            arm_local_piston_covariance_m2=arm_local_covariance,
+            arm_local_piston_draws_m=arm_local_draws_m,
+            arm_local_seed=arm_local_seed,
             wavelengths_m=np.asarray(wavelengths_m, dtype=np.float64),
             n_realizations_per_azimuth=n_per_az,
-            seed=_optional_int(sensitivity.get("mc_seed")),
+            seed=base_seed,
             scintillation_index_per_sub=scintillation_index_per_sub,
             mode_group_indices=mode_group_indices,
-            fiber_phase_noise_rms_rad=float(
-                _optional_float(sensitivity.get("fiber_phase_noise_rms_rad")) or 0.0
-            ),
+            fiber_phase_noise_rms_rad=fiber_phase_rms,
         )
 
     mc = run_mc(scintillation)
     if mc.samples_by_wavelength is None:  # MC disabled: no dynamic term
-        return 0.0, 0.0, None
+        return 0.0, 0.0, None, None
     weights = np.asarray(stellar_rate_weights, dtype=np.float64)
     weights = weights / np.sum(weights)
-    out = np.einsum("pmk,m->kp", u_stack, base_amplitudes.astype(np.complex128))
-    power = np.abs(out) ** 2
-    ideal_band = float(
-        weights @ (np.sum(power[:, spectro_idx], axis=1) / np.sum(power, axis=1))
-    )
+    if stellar_field_mc.ndim == 3:
+        out_3d = np.einsum("pmk,akm->akp", u_stack, stellar_field_mc)
+        pwr_3d = np.abs(out_3d) ** 2
+        ideal_per_wl = np.mean(
+            np.sum(pwr_3d[:, :, spectro_idx], axis=2) / np.sum(pwr_3d, axis=2),
+            axis=0,
+        )
+        ideal_band = float(weights @ ideal_per_wl)
+    else:
+        out = np.einsum("pmk,m->kp", u_stack, stellar_field_mc)
+        power = np.abs(out) ** 2
+        ideal_band = float(
+            weights @ (np.sum(power[:, spectro_idx], axis=1) / np.sum(power, axis=1))
+        )
 
-    def band_stats(result: Any) -> tuple[float, float]:
+    def band_stats(result: Any) -> tuple[float, float, NDArray[np.float64]]:
         samples = result.samples_by_wavelength.reshape(
             wavelengths_m.size, result.n_azimuths, result.n_realizations_per_azimuth,
         )
         band_leak = np.einsum("k,kar->ar", weights, samples)
         dynamic = max(float(np.mean(band_leak)) - ideal_band, 0.0)
-        return dynamic, float(np.mean(np.var(band_leak, axis=1)))
+        return dynamic, float(np.mean(np.var(band_leak, axis=1))), band_leak
 
-    floor, var_mc = band_stats(mc)
-    return floor, var_mc, mc
+    floor, var_mc, band_samples = band_stats(mc)
+    return floor, var_mc, mc, band_samples
 
 
 def _spectro_override_extra(
@@ -1790,12 +3032,21 @@ def _spectro_bias_leakage(
     sensitivity: dict[str, Any],
     n_dark_ports: int,
     n_spectro_ports: int,
+    arm_index: int | None = None,
 ) -> float:
     """Spectro ports' share of the setpoint-residual plus dither leakage."""
 
-    bias = float(_optional_float(sensitivity.get("null_setpoint_leakage")) or 0.0) + float(
-        _optional_float(sensitivity.get("setpoint_dither_leakage")) or 0.0
-    )
+    per_arm = sensitivity.get("bias_leakage_per_arm")
+    if (
+        arm_index is not None
+        and isinstance(per_arm, (list, tuple, np.ndarray))
+        and 0 <= int(arm_index) < len(per_arm)
+    ):
+        bias = float(per_arm[int(arm_index)])
+    else:
+        bias = float(_optional_float(sensitivity.get("null_setpoint_leakage")) or 0.0) + float(
+            _optional_float(sensitivity.get("setpoint_dither_leakage")) or 0.0
+        )
     return bias * max(int(n_spectro_ports), 0) / max(int(n_dark_ports), 1)
 
 
@@ -1824,6 +3075,60 @@ def _static_spectro_leak_fraction(
     return max(float(on_axis_null), float(disk_leak))
 
 
+def _resolve_subaperture_shape(
+    state: SimulationState,
+    sensitivity: Mapping[str, Any],
+) -> Literal["circle", "sector"]:
+    raw = sensitivity.get("subaperture_shape")
+    if raw is None:
+        packing = state.geometry.components.get("ao_subaperture_packing")
+        if isinstance(packing, Mapping):
+            raw = packing.get("subaperture_shape")
+    return "sector" if raw == "sector" else "circle"
+
+
+def _angular_coupling_power(
+    separation_rad: float,
+    sub_diameters_m: NDArray[np.float64],
+    wavelength_m: float,
+    subaperture_shape: Literal["circle", "sector"] = "circle",
+    *,
+    position_angle_rad: float | None = None,
+    sector_bisector_angles_rad: NDArray[np.float64] | None = None,
+    sector_design_wavelength_m: float | None = None,
+) -> NDArray[np.float64]:
+    if subaperture_shape == "sector":
+        if position_angle_rad is not None:
+            from nullsim.physics.planet_throughput import _default_sector_bisectors
+            bisectors = _default_sector_bisectors(
+                sub_diameters_m.size, sector_bisector_angles_rad,
+            )
+            amp = np.asarray(
+                keck_sector_angular_coupling_amplitude(
+                    separation_rad,
+                    float(wavelength_m),
+                    position_angle_rad=float(position_angle_rad),
+                    bisector_angle_rad=bisectors,
+                    return_complex=True,
+                    design_wavelength_m=sector_design_wavelength_m,
+                ),
+                dtype=np.complex128,
+            )
+            return np.asarray(np.abs(amp) ** 2, dtype=np.float64)
+        amp_scalar = float(
+            keck_sector_angular_coupling_amplitude(
+                separation_rad,
+                float(wavelength_m),
+                design_wavelength_m=sector_design_wavelength_m,
+            )
+        )
+        return np.full(sub_diameters_m.shape, amp_scalar * amp_scalar, dtype=np.float64)
+    return np.asarray(
+        angular_coupling_factor(separation_rad, sub_diameters_m, float(wavelength_m)),
+        dtype=np.float64,
+    )
+
+
 def _band_evaluated_spectro_metrics(
     *,
     u_stack: NDArray[np.complex128],
@@ -1842,13 +3147,18 @@ def _band_evaluated_spectro_metrics(
     stellar_angular_diameter_mas: float | None,
     piston_opd_covariance_m2: NDArray[np.float64] | None = None,
     fiber_phase_noise_rms_rad: float = 0.0,
+    mode_group_indices: NDArray[np.intp] | None = None,
+    subaperture_shape: Literal["circle", "sector"] = "circle",
+    sector_bisector_angles_rad: NDArray[np.float64] | None = None,
+    sector_design_wavelength_m: float | None = None,
 ) -> dict[str, Any]:
     """Evaluate deployed spectro leakage and planet signal over the band.
 
     With ``piston_opd_covariance_m2`` (the realized-floor MC's per-mode
     covariance) the planet throughput is the piston expectation
-    ``E|U_s(X exp(i phi))|^2`` with phase covariance ``k^2 C + sigma_f^2 I``,
-    ``k = 2 pi / lambda``, matching the piston the stellar floor carries.
+    ``E|U_s(X exp(i phi))|^2`` with phase covariance ``k^2 C + Sigma_fiber``,
+    ``k = 2 pi / lambda``, matching the piston and group-correlated fiber
+    phase noise the stellar floor carries.
     """
 
     expected_shape = (base_amplitudes.size, base_amplitudes.size, wavelengths_m.size)
@@ -1881,10 +3191,21 @@ def _band_evaluated_spectro_metrics(
     n_modes = base_amplitudes.size
     if piston_opd_covariance_m2 is None:
         opd_covariance = np.zeros((n_modes, n_modes), dtype=np.float64)
-        phase_noise_covariance = opd_covariance
     else:
         opd_covariance = np.asarray(piston_opd_covariance_m2, dtype=np.float64)
-        phase_noise_covariance = fiber_phase_noise_rms_rad**2 * np.eye(n_modes)
+    if float(fiber_phase_noise_rms_rad) > 0.0:
+        if mode_group_indices is not None:
+            groups = np.asarray(mode_group_indices, dtype=np.intp)
+            same_group = groups[:, None] == groups[None, :]
+            phase_noise_covariance = np.where(
+                same_group, float(fiber_phase_noise_rms_rad) ** 2, 0.0
+            )
+        else:
+            phase_noise_covariance = (
+                float(fiber_phase_noise_rms_rad) ** 2 * np.eye(n_modes)
+            )
+    else:
+        phase_noise_covariance = np.zeros((n_modes, n_modes), dtype=np.float64)
 
     for index, wavelength_m in enumerate(wavelengths_m):
         unitary = u_stack[:, :, index]
@@ -1905,6 +3226,9 @@ def _band_evaluated_spectro_metrics(
             wavelength_m=float(wavelength_m),
             separation_rad=separation_rad,
             position_angle_rad=position_angle_rad,
+            subaperture_shape=subaperture_shape,
+            sector_bisector_angles_rad=sector_bisector_angles_rad,
+            sector_design_wavelength_m=sector_design_wavelength_m,
         )
         planet_total = float(np.sum(np.abs(planet_field) ** 2))
         if planet_total > 0.0:
@@ -1916,9 +3240,14 @@ def _band_evaluated_spectro_metrics(
                 port_indices=spectro_idx,
                 phase_covariance_rad2=phase_covariance,
             ) / planet_total
-        ang_power_planet = np.asarray(
-            angular_coupling_factor(separation_rad, sub_diameters_m, wavelength_m),
-            dtype=np.float64,
+        ang_power_planet = _angular_coupling_power(
+            separation_rad,
+            sub_diameters_m,
+            wavelength_m,
+            subaperture_shape,
+            position_angle_rad=position_angle_rad,
+            sector_bisector_angles_rad=sector_bisector_angles_rad,
+            sector_design_wavelength_m=sector_design_wavelength_m,
         )
         planet_to_star_ratio[index] = (
             float(np.sum(aperture_weight * ang_power_planet)) / aperture_weight_sum

@@ -60,10 +60,12 @@ from dataclasses import dataclass
 __all__ = [
     "SCINTILLATION_SATURATION_INDEX",
     "AmplitudeServoResidual",
+    "TapHeadroomBudget",
     "amplitude_servo_residual_sigma_i",
     "optimize_amplitude_servo_bandwidth",
     "scintillation_index",
     "scintillation_timescale_for_servo_design",
+    "tap_headroom_rail_probability",
 ]
 
 
@@ -322,4 +324,94 @@ def amplitude_servo_residual_sigma_i(
         n_photons_per_sample=float(n_photons_per_sample),
         predictive_gain_variance=float(predictive_gain_variance),
         servo_bandwidth_hz=float(servo_bandwidth_hz),
+    )
+
+
+@dataclass(frozen=True)
+class TapHeadroomBudget:
+    """Rail-probability budget for variable-tap intensity equalization."""
+
+    tap_fraction: float
+    n_inputs: int
+    per_input_rail_prob: tuple[float, ...]
+    any_input_rail_prob: float
+    recommended_min_tap_fraction: float
+
+
+def tap_headroom_rail_probability(
+    *,
+    tap_fraction: float,
+    fractional_rms_per_input: float | tuple[float, ...],
+    n_inputs: int = 12,
+    relative_mean_per_input: tuple[float, ...] | None = None,
+    target_sigma: float = 3.0,
+) -> TapHeadroomBudget:
+    """Probability that at least one variable-tap input rails below setpoint.
+
+    For independent Gaussian input powers with relative mean ``mu_i`` and
+    fractional RMS ``s_i``, equalizing all inputs to a common setpoint
+    ``F = (1 - tap_fraction) * max(mu_i)`` rails input ``i`` whenever
+    ``I_i < F``, i.e. ``z_i = (F / mu_i - 1) / s_i``.
+    """
+
+    tf = float(tap_fraction)
+    if not (0.0 <= tf < 1.0):
+        raise ValueError(f"tap_fraction must be in [0, 1), got {tap_fraction!r}")
+    if target_sigma <= 0.0:
+        raise ValueError(f"target_sigma must be > 0, got {target_sigma!r}")
+
+    if isinstance(fractional_rms_per_input, (int, float)):
+        n = int(n_inputs)
+        if n < 1:
+            raise ValueError(f"n_inputs must be >= 1, got {n_inputs!r}")
+        sigmas = (float(fractional_rms_per_input),) * n
+    else:
+        sigmas = tuple(float(s) for s in fractional_rms_per_input)
+        n = len(sigmas)
+        if n < 1:
+            raise ValueError("fractional_rms_per_input must be non-empty.")
+
+    if relative_mean_per_input is None:
+        means = (1.0,) * n
+    else:
+        means = tuple(float(m) for m in relative_mean_per_input)
+        if len(means) != n:
+            raise ValueError("relative_mean_per_input length must match n_inputs.")
+        if any(m <= 0.0 for m in means):
+            raise ValueError("relative_mean_per_input entries must be > 0.")
+
+    mu_max = max(means)
+    setpoint = (1.0 - tf) * mu_max
+    per_probs: list[float] = []
+    log_surv = 0.0
+    any_certain = False
+    min_setpoint_frac = 1.0
+    for mu, s in zip(means, sigmas):
+        if s < 0.0:
+            raise ValueError(f"fractional_rms_per_input must be >= 0, got {s!r}")
+        min_setpoint_frac = min(
+            min_setpoint_frac, (mu / mu_max) * max(0.0, 1.0 - target_sigma * s)
+        )
+        if s == 0.0:
+            p = 1.0 if setpoint > mu else 0.0
+        else:
+            z = (setpoint / mu - 1.0) / s
+            p = 0.5 * math.erfc(-z / math.sqrt(2.0))
+        per_probs.append(float(p))
+        if p >= 1.0:
+            any_certain = True
+        elif p > 0.0:
+            log_surv += math.log1p(-p)
+
+    any_rail = (
+        1.0
+        if any_certain
+        else (0.0 if log_surv == 0.0 else float(-math.expm1(log_surv)))
+    )
+    return TapHeadroomBudget(
+        tap_fraction=tf,
+        n_inputs=n,
+        per_input_rail_prob=tuple(per_probs),
+        any_input_rail_prob=any_rail,
+        recommended_min_tap_fraction=float(max(0.0, 1.0 - min_setpoint_frac)),
     )

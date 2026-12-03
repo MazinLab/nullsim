@@ -211,3 +211,25 @@ def test_amplitude_servo_residual_invalid_inputs_raise() -> None:
             photon_rate_per_sub_hz=1.0e6,
             predictive_gain_variance=0.5,
         )
+
+
+def test_tap_headroom_rail_probability_pins() -> None:
+    """12-mode KILO pickoff rail probability pins for 5% vs 10% taps."""
+
+    from nullsim.physics.scintillation import tap_headroom_rail_probability
+
+    r_5pct_2 = tap_headroom_rail_probability(
+        tap_fraction=0.05, fractional_rms_per_input=0.02, n_inputs=12,
+    )
+    r_5pct_5 = tap_headroom_rail_probability(
+        tap_fraction=0.05, fractional_rms_per_input=0.05, n_inputs=12,
+    )
+    r_10pct_3 = tap_headroom_rail_probability(
+        tap_fraction=0.10, fractional_rms_per_input=0.03, n_inputs=12,
+    )
+
+    assert r_5pct_2.any_input_rail_prob == pytest.approx(0.0720, abs=1.0e-3)
+    assert r_5pct_5.any_input_rail_prob == pytest.approx(0.8742, abs=1.0e-3)
+    assert r_5pct_2.recommended_min_tap_fraction == pytest.approx(0.06, rel=1.0e-12)
+    assert r_5pct_5.recommended_min_tap_fraction == pytest.approx(0.15, rel=1.0e-12)
+    assert r_10pct_3.any_input_rail_prob < 0.01

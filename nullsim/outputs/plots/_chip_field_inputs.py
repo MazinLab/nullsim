@@ -22,6 +22,7 @@ from nullsim.stages._mode_splitter import (
 from nullsim.stages._static_field import (
     chip_static_field_factors,
     power_normalized_factors,
+    unitary_arm_weights_per_wavelength,
 )
 
 
@@ -325,6 +326,22 @@ def dark_indices(
     return np.arange(n_bright, n_bright + n_dark, dtype=np.intp)
 
 
+def _delay_line_complex_factors(
+    state: SimulationState,
+    n_modes: int,
+    n_wl: int,
+    *,
+    design_index: int | None = None,
+) -> NDArray[np.complex128] | None:
+    """Return ``(1, n_wl, n_modes)`` delay-line amplitude and chromatic phase factors."""
+
+    from nullsim.stages._static_field import delay_line_complex_factors
+
+    return delay_line_complex_factors(
+        state, n_modes=n_modes, n_wl=n_wl, design_index=design_index,
+    )
+
+
 def effective_unitary_stack(
     *,
     state: SimulationState,
@@ -334,51 +351,91 @@ def effective_unitary_stack(
 ) -> tuple[NDArray[np.complex128], NDArray[np.intp], NDArray[np.float64]]:
     """Return the stack and dark rows used by static sky-response plots.
 
-    The upstream static fiber factors are folded into the input columns,
-    ``U(l) diag(f(l))``, so geometry fields see the chip as the physical
-    field does, in the same phase frame as ``sensitivity.detection_curve``.
-    Each arm's factors are power-normalized over the stellar field, as
-    sensitivity normalizes by the transported stellar power, so a uniform
-    fiber transmission does not rescale the plotted fractions.
+    The upstream static fiber factors and field-applied delay-line amplitude
+    and chromatic phase factors are folded into the input columns,
+    ``U(l) diag(f(l))``, so geometry fields see the chip as the physical field
+    does, in the same phase frame as ``sensitivity.detection_curve``. Each
+    arm's factors are power-normalized over the stellar field, as sensitivity
+    normalizes by the transported stellar power, so a uniform loss does not
+    rescale plotted fractions. For shared deployment on a dual-polarization
+    field, both polarizations are evaluated separately (matching sensitivity).
     """
 
     deployment_mode = str(chip_payload.get("deployment_mode", "shared"))
+    n_modes = int(u_stack.shape[1])
+    n_wl = int(u_stack.shape[2])
+
     if deployment_mode != "per_pol_arm":
-        factors, _ = chip_static_field_factors(
-            state,
-            n_arms=1,
-            n_wl=u_stack.shape[2],
-            n_chip_modes=u_stack.shape[1],
-            design_index=None,
+        delay_factors = _delay_line_complex_factors(
+            state, n_modes, n_wl, design_index=None,
         )
-        if factors is not None:
-            factors = _normalized(state, factors)
-        stack = u_stack if factors is None else u_stack * factors[0].T[np.newaxis]
-        return (
-            stack.astype(np.complex128, copy=True),
-            base_dark_indices.astype(np.intp, copy=True),
-            np.ones(1, dtype=np.float64),
+        n_pol_field = (
+            int(state.field.amplitudes.shape[2])
+            if state.field.amplitudes is not None
+            and np.asarray(state.field.amplitudes).ndim == 3
+            and int(np.asarray(state.field.amplitudes).shape[2]) > 1
+            else 1
+        )
+        if n_pol_field <= 1:
+            factors, _ = chip_static_field_factors(
+                state,
+                n_arms=1,
+                n_wl=n_wl,
+                n_chip_modes=n_modes,
+                design_index=None,
+            )
+            if delay_factors is not None:
+                factors = (
+                    delay_factors
+                    if factors is None
+                    else (factors * delay_factors)
+                )
+            if factors is not None:
+                factors = _normalized(state, factors)
+            stack = u_stack if factors is None else u_stack * factors[0].T[np.newaxis]
+            return (
+                stack.astype(np.complex128, copy=True),
+                base_dark_indices.astype(np.intp, copy=True),
+                np.ones(1, dtype=np.float64),
+            )
+        stacks = np.broadcast_to(
+            u_stack[np.newaxis],
+            (n_pol_field, u_stack.shape[0], n_modes, n_wl),
+        ).copy()
+        design_index = None
+    else:
+        stacks = per_arm_geometry_unitary_stacks(chip_payload)
+        design_index = (
+            int(chip_payload["phase_reference_wavelength_index"])
+            if chip_payload.get("input_phase_correction") is not None
+            else None
+        )
+        delay_factors = _delay_line_complex_factors(
+            state, n_modes, n_wl, design_index=design_index,
         )
 
-    stacks = per_arm_geometry_unitary_stacks(chip_payload)
     factors, _ = chip_static_field_factors(
         state,
         n_arms=stacks.shape[0],
         n_wl=stacks.shape[3],
         n_chip_modes=stacks.shape[2],
-        design_index=(
-            int(chip_payload["phase_reference_wavelength_index"])
-            if chip_payload.get("input_phase_correction") is not None
-            else None
-        ),
+        design_index=design_index,
     )
+    if delay_factors is not None:
+        delay_b = np.broadcast_to(delay_factors, (stacks.shape[0], stacks.shape[3], stacks.shape[2]))
+        factors = delay_b.copy() if factors is None else (factors * delay_b)
     if factors is not None:
         factors = _normalized(state, factors)
         stacks = stacks * np.transpose(factors, (0, 2, 1))[:, np.newaxis]
     weights = unitary_arm_weights(state, stacks.shape[0])
+    weights_wl = unitary_arm_weights_per_wavelength(
+        state, stacks.shape[0], stacks.shape[3], fallback_weights=weights,
+    )
     unitary_stack = np.stack(
         [
-            weighted_dark_port_matrix(stacks[:, :, :, idx], base_dark_indices, weights)
+            weighted_dark_port_matrix(
+                stacks[:, :, :, idx], base_dark_indices, weights_wl[:, idx],
+            )
             for idx in range(stacks.shape[3])
         ],
         axis=2,
@@ -497,6 +554,11 @@ def weighted_dark_port_matrix(
 def subapertures_from_positions(
     positions_enu_m: NDArray[np.float64],
     diameters_m: NDArray[np.float64],
+    *,
+    subaperture_shape: str = "circle",
+    sector_bisector_angles_rad: NDArray[np.float64] | None = None,
+    sector_design_wavelength_m: float | None = None,
+    aperture_origins_enu_m: NDArray[np.float64] | None = None,
 ) -> tuple[SubAperture, ...]:
     """Build imaging ``SubAperture`` objects from shared inputs."""
 
@@ -506,10 +568,33 @@ def subapertures_from_positions(
         raise ValueError("positions_enu_m must have shape (M, 3).")
     if diameters.shape != (positions.shape[0],):
         raise ValueError("diameters_m must have shape (M,).")
+    origins: NDArray[np.float64] | None = None
+    if aperture_origins_enu_m is not None:
+        raw_orig = np.asarray(aperture_origins_enu_m, dtype=np.float64)
+        if raw_orig.ndim == 2 and raw_orig.shape[0] == positions.shape[0]:
+            if raw_orig.shape[1] == 2:
+                origins = np.column_stack(
+                    [raw_orig, np.zeros(raw_orig.shape[0], dtype=np.float64)]
+                )
+            elif raw_orig.shape[1] >= 3:
+                origins = raw_orig[:, :3]
+    shape_lit = "sector" if subaperture_shape == "sector" else "circle"
     return tuple(
         SubAperture(
             position_enu_m=positions[idx].astype(np.float64, copy=True),
             diameter_m=float(diameters[idx]),
+            shape=shape_lit,
+            bisector_angle_rad=(
+                None
+                if sector_bisector_angles_rad is None
+                else float(sector_bisector_angles_rad[idx])
+            ),
+            sector_design_wavelength_m=sector_design_wavelength_m,
+            aperture_origin_enu_m=(
+                None
+                if origins is None
+                else origins[idx].astype(np.float64, copy=True)
+            ),
         )
         for idx in range(positions.shape[0])
     )

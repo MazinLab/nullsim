@@ -38,13 +38,20 @@ from nullsim.stages._utils import (
     mode_origin_positions_m,
     project_aperture_positions_for_pointing,
 )
+from nullsim.stages._utils import (
+    sector_bisector_angles_from_state,
+    subaperture_shape_from_state,
+)
 from nullsim.stages.chip_optimization import (
+    _build_unitary_stack_numpy,
     ChipOptimizationParams,
     _chip_chromaticity_metadata,
     _dark_indices,
     _delay_state_current_transport_scale_from_state,
     _delay_state_fields_from_state,
     _delay_state_metadata,
+    _delay_state_uses_design_bin_trim,
+    _state_n_pol,
     _delay_state_transport_scales_from_state,
     _loss_meets_target,
     _loss_numpy,
@@ -105,6 +112,9 @@ def _run_one_restart_worker(
         delay_state_fields,
         throughput_penalty_fields,
         null_denominator,
+        subaperture_shape,
+        sector_bisector_angles_rad,
+        precomputed_null_field_stack,
     ) = args
 
     nfev_counter = [0]
@@ -137,6 +147,10 @@ def _run_one_restart_worker(
             stellar_radius_rad=stellar_radius_rad,
             delay_state_fields=delay_state_fields,
             throughput_penalty_fields=tp_fields,
+            subaperture_shape=subaperture_shape,
+            sector_bisector_angles_rad=sector_bisector_angles_rad,
+            wrap_phases=not bool(loss_params.minimal_branch_init),
+            precomputed_null_field_stack=precomputed_null_field_stack,
         )
 
     def _obj(x: NDArray[np.float64]) -> float:
@@ -196,7 +210,10 @@ class ChipOptimizationScipy(BaseStage):
 
     def required_consumes(self) -> frozenset[str]:
         required = set(self.consumes)
-        if _uses_disk_samples(self.params_model):
+        if (
+            _uses_disk_samples(self.params_model)
+            or self.params_model.kernel_basis == "disk_eigenmodes"
+        ):
             required.add("scene")
         return frozenset(required)
 
@@ -232,6 +249,9 @@ class ChipOptimizationScipy(BaseStage):
             state,
             params.n_modes,
             wl_design_um=params.wl_design_um,
+            preserve_design_bin_phase=(
+                not _delay_state_uses_design_bin_trim(params, _state_n_pol(state))
+            ),
         )
         wavelength_grid_um = _require_wavelength_grid_um(state, field_array)
         full_wavelength_grid_um = tuple(float(w) for w in wavelength_grid_um)
@@ -270,12 +290,14 @@ class ChipOptimizationScipy(BaseStage):
             field_array=field_array,
             params=params,
             wavelength_grid_um=wavelength_grid_um,
+            full_wavelength_grid_um=full_wavelength_grid_um,
         )
         delay_state_transport_scales = _delay_state_transport_scales_from_state(
             state=state,
             field_shape=tuple(int(value) for value in field_array.shape),
             params=params,
             wavelength_grid_um=wavelength_grid_um,
+            full_wavelength_grid_um=full_wavelength_grid_um,
         )
         delay_state_current_transport_scale = (
             _delay_state_current_transport_scale_from_state(
@@ -283,6 +305,7 @@ class ChipOptimizationScipy(BaseStage):
                 field_shape=tuple(int(value) for value in field_array.shape),
                 params=params,
                 wavelength_grid_um=wavelength_grid_um,
+                full_wavelength_grid_um=full_wavelength_grid_um,
             )
         )
         throughput_penalty_fields = _throughput_penalty_fields(
@@ -298,22 +321,33 @@ class ChipOptimizationScipy(BaseStage):
             field_array,
             delay_state_fields,
         )
+        subaperture_shape = subaperture_shape_from_state(state)
+        sector_bisector_angles_rad = sector_bisector_angles_from_state(
+            state, params.n_modes,
+        )
+        from nullsim.stages._utils import sector_coupling_design_wavelength_m
+
+        sector_design_wl_m = sector_coupling_design_wavelength_m(state)
+        precomputed_null_field_stack: NDArray[np.complex128] | None = None
         if (
             params.kernel_order > 0
+            or params.kernel_basis == "disk_eigenmodes"
             or (_uses_disk_samples(params) and stellar_radius_rad > 0.0)
             or delay_state_fields is not None
         ):
-            n_objective_rows = int(
-                _optimizer_null_field_stack(
-                    on_axis_field=field_array,
-                    params=params,
-                    aperture_positions_pupil_m=positions_pupil,
-                    wavelength_grid_um=wavelength_grid_um,
-                    sub_diameters_m=sub_diameters_m,
-                    stellar_radius_rad=stellar_radius_rad,
-                    delay_state_fields=delay_state_fields,
-                ).shape[0]
+            precomputed_null_field_stack = _optimizer_null_field_stack(
+                on_axis_field=field_array,
+                params=params,
+                aperture_positions_pupil_m=positions_pupil,
+                wavelength_grid_um=wavelength_grid_um,
+                sub_diameters_m=sub_diameters_m,
+                stellar_radius_rad=stellar_radius_rad,
+                delay_state_fields=delay_state_fields,
+                subaperture_shape=subaperture_shape,
+                sector_bisector_angles_rad=sector_bisector_angles_rad,
+                sector_design_wavelength_m=sector_design_wl_m,
             )
+            n_objective_rows = int(precomputed_null_field_stack.shape[0])
         else:
             n_objective_rows = 1
         # Reported-null convention counts rows per delay state (review
@@ -338,10 +372,22 @@ class ChipOptimizationScipy(BaseStage):
         restart_seeds = [
             int(master_rng.integers(0, 2**31 - 1)) for _ in range(params.n_restarts)
         ]
-        init_x0_list = [
-            np.random.default_rng(s).uniform(0.0, 2.0 * np.pi, n_params_total)
-            for s in restart_seeds
-        ]
+        n_mzi = params.n_modes * (params.n_modes - 1) // 2
+        init_x0_list = []
+        for s in restart_seeds:
+            rng_s = np.random.default_rng(s)
+            if params.minimal_branch_init:
+                init_x0_list.append(
+                    np.concatenate(
+                        (
+                            rng_s.uniform(0.0, 0.5 * np.pi, n_mzi),
+                            rng_s.uniform(-0.5 * np.pi, 0.5 * np.pi, n_mzi),
+                            rng_s.uniform(-0.5 * np.pi, 0.5 * np.pi, params.n_modes),
+                        )
+                    )
+                )
+            else:
+                init_x0_list.append(rng_s.uniform(0.0, 2.0 * np.pi, n_params_total))
 
         worker_args = [
             (
@@ -358,6 +404,9 @@ class ChipOptimizationScipy(BaseStage):
                 delay_state_fields,
                 throughput_penalty_fields,
                 null_denominator,
+                subaperture_shape,
+                sector_bisector_angles_rad,
+                precomputed_null_field_stack,
             )
             for k in range(params.n_restarts)
         ]
@@ -464,6 +513,11 @@ class ChipOptimizationScipy(BaseStage):
                     stellar_radius_rad=stellar_radius_rad,
                     delay_state_fields=delay_state_fields,
                     throughput_penalty_fields=throughput_penalty_fields,
+                    subaperture_shape=subaperture_shape,
+                    sector_bisector_angles_rad=sector_bisector_angles_rad,
+                    sector_design_wavelength_m=sector_design_wl_m,
+                    wrap_phases=not bool(params.minimal_branch_init),
+                    precomputed_null_field_stack=precomputed_null_field_stack,
                 )
             polish = minimize(
                 _polish_obj,
@@ -485,6 +539,11 @@ class ChipOptimizationScipy(BaseStage):
                     stellar_radius_rad=stellar_radius_rad,
                     delay_state_fields=delay_state_fields,
                     throughput_penalty_fields=throughput_penalty_fields,
+                    subaperture_shape=subaperture_shape,
+                    sector_bisector_angles_rad=sector_bisector_angles_rad,
+                    sector_design_wavelength_m=sector_design_wl_m,
+                    wrap_phases=not bool(params.minimal_branch_init),
+                    precomputed_null_field_stack=precomputed_null_field_stack,
                 )
             )
             if polish_loss < loss_final:
@@ -504,7 +563,23 @@ class ChipOptimizationScipy(BaseStage):
             sub_diameters_m=sub_diameters_m,
             stellar_radius_rad=stellar_radius_rad,
             delay_state_fields=delay_state_fields,
+            subaperture_shape=subaperture_shape,
+            sector_bisector_angles_rad=sector_bisector_angles_rad,
+            sector_design_wavelength_m=sector_design_wl_m,
+            wrap_phases=not bool(params.minimal_branch_init),
+            precomputed_null_field_stack=precomputed_null_field_stack,
         )
+        unwrapped_u_stack: NDArray[np.complex128] | None = None
+        if params.minimal_branch_init:
+            unwrapped_u_stack = _build_unitary_stack_numpy(
+                params_vec=optimal_params,
+                n_modes=params.n_modes,
+                wavelength_grid_um=full_wavelength_grid_um,
+                wl_design_um=params.wl_design_um,
+                dac_bits=params.dac_bits,
+                chromaticity_params=params,
+                wrap_phases=False,
+            )
         return _write_results(
             state=state,
             instance_id=self.context.instance_id,
@@ -514,8 +589,10 @@ class ChipOptimizationScipy(BaseStage):
             iterations=iterations,
             backend_name="scipy",
             # scipy uses physics.clements layout natively — broadband
-            # consistent with the kernel's per-wavelength rescaling.
-            kernel_rescales_per_wavelength=True,
+            # consistent with the kernel's per-wavelength rescaling unless
+            # minimal_branch_init trained unwrapped phases (deployed verbatim).
+            kernel_rescales_per_wavelength=not bool(params.minimal_branch_init),
+            optimal_u_stack=unwrapped_u_stack,
             normalized_loss_final=leakage_final / null_denominator,
             convergence_history=best_convergence_history,
             convergence_history_normalized_null=best_null_history,
@@ -536,7 +613,7 @@ class ChipOptimizationScipy(BaseStage):
                     optimizer_wavelength_grid_um=wavelength_grid_um,
                     optimizer_wavelength_indices=optimizer_wavelength_indices,
                 ),
-                **_delay_state_metadata(params, delay_state_fields),
+                **_delay_state_metadata(params, delay_state_fields, state=state),
             },
         )
 

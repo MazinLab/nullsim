@@ -254,6 +254,7 @@ class StandardPerformance(BaseStage):
                 n_bright_ports=n_bright_ports,
             )
         )
+        sens_payload: dict[str, Any] | None = None
         if sensitivity is not None:
             sens_name, sens_payload = sensitivity
             sensitivity_null_with_disk = float(sens_payload["effective_null_with_disk"])
@@ -343,6 +344,10 @@ class StandardPerformance(BaseStage):
             sens_bandwidth_hz = sens_payload.get(
                 "effective_systematic_bandwidth_hz", None,
             )
+            sens_fast_bw_hz = sens_payload.get("systematic_fast_bandwidth_hz", None)
+            sens_static_var_frac = float(
+                sens_payload.get("systematic_static_variance_fraction", 0.0) or 0.0
+            )
         else:
             sens_name = None
             null_depth_effective = null_depth_residual
@@ -391,6 +396,8 @@ class StandardPerformance(BaseStage):
             null_fluctuation_rms = None
             fluctuation_rate_hz = None
             sens_bandwidth_hz = None
+            sens_fast_bw_hz = None
+            sens_static_var_frac = 0.0
 
         eps_used = _systematic_eps(
             leakage_rate_hz=leakage_rate_hz,
@@ -446,11 +453,54 @@ class StandardPerformance(BaseStage):
         )
 
         servo_bw_hz, servo_bw_source = _resolve_servo_bw(state, params)
+        static_var_fraction_raw = 0.0
+        fast_servo_bw_hz: float | None = None
         if sens_bandwidth_hz is not None:
             servo_bw_hz = float(sens_bandwidth_hz)
             servo_bw_source = (
                 f"sensitivity:{sens_name}.effective_systematic_bandwidth_hz"
             )
+            static_var_fraction_raw = min(max(float(sens_static_var_frac), 0.0), 1.0)
+            if sens_fast_bw_hz is not None and math.isfinite(float(sens_fast_bw_hz)):
+                fast_servo_bw_hz = float(sens_fast_bw_hz)
+        elif servo_bw_hz <= 0.0:
+            if (
+                sens_fast_bw_hz is not None
+                and math.isfinite(float(sens_fast_bw_hz))
+                and float(sens_fast_bw_hz) > 0.0
+            ):
+                fast_servo_bw_hz = float(sens_fast_bw_hz)
+                static_var_fraction_raw = min(
+                    max(float(sens_static_var_frac), 0.0), 1.0
+                )
+            else:
+                for name, payload in reversed(tuple(state.results.components.items())):
+                    if not name.startswith("fringe_tracking.") or not isinstance(payload, dict):
+                        continue
+                    raw_fast = payload.get("effective_common_fast_bandwidth_hz")
+                    raw_opd_s = payload.get("effective_common_opd_static_variance_fraction")
+                    if raw_opd_s is None:
+                        raw_opd_s = payload.get("effective_common_static_variance_fraction")
+                    if (
+                        isinstance(raw_fast, (int, float))
+                        and math.isfinite(float(raw_fast))
+                        and float(raw_fast) > 0.0
+                        and isinstance(raw_opd_s, (int, float))
+                        and math.isfinite(float(raw_opd_s))
+                    ):
+                        s_opd = min(max(float(raw_opd_s), 0.0), 1.0)
+                        if 0.0 < s_opd < 1.0:
+                            fast_servo_bw_hz = float(raw_fast)
+                            # Unbiased dark-null fallback when no sensitivity stage ran.
+                            static_var_fraction_raw = s_opd * s_opd
+                    break
+        static_var_fraction_used = _effective_static_variance_fraction(
+            raw_static_fraction=static_var_fraction_raw,
+            eps_total=eps_used,
+            fluctuation_rate_hz=fluctuation_rate_hz,
+            leakage_rate_hz=leakage_rate_hz,
+            relative_instability=relative_instability,
+        )
         sky_rate_hz_per_port, sky_rate_source = _resolve_background_rate_hz_per_port(
             state=state,
             configured_rate_hz_per_port=params.n_sky_background_hz,
@@ -471,6 +521,8 @@ class StandardPerformance(BaseStage):
             eps=eps_used,
             with_fringe_tracking=params.with_fringe_tracking,
             servo_bw_hz=servo_bw_hz,
+            static_variance_fraction=static_var_fraction_used,
+            fast_servo_bw_hz=fast_servo_bw_hz,
             drift_eps=drift_eps,
             drift_correlation_time_s=drift_tau_s,
         )
@@ -485,6 +537,8 @@ class StandardPerformance(BaseStage):
             eps=eps_used,
             with_fringe_tracking=params.with_fringe_tracking,
             servo_bw_hz=servo_bw_hz,
+            static_variance_fraction=static_var_fraction_used,
+            fast_servo_bw_hz=fast_servo_bw_hz,
             drift_eps=drift_eps,
             drift_correlation_time_s=drift_tau_s,
         )
@@ -549,6 +603,25 @@ class StandardPerformance(BaseStage):
                     for leak in contrast_leakage_rate_hz_per_sep
                 )
             )
+            contrast_static_frac_per_sep = (
+                None
+                if contrast_eps_per_sep is None
+                or contrast_leakage_rate_hz_per_sep is None
+                else tuple(
+                    _effective_static_variance_fraction(
+                        raw_static_fraction=static_var_fraction_raw,
+                        eps_total=eps_sep,
+                        fluctuation_rate_hz=fluctuation_rate_hz,
+                        leakage_rate_hz=leak,
+                        relative_instability=relative_instability,
+                    )
+                    for leak, eps_sep in zip(
+                        contrast_leakage_rate_hz_per_sep,
+                        contrast_eps_per_sep,
+                        strict=True,
+                    )
+                )
+            )
             # The contrast denominator is the stellar rate the dark-port
             # detectors would record, so a planet at contrast c contributes
             # c x throughput x that rate, matching planet_rate_hz above.
@@ -567,6 +640,9 @@ class StandardPerformance(BaseStage):
                 eps_per_sep=contrast_eps_per_sep,
                 with_fringe_tracking=params.with_fringe_tracking,
                 servo_bw_hz=servo_bw_hz,
+                static_variance_fraction=static_var_fraction_used,
+                static_variance_fraction_per_sep=contrast_static_frac_per_sep,
+                fast_servo_bw_hz=fast_servo_bw_hz,
                 target_snr=params.target_snr,
                 planet_throughput_per_sep=planet_throughput_per_sep,
                 planet_dark_throughput=params.planet_dark_throughput,
@@ -693,8 +769,22 @@ class StandardPerformance(BaseStage):
             ),
             "calibration_floor_source": calibration_floor_source,
             "calibration_floor_applied": bool(calibration_floor_applied),
-            "with_fringe_tracking": bool(params.with_fringe_tracking),
+            "with_fringe_tracking": bool(
+                params.with_fringe_tracking
+                and (
+                    servo_bw_hz > 0.0
+                    or (
+                        0.0 <= static_var_fraction_used < 1.0
+                        and fast_servo_bw_hz is not None
+                        and fast_servo_bw_hz > 0.0
+                    )
+                )
+            ),
             "servo_bw_hz": float(servo_bw_hz),
+            "systematic_fast_bandwidth_hz": (
+                None if fast_servo_bw_hz is None else float(fast_servo_bw_hz)
+            ),
+            "systematic_static_variance_fraction": float(static_var_fraction_raw),
             "servo_bw_source": servo_bw_source,
             "upstream_detector_component": detector_name,
             "upstream_sensitivity_component": sens_name,
@@ -727,6 +817,39 @@ class StandardPerformance(BaseStage):
                 contrast_eps_per_sep,
                 dtype=np.float64,
             )
+            if contrast_static_frac_per_sep is not None:
+                component_payload["contrast_curve_static_variance_fraction"] = (
+                    np.asarray(contrast_static_frac_per_sep, dtype=np.float64)
+                )
+        if (
+            sens_payload is not None
+            and isinstance(sens_payload.get("_matched_filter_recompute_inputs"), dict)
+        ):
+            from nullsim.stages.sensitivity.detection_curve import (
+                _recompute_matched_filter_with_background,
+            )
+
+            binding_null_floor: float | None = None
+            floor_candidates = [
+                float(v)
+                for v in (null_depth_residual_effective, calibration_floor_effective)
+                if v is not None and math.isfinite(float(v)) and float(v) > 0.0
+            ]
+            if floor_candidates:
+                binding_null_floor = max(floor_candidates)
+
+            recomputed_mf = _recompute_matched_filter_with_background(
+                state,
+                sens_payload["_matched_filter_recompute_inputs"],
+                dark_rate_hz_per_port=dark_rate_hz_per_port,
+                dark_rate_source=dark_rate_source,
+                sky_rate_hz_per_port=sky_rate_hz_per_port,
+                sky_rate_source=sky_rate_source,
+                total_stellar_rate_hz=total_stellar_rate_hz,
+                min_effective_null_floor=binding_null_floor,
+            )
+            if recomputed_mf is not None:
+                component_payload.update(recomputed_mf)
 
         results = state.results.add_component(component_name, component_payload)
         if separations_mas and contrast_value:
@@ -1374,11 +1497,26 @@ def _resolve_servo_bw(
     """
 
     for name, payload in reversed(tuple(state.results.components.items())):
-        if not name.startswith("fringe_tracking.closed_loop"):
+        if not name.startswith("fringe_tracking."):
             continue
-        bw = payload.get("servo_bandwidth_hz") if isinstance(payload, dict) else None
-        if isinstance(bw, (int, float)) and bw > 0.0 and math.isfinite(float(bw)):
-            return float(bw), f"fringe_tracking servo_bandwidth_hz from results[{name!r}]"
+        if not isinstance(payload, dict):
+            continue
+        for key in ("f_3db_hz", "servo_bandwidth_hz"):
+            bw = payload.get(key)
+            if isinstance(bw, (int, float)) and bw > 0.0 and math.isfinite(float(bw)):
+                return float(bw), f"fringe_tracking {key} from results[{name!r}]"
+        eff_open = payload.get("effective_common_bandwidth_hz")
+        if isinstance(eff_open, (int, float)) and eff_open > 0.0 and math.isfinite(float(eff_open)):
+            return (
+                float(eff_open),
+                f"fringe_tracking effective_common_bandwidth_hz from results[{name!r}]",
+            )
+        if any(
+            k in payload
+            for k in ("f_3db_hz", "servo_bandwidth_hz", "effective_common_bandwidth_hz")
+        ):
+            return 0.0, f"fringe_tracking open-loop 0 Hz from results[{name!r}]"
+        break
 
     if not state.opd_budget.components:
         return (
@@ -1395,6 +1533,27 @@ def _resolve_servo_bw(
     return params.default_servo_bw_hz, "params.default_servo_bw_hz (no FT residual upstream)"
 
 
+def _effective_static_variance_fraction(
+    *,
+    raw_static_fraction: float,
+    eps_total: float,
+    fluctuation_rate_hz: float | None,
+    leakage_rate_hz: float,
+    relative_instability: float,
+) -> float:
+    """Scale the MC static variance share onto the combined systematic eps."""
+
+    frac = min(max(float(raw_static_fraction), 0.0), 1.0)
+    if frac <= 0.0 or eps_total <= 0.0:
+        return 0.0
+    if fluctuation_rate_hz is not None and leakage_rate_hz > 0.0:
+        eps_instab = float(fluctuation_rate_hz) / float(leakage_rate_hz)
+    else:
+        eps_instab = float(relative_instability)
+    share = min(1.0, (eps_instab / float(eps_total)) ** 2)
+    return float(frac * share)
+
+
 def _systematic_variance(
     *,
     leakage_rate_hz: float,
@@ -1402,20 +1561,43 @@ def _systematic_variance(
     eps: float,
     with_fringe_tracking: bool,
     servo_bw_hz: float,
+    static_variance_fraction: float = 0.0,
+    fast_servo_bw_hz: float | None = None,
 ) -> float:
     """Return the systematic-noise variance term in counts^2.
 
     Both branches follow KILO ``signal_to_noise`` lines 280-289.
     ``leakage_rate_hz`` is the integrated dark-port leakage rate
     (counts/s across all dark ports), matching the KILO
-    ``stellar_leakage_rate`` argument.
+    ``stellar_leakage_rate`` argument. When a mixed static + fast budget
+    carries ``0 < static_variance_fraction < 1`` and ``fast_servo_bw_hz > 0``,
+    only the static share scales as ``t^2`` while the fast share averages at
+    ``fast_servo_bw_hz``.
     """
 
     leakage_total_hz = leakage_rate_hz  # already summed across dark ports
-    if with_fringe_tracking:
+    if not with_fringe_tracking:
+        leakage_counts = leakage_total_hz * integration_time_s
+        return (eps * leakage_counts) ** 2
+    s_frac = min(max(float(static_variance_fraction), 0.0), 1.0)
+    f_fast = float(servo_bw_hz if fast_servo_bw_hz is None else fast_servo_bw_hz)
+    if 0.0 < s_frac < 1.0 and f_fast > 0.0:
+        leakage_counts = leakage_total_hz * integration_time_s
+        static_var = s_frac * (eps * leakage_counts) ** 2
+        fast_var = (
+            (1.0 - s_frac)
+            * eps
+            * eps
+            * leakage_total_hz
+            * leakage_total_hz
+            * integration_time_s
+            / (2.0 * f_fast)
+        )
+        return static_var + fast_var
+    if s_frac <= 0.0 and f_fast > 0.0:
         return (
             eps * eps * leakage_total_hz * leakage_total_hz * integration_time_s
-            / (2.0 * servo_bw_hz)
+            / (2.0 * f_fast)
         )
     leakage_counts = leakage_total_hz * integration_time_s
     return (eps * leakage_counts) ** 2
@@ -1432,6 +1614,8 @@ def _compute_snr(
     eps: float,
     with_fringe_tracking: bool,
     servo_bw_hz: float,
+    static_variance_fraction: float = 0.0,
+    fast_servo_bw_hz: float | None = None,
     drift_eps: float = 0.0,
     drift_correlation_time_s: float = math.inf,
 ) -> dict[str, float]:
@@ -1456,6 +1640,8 @@ def _compute_snr(
         eps=eps,
         with_fringe_tracking=with_fringe_tracking,
         servo_bw_hz=servo_bw_hz,
+        static_variance_fraction=static_variance_fraction,
+        fast_servo_bw_hz=fast_servo_bw_hz,
     )
     drift_var = leakage_drift_variance(
         drift_fraction=drift_eps,
@@ -1490,6 +1676,8 @@ def _integration_time_for_snr(
     eps: float,
     with_fringe_tracking: bool,
     servo_bw_hz: float,
+    static_variance_fraction: float = 0.0,
+    fast_servo_bw_hz: float | None = None,
     drift_eps: float = 0.0,
     drift_correlation_time_s: float = math.inf,
 ) -> float:
@@ -1514,33 +1702,48 @@ def _integration_time_for_snr(
     snr_sq = target_snr * target_snr
     planet_rate_sq = planet_rate_hz * planet_rate_hz
 
-    if drift_eps > 0.0:
+    s_frac = min(max(float(static_variance_fraction), 0.0), 1.0)
+    f_fast = float(servo_bw_hz if fast_servo_bw_hz is None else fast_servo_bw_hz)
+    if not with_fringe_tracking or (
+        f_fast <= 0.0 and (s_frac >= 1.0 or servo_bw_hz <= 0.0)
+    ):
+        static_amp = eps * leakage_rate_hz
+        fast_rate = 0.0
+    elif 0.0 < s_frac < 1.0 and f_fast > 0.0:
+        static_amp = math.sqrt(s_frac) * eps * leakage_rate_hz
         fast_rate = (
-            eps * eps * leakage_rate_hz * leakage_rate_hz / (2.0 * servo_bw_hz)
-            if with_fringe_tracking
-            else 0.0
+            (1.0 - s_frac)
+            * eps
+            * eps
+            * leakage_rate_hz
+            * leakage_rate_hz
+            / (2.0 * f_fast)
         )
+    elif s_frac <= 0.0 and f_fast > 0.0:
+        static_amp = 0.0
+        fast_rate = eps * eps * leakage_rate_hz * leakage_rate_hz / (2.0 * f_fast)
+    else:
+        static_amp = eps * leakage_rate_hz
+        fast_rate = 0.0
+
+    if drift_eps > 0.0:
         return integration_time_for_snr_with_drift(
             target_snr=target_snr,
             signal_rate_hz=planet_rate_hz,
             white_variance_rate_hz=noise_rate + fast_rate,
-            static_amplitude_hz=0.0 if with_fringe_tracking else eps * leakage_rate_hz,
+            static_amplitude_hz=static_amp,
             drift_amplitude_hz=drift_eps * leakage_rate_hz,
             correlation_time_s=drift_correlation_time_s,
         )
 
-    if with_fringe_tracking:
-        # systematic adds eps^2 * B^2 / (2 * f_servo) to the effective rate.
-        effective_noise_rate = (
-            noise_rate
-            + eps * eps * leakage_rate_hz * leakage_rate_hz / (2.0 * servo_bw_hz)
-        )
+    if static_amp <= 0.0:
+        effective_noise_rate = noise_rate + fast_rate
         return snr_sq * effective_noise_rate / planet_rate_sq
 
-    denominator = planet_rate_sq - snr_sq * (eps * leakage_rate_hz) ** 2
+    denominator = planet_rate_sq - snr_sq * static_amp * static_amp
     if denominator <= 0.0:
         return math.inf
-    return snr_sq * noise_rate / denominator
+    return snr_sq * (noise_rate + fast_rate) / denominator
 
 
 def _contrast_curve(
@@ -1562,6 +1765,9 @@ def _contrast_curve(
     sky_rate_hz_per_port_per_sep: tuple[float, ...] | None = None,
     leakage_rate_hz_per_sep: tuple[float, ...] | None = None,
     eps_per_sep: tuple[float, ...] | None = None,
+    static_variance_fraction: float = 0.0,
+    static_variance_fraction_per_sep: tuple[float, ...] | None = None,
+    fast_servo_bw_hz: float | None = None,
     drift_eps: float = 0.0,
     drift_correlation_time_s: float = math.inf,
 ) -> tuple[float, ...]:
@@ -1659,12 +1865,26 @@ def _contrast_curve(
     else:
         eps_values = tuple(eps for _ in separations_mas)
 
+    if static_variance_fraction_per_sep is not None:
+        if len(static_variance_fraction_per_sep) != len(separations_mas):
+            raise ValueError(
+                "_contrast_curve: static_variance_fraction_per_sep length "
+                f"({len(static_variance_fraction_per_sep)}) must match "
+                f"separations_mas ({len(separations_mas)})."
+            )
+        static_frac_values = tuple(float(v) for v in static_variance_fraction_per_sep)
+    else:
+        static_frac_values = tuple(
+            float(static_variance_fraction) for _ in separations_mas
+        )
+
     contrasts: list[float] = []
-    for t, sky_rate, leakage_rate, eps_sep in zip(
+    for t, sky_rate, leakage_rate, eps_sep, static_frac_sep in zip(
         throughputs,
         sky_rates,
         leakage_rates,
         eps_values,
+        static_frac_values,
         strict=True,
     ):
         if t <= 0.0:
@@ -1687,6 +1907,8 @@ def _contrast_curve(
             eps=float(eps_sep),
             with_fringe_tracking=with_fringe_tracking,
             servo_bw_hz=servo_bw_hz,
+            static_variance_fraction=static_frac_sep,
+            fast_servo_bw_hz=fast_servo_bw_hz,
         )
         Sky = float(sky_rate) * n_dark_ports * integration_time_s
         drift_var = leakage_drift_variance(

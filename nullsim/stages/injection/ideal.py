@@ -18,6 +18,7 @@ import numpy as np
 from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict, Field as PydanticField
 
+from nullsim.physics.pupil_geometry import keck_sector_chromatic_coupling_ratio
 from nullsim.physics.ruilier_cassaing import (
     FRESNEL_REFLECTION_LOSS,
     OPTIMAL_PUPIL_RADIUS_TO_MODE_FIELD_RADIUS_RATIO,
@@ -111,6 +112,9 @@ class IdealInjection(BaseStage):
         coupling_design_wavelength_um: float | None = PydanticField(
             default=None, gt=0.0
         )
+        # Optical throughput of any pupil slicer/remapper ahead of the SMF
+        # (1.0 = no slicer; e.g. 0.96 for two protected-silver slicer mirrors).
+        slicer_throughput: float = PydanticField(default=1.0, gt=0.0, le=1.0)
 
     def apply(self, state: SimulationState) -> SimulationState:
         params = self.params_model
@@ -119,24 +123,41 @@ class IdealInjection(BaseStage):
         n_apertures = _require_n_apertures(state)
         n_modes = _resolve_n_modes(n_apertures, params.n_modes)
 
+        ao_packing = state.geometry.components.get("ao_subaperture_packing")
+        sector_limit = (
+            float(ao_packing["sector_geometric_coupling_limit"])
+            if isinstance(ao_packing, dict)
+            and ao_packing.get("subaperture_shape") == "sector"
+            and ao_packing.get("sector_geometric_coupling_limit") is not None
+            else None
+        )
         upstream_strehl = _upstream_strehl_per_wavelength(state, n_wavelength_bins)
         coupling_per_wavelength = _coupling_per_wavelength(
             strehl=upstream_strehl,
             apply_strehl_coupling=params.apply_strehl_coupling,
             apply_fresnel_loss=params.apply_fresnel_injection_loss,
             central_obscuration_ratio=params.central_obscuration_ratio,
-        )
+            geometric_limit_override=sector_limit,
+        ) * float(params.slicer_throughput)
+        coupling_design_um_used: float | None = None
         if params.chromatic_coupling_rolloff and params.apply_strehl_coupling:
-            coupling_per_wavelength = (
-                coupling_per_wavelength
-                * _chromatic_rolloff_per_wavelength(
-                    wavelength_grid_um=np.asarray(
-                        wavelength_grid_um, dtype=np.float64
-                    ),
-                    design_wavelength_um=params.coupling_design_wavelength_um,
+            wl_arr = np.asarray(wavelength_grid_um, dtype=np.float64)
+            coupling_design_um_used = (
+                float(params.coupling_design_wavelength_um)
+                if params.coupling_design_wavelength_um is not None
+                else float(np.mean(wl_arr))
+            )
+            if sector_limit is not None:
+                rolloff = keck_sector_chromatic_coupling_ratio(
+                    wl_arr, coupling_design_um_used
+                )
+            else:
+                rolloff = _chromatic_rolloff_per_wavelength(
+                    wavelength_grid_um=wl_arr,
+                    design_wavelength_um=coupling_design_um_used,
                     central_obscuration_ratio=params.central_obscuration_ratio,
                 )
-            )
+            coupling_per_wavelength = coupling_per_wavelength * rolloff
 
         # KILO ``stellar_input_field`` convention (kilo/injection.py:222):
         # E_k = √(η_k × A_k). The collecting area per sub-aperture is
@@ -179,9 +200,8 @@ class IdealInjection(BaseStage):
         # stages read ``diffuse_transmission_fraction`` instead of
         # ``transmission_fraction`` (review 2026-06-10 Issue 5).
         diffuse_transmission = (
-            1.0 - FRESNEL_REFLECTION_LOSS
-            if params.apply_fresnel_injection_loss
-            else 1.0
+            (1.0 - FRESNEL_REFLECTION_LOSS if params.apply_fresnel_injection_loss else 1.0)
+            * float(params.slicer_throughput)
         )
         throughput = Throughput(
             wavelength_grid_um=wavelength_grid_um,
@@ -200,6 +220,8 @@ class IdealInjection(BaseStage):
                     params.apply_fresnel_injection_loss
                 ),
                 "central_obscuration_ratio": float(params.central_obscuration_ratio),
+                "chromatic_coupling_rolloff": bool(params.chromatic_coupling_rolloff),
+                "coupling_design_wavelength_um": coupling_design_um_used,
                 "field_amplitude_applied": True,
                 "point_source_coupling_only": True,
                 "diffuse_transmission_fraction": tuple(
@@ -372,6 +394,7 @@ def _coupling_per_wavelength(
     apply_strehl_coupling: bool,
     apply_fresnel_loss: bool,
     central_obscuration_ratio: float,
+    geometric_limit_override: float | None = None,
 ) -> NDArray[np.float64]:
     """Combined per-port coupling factor η(λ) = S × η_opt(ε) × (1 − R_Fresnel).
 
@@ -387,6 +410,11 @@ def _coupling_per_wavelength(
     """
 
     if apply_strehl_coupling:
+        if geometric_limit_override is not None:
+            coupling = np.asarray(strehl, dtype=np.float64) * float(geometric_limit_override)
+            if apply_fresnel_loss:
+                coupling = coupling * (1.0 - FRESNEL_REFLECTION_LOSS)
+            return coupling
         return np.asarray(
             coupling_efficiency(
                 strehl,

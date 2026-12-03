@@ -323,3 +323,100 @@ def test_optimize_keck_n6_production_packing_pinned() -> None:
     for i in range(6):
         for j in range(i + 1, 6):
             assert np.hypot(*(pos[i] - pos[j])) >= d_sub - 1.0e-9
+
+
+def test_keck_sector_smf_geometry_and_angular_rolloff_pins() -> None:
+    """Exact 6-sector Keck pupil slicing geometry and off-axis SMF rolloff."""
+
+    from nullsim.physics.pupil_geometry import (
+        keck_sector_angular_coupling_amplitude,
+        keck_sector_centers,
+        keck_sector_smf_geometry,
+    )
+    from nullsim.physics.ruilier_cassaing import (
+        UNOBSTRUCTED_GEOMETRIC_COUPLING_LIMIT,
+        angular_coupling_amplitude,
+    )
+
+    geom = keck_sector_smf_geometry()
+    assert geom.clear_area_m2 == pytest.approx(12.114791, rel=1.0e-5)
+    assert geom.optimal_center_radius_m == pytest.approx(3.246534, rel=1.0e-4)
+    assert geom.optimal_mode_field_radius_m == pytest.approx(1.764718, rel=1.0e-4)
+    assert geom.geometric_coupling_limit == pytest.approx(0.745535, rel=1.0e-4)
+    assert geom.effective_area_m2 == pytest.approx(9.031999, rel=1.0e-4)
+
+    centers = keck_sector_centers()
+    assert centers.shape == (6, 2)
+    radii = np.hypot(centers[:, 0], centers[:, 1])
+    np.testing.assert_allclose(radii, geom.optimal_center_radius_m, rtol=1.0e-9)
+
+    # Compare sector vs circular N=6 (d=3.140 m, A_eff = pi*(1.57)^2 * 0.8145)
+    wl = 1.25e-6
+    circ_a_eff = math.pi * (3.140 / 2.0) ** 2 * UNOBSTRUCTED_GEOMETRIC_COUPLING_LIMIT
+    assert geom.effective_area_m2 / circ_a_eff == pytest.approx(1.432, rel=2.0e-3)
+    # Off-axis rolloff at 30.95 mas is faster than circle, leaving ~1.21x net gain.
+    sep_rad = 30.95 * (math.pi / (180.0 * 3600.0 * 1000.0))
+    sec_amp = keck_sector_angular_coupling_amplitude(sep_rad, wl)
+    circ_amp = float(angular_coupling_amplitude(sep_rad, 3.140, wl))
+    assert 0.0 < sec_amp < circ_amp < 1.0
+    net_gain_31 = (geom.effective_area_m2 * sec_amp**2) / (circ_a_eff * circ_amp**2)
+    assert net_gain_31 == pytest.approx(1.211, rel=5.0e-3)
+
+
+def test_keck_sector_complex_coupling_anisotropy_and_disable_flag() -> None:
+    """Per-sector complex coupling varies with sky PA and carries nonzero phase;
+    planet_input_field(sub_diameters_m=None) disables sector rolloff."""
+
+    from nullsim.physics.planet_throughput import planet_input_field
+    from nullsim.physics.pupil_geometry import keck_sector_angular_coupling_amplitude
+
+    wl = 1.25e-6
+    sep_rad = 50.0 * (math.pi / (180.0 * 3600.0 * 1000.0))
+    # bisector=0 points East (+x): PA=0 is North (+y, symmetric across bisector -> real),
+    # PA=pi/2 is East (+x, along bisector -> radially asymmetric -> nonzero imaginary phase).
+    c_north = complex(
+        keck_sector_angular_coupling_amplitude(
+            sep_rad, wl, position_angle_rad=0.0, bisector_angle_rad=0.0, return_complex=True,
+        )
+    )
+    c_east = complex(
+        keck_sector_angular_coupling_amplitude(
+            sep_rad, wl, position_angle_rad=0.5 * math.pi, bisector_angle_rad=0.0, return_complex=True,
+        )
+    )
+    assert abs(abs(c_east) - abs(c_north)) > 0.03
+    assert abs(c_north.imag) < 1.0e-12
+    assert abs(c_east.imag) > 1.0e-3
+
+    # sub_diameters_m=None disables angular rolloff even when subaperture_shape="sector".
+    pos = np.array([[0.0, 0.0], [10.0, 0.0]], dtype=np.float64)
+    f_no_rolloff = planet_input_field(
+        pos, np.ones(2), np.ones(2), None, wl, sep_rad, 0.0, subaperture_shape="sector",
+    )
+    np.testing.assert_allclose(np.abs(f_no_rolloff), np.ones(2), rtol=1.0e-12)
+
+
+def test_keck_sector_chromatic_coupling_ratio_pins() -> None:
+    """Sector Gaussian mode rolloff equals 1 at design and 0.97779 at 1.10/1.25 um (#60)."""
+
+    from nullsim.physics.pupil_geometry import keck_sector_chromatic_coupling_ratio
+
+    ratios = keck_sector_chromatic_coupling_ratio([1.10, 1.25], 1.25)
+    assert ratios[1] == pytest.approx(1.0, rel=1.0e-12)
+    assert ratios[0] == pytest.approx(0.97779, abs=1.0e-4)
+
+    # #76: off-axis sector angular power reweights the sector quadrature at w(wl) = w_opt * wl / wl_design.
+    from nullsim.physics.pupil_geometry import keck_sector_angular_coupling_amplitude
+
+    sep_rad = 50.0 * (math.pi / (180.0 * 3600.0 * 1000.0))
+    amp_chrom = complex(
+        keck_sector_angular_coupling_amplitude(
+            sep_rad,
+            1.175e-6,
+            position_angle_rad=0.5 * math.pi,
+            bisector_angle_rad=0.0,
+            return_complex=True,
+            design_wavelength_m=1.25e-6,
+        )
+    )
+    assert abs(amp_chrom) ** 2 == pytest.approx(0.28402, abs=5.0e-5)

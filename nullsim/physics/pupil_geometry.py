@@ -21,9 +21,11 @@ pinning a constant in TOML.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
+import math
 
 import numpy as np
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
 from scipy.optimize import minimize
 
 __all__ = [
@@ -31,6 +33,7 @@ __all__ = [
     "EELT_N_SPIDERS",
     "EELT_OBSCURATION_FRAC",
     "EELT_SPIDER_WIDTH_M",
+    "KeckSectorSMFGeometry",
     "PupilGeometry",
     "SpiderVane",
     "circle_avoids_vane",
@@ -40,6 +43,10 @@ __all__ = [
     "eelt_pupil",
     "is_valid_position",
     "keck_pupil",
+    "keck_sector_angular_coupling_amplitude",
+    "keck_sector_centers",
+    "keck_sector_chromatic_coupling_ratio",
+    "keck_sector_smf_geometry",
     "optimize_subaperture_positions",
     "placement_constraint_violation",
     "point_to_segment_distance",
@@ -1110,3 +1117,329 @@ def eelt_pupil() -> PupilGeometry:
         spider_vanes=vanes,
         boundary_vertices=None,
     )
+
+
+@dataclass(frozen=True)
+class KeckSectorSMFGeometry:
+    """Exact 60-degree Keck pupil sector coupled to a circular Gaussian SMF.
+
+    Computed on the repository's regular-hexagon ``keck_pupil()`` model
+    (circumradius 5.475 m, central obstruction radius 1.2 m, six spider vanes
+    of half-width 0.013 m at 60-degree intervals). Segment-to-segment gaps and
+    slicer mirror losses are not included here; callers apply slicer throughput
+    separately.
+    """
+
+    clear_area_m2: float
+    geometric_centroid_radius_m: float
+    optimal_center_radius_m: float
+    optimal_mode_field_radius_m: float
+    geometric_coupling_limit: float
+    effective_area_m2: float
+    bisector_angles_rad: tuple[float, ...]
+    quad_x_m: NDArray[np.float64]
+    quad_y_m: NDArray[np.float64]
+    quad_area_weights_m2: NDArray[np.float64]
+    quad_mode_weights: NDArray[np.float64]
+
+
+def _sector_quadrature_nodes(
+    *,
+    hex_radius_m: float,
+    obs_radius_m: float,
+    vane_half_width_m: float,
+    n_order: int = 32,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """Split-domain 2D Gauss-Legendre nodes on one 60-degree sector (y >= 0 half, doubled)."""
+
+    cos30 = math.sqrt(3.0) / 2.0
+    sin30 = 0.5
+    x_max = hex_radius_m * cos30
+    theta_max = math.radians(30.0) - math.asin(vane_half_width_m / obs_radius_m)
+    x_join = obs_radius_m * math.cos(theta_max)
+
+    gl_t, gl_w = np.polynomial.legendre.leggauss(n_order)
+    xs_list: list[NDArray[np.float64]] = []
+    ys_list: list[NDArray[np.float64]] = []
+    ws_list: list[NDArray[np.float64]] = []
+
+    for x_lo, x_hi, has_obs in (
+        (x_join, obs_radius_m, True),
+        (obs_radius_m, x_max, False),
+    ):
+        if x_hi <= x_lo:
+            continue
+        x_nodes = 0.5 * (x_hi - x_lo) * gl_t + 0.5 * (x_hi + x_lo)
+        wx_nodes = 0.5 * (x_hi - x_lo) * gl_w
+        y_hi = (x_nodes * sin30 - vane_half_width_m) / cos30
+        y_lo = (
+            np.sqrt(np.maximum(0.0, obs_radius_m**2 - x_nodes**2))
+            if has_obs
+            else np.zeros_like(x_nodes)
+        )
+        # Map gl_t in [-1, 1] to [y_lo, y_hi] for each x node
+        y_grid = 0.5 * (y_hi - y_lo)[:, None] * gl_t[None, :] + 0.5 * (y_hi + y_lo)[:, None]
+        wy_grid = 0.5 * (y_hi - y_lo)[:, None] * gl_w[None, :]
+        x_grid = np.broadcast_to(x_nodes[:, None], y_grid.shape)
+        w_grid = wx_nodes[:, None] * wy_grid
+
+        # Include both +y and -y halves explicitly for anisotropic off-axis FFTs
+        xs_list.append(x_grid.ravel())
+        ys_list.append(y_grid.ravel())
+        ws_list.append(w_grid.ravel())
+        xs_list.append(x_grid.ravel())
+        ys_list.append(-y_grid.ravel())
+        ws_list.append(w_grid.ravel())
+
+    return (
+        np.concatenate(xs_list),
+        np.concatenate(ys_list),
+        np.concatenate(ws_list),
+    )
+
+
+@lru_cache(maxsize=8)
+def keck_sector_smf_geometry(
+    *,
+    hex_ctc_m: float = 10.95,
+    obs_diameter_m: float = 2.4,
+    vane_width_m: float = 0.026,
+    quadrature_order: int = 32,
+) -> KeckSectorSMFGeometry:
+    """Return exact area, optimal circular SMF coupling, and quadrature of a Keck sector."""
+
+    qx, qy, qw = _sector_quadrature_nodes(
+        hex_radius_m=0.5 * float(hex_ctc_m),
+        obs_radius_m=0.5 * float(obs_diameter_m),
+        vane_half_width_m=0.5 * float(vane_width_m),
+        n_order=int(quadrature_order),
+    )
+    clear_area = float(np.sum(qw))
+    geom_centroid = float(np.sum(qw * qx) / clear_area)
+
+    def neg_a_eff(params: NDArray[np.float64]) -> float:
+        x0, w = float(params[0]), float(params[1])
+        if w <= 0.1:
+            return 0.0
+        g = np.exp(-(((qx - x0) ** 2 + qy**2) / (w * w)))
+        overlap = float(np.sum(qw * g))
+        return -(overlap * overlap) / (0.5 * math.pi * w * w)
+
+    res = minimize(
+        neg_a_eff,
+        x0=np.array([geom_centroid, 1.75], dtype=np.float64),
+        method="Nelder-Mead",
+        options={"xatol": 1.0e-11, "fatol": 1.0e-13, "maxiter": 2000},
+    )
+    x0_opt, w_opt = float(res.x[0]), float(res.x[1])
+    g_opt = np.exp(-(((qx - x0_opt) ** 2 + qy**2) / (w_opt * w_opt)))
+    overlap_0 = float(np.sum(qw * g_opt))
+    a_eff = (overlap_0 * overlap_0) / (0.5 * math.pi * w_opt * w_opt)
+    eta = a_eff / clear_area
+    mode_weights = (qw * g_opt) / overlap_0
+
+    qx.setflags(write=False)
+    qy.setflags(write=False)
+    qw.setflags(write=False)
+    mode_weights.setflags(write=False)
+
+    bisectors = tuple(math.radians(30.0 + 60.0 * k) for k in range(6))
+    return KeckSectorSMFGeometry(
+        clear_area_m2=clear_area,
+        geometric_centroid_radius_m=geom_centroid,
+        optimal_center_radius_m=x0_opt,
+        optimal_mode_field_radius_m=w_opt,
+        geometric_coupling_limit=eta,
+        effective_area_m2=a_eff,
+        bisector_angles_rad=bisectors,
+        quad_x_m=qx,
+        quad_y_m=qy,
+        quad_area_weights_m2=qw,
+        quad_mode_weights=mode_weights,
+    )
+
+
+def keck_sector_centers(
+    *,
+    hex_ctc_m: float = 10.95,
+    obs_diameter_m: float = 2.4,
+    vane_width_m: float = 0.026,
+) -> NDArray[np.float64]:
+    """Return the 6 SMF overlap-weighted sector phase centers in pupil (x, y) meters."""
+
+    sec = keck_sector_smf_geometry(
+        hex_ctc_m=hex_ctc_m,
+        obs_diameter_m=obs_diameter_m,
+        vane_width_m=vane_width_m,
+    )
+    r = sec.optimal_center_radius_m
+    return np.array(
+        [[r * math.cos(a), r * math.sin(a)] for a in sec.bisector_angles_rad],
+        dtype=np.float64,
+    )
+
+
+def keck_sector_angular_coupling_amplitude(
+    separation_rad: float | ArrayLike,
+    wavelength_m: float | ArrayLike,
+    *,
+    position_angle_rad: float | ArrayLike | None = None,
+    bisector_angle_rad: float | ArrayLike = 0.0,
+    n_orientation_samples: int = 24,
+    return_complex: bool = False,
+    design_wavelength_m: float | None = None,
+) -> float | complex | NDArray[np.float64] | NDArray[np.complex128]:
+    """Off-axis SMF coupling amplitude ``a(theta)`` relative to on-axis for a Keck sector.
+
+    When ``position_angle_rad`` (N-through-E sky PA, matching ``planet_input_field``)
+    is supplied, evaluates the exact overlap
+    ``int_sector g(r) exp(i k r_rel . theta) dA / int g dA`` for a sector whose
+    bisector sits at ``bisector_angle_rad`` CCW from East (+x). Returns complex
+    overlap when ``return_complex=True``, or its magnitude when ``False``.
+    When ``position_angle_rad`` is ``None``, returns the RMS orientation-averaged
+    real amplitude ``sqrt(<|a(theta, phi)|^2>_phi)`` so ``a^2`` is the exact
+    orientation-averaged power acceptance ``<eta(theta)/eta(0)>``.
+    When ``design_wavelength_m`` is provided, scales the pupil-plane fiber
+    Gaussian waist as ``w(lambda) = w_opt * (lambda / design_wavelength_m)``
+    to match fixed-MFD chromatic injection.
+    """
+
+    sec = keck_sector_smf_geometry()
+    sep = np.asarray(separation_rad, dtype=np.float64)
+    wl = np.asarray(wavelength_m, dtype=np.float64)
+    k_sep = (2.0 * math.pi) * np.abs(sep) / wl
+    dx = sec.quad_x_m - sec.optimal_center_radius_m
+    dy = sec.quad_y_m
+    pos_y = dy >= 0.0
+    dx_pos = dx[pos_y]
+    dy_pos = dy[pos_y]
+
+    def _mode_weights_for_wl(wl_val: float) -> NDArray[np.float64]:
+        if design_wavelength_m is None:
+            return sec.quad_mode_weights
+        wl_d = float(design_wavelength_m)
+        if abs(wl_val - wl_d) <= 1.0e-15 * max(wl_d, 1.0e-30):
+            return sec.quad_mode_weights
+        w_mfr = sec.optimal_mode_field_radius_m * (wl_val / wl_d)
+        g = np.exp(-((dx * dx + dy * dy) / (w_mfr * w_mfr)))
+        wg = sec.quad_area_weights_m2 * g
+        return wg / float(np.sum(wg))
+
+    def _eval_overlap_pos_sym(
+        kx_u: NDArray[np.float64],
+        ky_u: NDArray[np.float64],
+        w_full: NDArray[np.float64],
+    ) -> NDArray[np.complex128]:
+        # Exploit exact y -> -y sector symmetry: exp(i ky y) + exp(-i ky y) = 2 cos(ky y).
+        w_pos = 2.0 * w_full[pos_y]
+        if kx_u.size > 2048:
+            kmax_x = float(np.max(np.abs(kx_u))) * 1.005
+            kmax_y = float(np.max(np.abs(ky_u))) * 1.005
+            if kmax_x > 1.0e-6 and kmax_y > 1.0e-6:
+                nx = max(33, int(math.ceil(2.0 * kmax_x / 0.08)) + 5)
+                ny = max(21, int(math.ceil(kmax_y / 0.08)) + 5)
+                if nx <= 513 and ny <= 257 and (nx * ny) < kx_u.size:
+                    from scipy.interpolate import RectBivariateSpline
+
+                    gx = np.linspace(-kmax_x, kmax_x, nx)
+                    gy = np.linspace(0.0, kmax_y, ny)
+                    ex = np.exp(1j * gx[:, None] * dx_pos[None, :])
+                    cy = np.cos(gy[:, None] * dy_pos[None, :])
+                    vals = (ex * w_pos[None, :]) @ cy.T
+                    sp_re = RectBivariateSpline(gx, gy, vals.real, kx=5, ky=5)
+                    sp_im = RectBivariateSpline(gx, gy, vals.imag, kx=5, ky=5)
+                    abs_ky = np.abs(ky_u)
+                    return (sp_re.ev(kx_u, abs_ky) + 1j * sp_im.ev(kx_u, abs_ky)).astype(
+                        np.complex128, copy=False
+                    )
+        out_c = np.empty(kx_u.size, dtype=np.complex128)
+        chunk = 256
+        for start in range(0, kx_u.size, chunk):
+            sl = slice(start, start + chunk)
+            ex = np.exp(1j * kx_u[sl, None] * dx_pos[None, :])
+            cy = np.cos(ky_u[sl, None] * dy_pos[None, :])
+            out_c[sl] = (ex * cy) @ w_pos
+        return out_c
+
+    if position_angle_rad is not None:
+        pa = np.asarray(position_angle_rad, dtype=np.float64)
+        bis = np.asarray(bisector_angle_rad, dtype=np.float64)
+        k_b, pa_b, bis_b, wl_b = np.broadcast_arrays(k_sep, pa, bis, wl)
+        # Sky direction (alpha, beta) = sep * (sin PA, cos PA) projected onto
+        # the sector's local frame rotated CCW by bisector_angle_rad from +x:
+        #   u_x = alpha cos(bis) + beta sin(bis) = sep sin(PA + bis)
+        #   u_y = -alpha sin(bis) + beta cos(bis) = sep cos(PA + bis)
+        ang = pa_b + bis_b
+        kx = (k_b * np.sin(ang)).ravel()
+        ky = (k_b * np.cos(ang)).ravel()
+        wl_flat = wl_b.ravel()
+        out = np.empty(kx.size, dtype=np.complex128 if return_complex else np.float64)
+        if design_wavelength_m is None or (wl.ndim == 0):
+            w = _mode_weights_for_wl(float(wl_flat[0])) if wl_flat.size else sec.quad_mode_weights
+            ov = _eval_overlap_pos_sym(kx, ky, w)
+            out[:] = ov if return_complex else np.abs(ov)
+        else:
+            uniq_wls, inv_wls = np.unique(wl_flat, return_inverse=True)
+            for u_i, u_wl in enumerate(uniq_wls):
+                mask_u = inv_wls == u_i
+                w = _mode_weights_for_wl(float(u_wl))
+                ov = _eval_overlap_pos_sym(kx[mask_u], ky[mask_u], w)
+                out[mask_u] = ov if return_complex else np.abs(ov)
+        res = out.reshape(k_b.shape)
+        if res.ndim == 0:
+            return complex(res) if return_complex else float(res)
+        return res
+
+    # Orientation-averaged RMS amplitude (symmetry reduces [0, 2pi) to [0, pi])
+    phis = np.linspace(0.0, math.pi, int(n_orientation_samples), endpoint=False)
+    cos_p = np.cos(phis)
+    sin_p = np.sin(phis)
+    # Precompute projected coordinates along each orientation: (n_phi, n_quad)
+    proj = cos_p[:, None] * dx[None, :] + sin_p[:, None] * dy[None, :]
+    k_b2, wl_b2 = np.broadcast_arrays(k_sep, wl)
+    flat_k = k_b2.ravel()
+    flat_wl = wl_b2.ravel()
+    out_pwr = np.empty(flat_k.size, dtype=np.float64)
+    w_cache: dict[float, NDArray[np.float64]] = {}
+    for idx, (kv, wlv) in enumerate(zip(flat_k, flat_wl, strict=True)):
+        w_key = float(wlv)
+        w = w_cache.get(w_key)
+        if w is None:
+            w = _mode_weights_for_wl(w_key)
+            w_cache[w_key] = w
+        ov = np.exp(1j * kv * proj) @ w
+        out_pwr[idx] = float(np.mean(np.abs(ov) ** 2))
+    res = np.sqrt(np.maximum(0.0, out_pwr)).reshape(k_b2.shape)
+    return float(res) if res.ndim == 0 else res
+
+
+def keck_sector_chromatic_coupling_ratio(
+    wavelength_grid_um: ArrayLike,
+    design_wavelength_um: float,
+) -> NDArray[np.float64]:
+    """Chromatic on-axis SMF coupling rolloff for a Keck 60-degree sector.
+
+    With fixed fiber MFD matched to the sector at ``design_wavelength_um``,
+    the back-propagated pupil Gaussian waist scales linearly with wavelength,
+    ``w(lambda) = w_opt * (lambda / design_wavelength_um)``. Returns
+    ``eta(lambda) / eta(design_wavelength_um)``.
+    """
+
+    wls = np.asarray(wavelength_grid_um, dtype=np.float64)
+    wl_d = float(design_wavelength_um)
+    if not (math.isfinite(wl_d) and wl_d > 0.0):
+        raise ValueError(
+            f"design_wavelength_um must be positive and finite, got {design_wavelength_um!r}"
+        )
+    sec = keck_sector_smf_geometry()
+    r2 = (sec.quad_x_m - sec.optimal_center_radius_m) ** 2 + sec.quad_y_m**2
+    qw = sec.quad_area_weights_m2
+    w0 = sec.optimal_mode_field_radius_m
+    a_eff_0 = sec.effective_area_m2
+    ratios = np.empty(wls.size, dtype=np.float64)
+    for idx, wl in enumerate(wls.ravel()):
+        w = w0 * (float(wl) / wl_d)
+        ov = float(np.sum(qw * np.exp(-r2 / (w * w))))
+        a_eff = (ov * ov) / (0.5 * math.pi * w * w)
+        ratios[idx] = a_eff / a_eff_0
+    return ratios.reshape(wls.shape)

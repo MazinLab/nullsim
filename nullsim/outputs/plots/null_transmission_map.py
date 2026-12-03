@@ -25,6 +25,10 @@ from nullsim.outputs.plots._chip_field_inputs import (
 )
 from nullsim.physics.imaging import MAS_PER_RAD, MAUNAKEA_LAT_RAD
 from nullsim.physics.planet_throughput import dark_port_transmission_map
+from nullsim.stages._utils import (
+    sector_bisector_angles_from_state,
+    subaperture_shape_from_state,
+)
 from nullsim.pipeline import register_plot
 from nullsim.stages._utils import (
     mode_origin_positions_m,
@@ -120,6 +124,13 @@ def _maps_for_record(
         inputs.sub_diameters_m if bool(config.include_angular_coupling) else None
     )
     projection = _sky_projection_for_record(record, config, inputs)
+    subaperture_shape = subaperture_shape_from_state(record.result.state)
+    sector_bisectors = sector_bisector_angles_from_state(
+        record.result.state, int(inputs.u_stack.shape[1])
+    )
+    from nullsim.stages._utils import sector_coupling_design_wavelength_m
+
+    sector_design_wl_m = sector_coupling_design_wavelength_m(record.result.state)
     design_map = dark_port_transmission_map(
         u_stack=inputs.u_stack,
         wavelengths_m=inputs.wavelengths_m,
@@ -131,20 +142,34 @@ def _maps_for_record(
         l_coords_rad=l_coords_rad,
         m_coords_rad=m_coords_rad,
         wavelength_indices=(design_index,),
+        subaperture_shape=subaperture_shape,
+        sector_bisector_angles_rad=sector_bisectors,
+        sector_design_wavelength_m=sector_design_wl_m,
     )
-    wavelength_indices = tuple(range(inputs.wavelengths_m.size))
-    band_averaged_map = dark_port_transmission_map(
-        u_stack=inputs.u_stack,
-        wavelengths_m=inputs.wavelengths_m,
-        positions_m=projection.positions_m,
-        dark_indices=inputs.dark_indices,
-        coupling_per_sub=inputs.coupling_per_sub,
-        sub_areas_m2=inputs.sub_areas_m2,
-        sub_diameters_m=sub_diameters,
-        l_coords_rad=l_coords_rad,
-        m_coords_rad=m_coords_rad,
-        wavelength_indices=wavelength_indices,
+    other_indices = tuple(
+        idx for idx in range(inputs.wavelengths_m.size) if idx != design_index
     )
+    if other_indices:
+        other_map = dark_port_transmission_map(
+            u_stack=inputs.u_stack,
+            wavelengths_m=inputs.wavelengths_m,
+            positions_m=projection.positions_m,
+            dark_indices=inputs.dark_indices,
+            coupling_per_sub=inputs.coupling_per_sub,
+            sub_areas_m2=inputs.sub_areas_m2,
+            sub_diameters_m=sub_diameters,
+            l_coords_rad=l_coords_rad,
+            m_coords_rad=m_coords_rad,
+            wavelength_indices=other_indices,
+            subaperture_shape=subaperture_shape,
+            sector_bisector_angles_rad=sector_bisectors,
+            sector_design_wavelength_m=sector_design_wl_m,
+        )
+        band_averaged_map = (
+            design_map + float(len(other_indices)) * other_map
+        ) / float(inputs.wavelengths_m.size)
+    else:
+        band_averaged_map = design_map.copy()
     return {
         "design_map": design_map.astype(np.float64, copy=True),
         "band_averaged_map": band_averaged_map.astype(np.float64, copy=True),

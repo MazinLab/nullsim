@@ -47,6 +47,8 @@ from nullsim.stages.chip_optimization import (
     _delay_state_current_transport_scale_from_state,
     _delay_state_fields_from_state,
     _delay_state_metadata,
+    _delay_state_uses_design_bin_trim,
+    _state_n_pol,
     _delay_state_transport_scales_from_state,
     _edge_weighted_spectral_weights_numpy,
     _loss_meets_target,
@@ -424,7 +426,10 @@ class ChipOptimizationTorch(BaseStage):
 
     def required_consumes(self) -> frozenset[str]:
         required = set(self.consumes)
-        if _uses_disk_samples(self.params_model):
+        if (
+            _uses_disk_samples(self.params_model)
+            or self.params_model.kernel_basis == "disk_eigenmodes"
+        ):
             required.add("scene")
         if self.params_model.warm_start_source is not None:
             required.add("results")
@@ -438,6 +443,9 @@ class ChipOptimizationTorch(BaseStage):
             state,
             params.n_modes,
             wl_design_um=params.wl_design_um,
+            preserve_design_bin_phase=(
+                not _delay_state_uses_design_bin_trim(params, _state_n_pol(state))
+            ),
         )
         wavelength_grid_um = _require_wavelength_grid_um(state, field_array)
 
@@ -446,6 +454,7 @@ class ChipOptimizationTorch(BaseStage):
         # must cover every detector-grid bin or chip.kernel_mzi_mesh
         # raises a shape mismatch (Tier 3.1 contract). Keep the full
         # grid for the post-optimization u_stack build below.
+        full_field_array = field_array
         full_wavelength_grid_um = tuple(float(w) for w in wavelength_grid_um)
 
         # KILO uses 5 wavelengths for the broadband chip optimization
@@ -463,12 +472,14 @@ class ChipOptimizationTorch(BaseStage):
             field_array=field_array,
             params=params,
             wavelength_grid_um=wavelength_grid_um,
+            full_wavelength_grid_um=full_wavelength_grid_um,
         )
         delay_state_transport_scales = _delay_state_transport_scales_from_state(
             state=state,
             field_shape=tuple(int(value) for value in field_array.shape),
             params=params,
             wavelength_grid_um=wavelength_grid_um,
+            full_wavelength_grid_um=full_wavelength_grid_um,
         )
         delay_state_current_transport_scale = (
             _delay_state_current_transport_scale_from_state(
@@ -476,6 +487,7 @@ class ChipOptimizationTorch(BaseStage):
                 field_shape=tuple(int(value) for value in field_array.shape),
                 params=params,
                 wavelength_grid_um=wavelength_grid_um,
+                full_wavelength_grid_um=full_wavelength_grid_um,
             )
         )
         target_field_array = _normalization_field_array(
@@ -522,17 +534,22 @@ class ChipOptimizationTorch(BaseStage):
         active_disk_samples = _uses_disk_samples(params) and stellar_radius_rad > 0.0
         active_throughput_penalty = params.throughput_penalty_alpha > 0.0
         if (
-            params.kernel_order > 0 or active_disk_samples or active_throughput_penalty
+            params.kernel_order > 0
+            or params.kernel_basis == "disk_eigenmodes"
+            or active_disk_samples
+            or active_throughput_penalty
         ) and positions_pupil is None:
             raise ValueError(
-                f"chip_optimization.torch with kernel_order={params.kernel_order} "
+                f"chip_optimization.torch with kernel_order={params.kernel_order}, "
+                f"kernel_basis={params.kernel_basis!r}, "
                 "or disk/throughput-penalty samples requires "
                 "state.geometry.aperture_positions_pupil_m to be populated "
-                "upstream. Set kernel_order=0, disable disk samples, and set "
-                "throughput_penalty_alpha=0 for on-axis-only."
+                "upstream. Set kernel_order=0, kernel_basis='taylor', disable "
+                "disk samples, and set throughput_penalty_alpha=0 for on-axis-only."
             )
         if (
             params.kernel_order > 0
+            or params.kernel_basis == "disk_eigenmodes"
             or active_disk_samples
             or delay_state_fields is not None
         ):
@@ -541,6 +558,12 @@ class ChipOptimizationTorch(BaseStage):
                 if active_disk_samples
                 else None
             )
+            from nullsim.stages._utils import (
+                sector_bisector_angles_from_state,
+                sector_coupling_design_wavelength_m,
+                subaperture_shape_from_state,
+            )
+
             field_stack = _optimizer_null_field_stack(
                 on_axis_field=field_array,
                 params=params,
@@ -549,6 +572,11 @@ class ChipOptimizationTorch(BaseStage):
                 sub_diameters_m=sub_diameters_m,
                 stellar_radius_rad=stellar_radius_rad,
                 delay_state_fields=delay_state_fields,
+                subaperture_shape=subaperture_shape_from_state(state),
+                sector_bisector_angles_rad=sector_bisector_angles_from_state(
+                    state, params.n_modes,
+                ),
+                sector_design_wavelength_m=sector_coupling_design_wavelength_m(state),
             )
         else:
             field_stack = field_array[np.newaxis, ...]
@@ -632,12 +660,95 @@ class ChipOptimizationTorch(BaseStage):
             or params.tracker_observability_crlb_weight > 0.0
             or bool(params.tracker_observability_rank_priority)
         )
+        tracker_uses_full_grid = False
+        tracker_phase_scales_t = None
+        tracker_theta_offsets_t = None
+        tracker_kappas_t = None
         if tracker_active:
             tracker_basis = _tracker_piston_basis_from_state(state, params.n_modes)
-            tracker_wave_idx_np = _tracker_observability_wavelength_indices(
-                len(wavelength_grid_um),
-                int(params.tracker_observability_n_spectral_channels),
+            use_grouped_channels = bool(
+                params.tracker_observability_grouped_channels
+            ) and (
+                params.broadband_refine
+                or int(params.tracker_observability_n_spectral_channels) != 1
             )
+            if use_grouped_channels:
+                # Evaluate grouped AWG channels on the full science wavelength
+                # grid (e.g. 20 bins -> 4 equal 5-bin passbands) rather than
+                # partitioning a subsampled optimizer grid unevenly.
+                tracker_uses_full_grid = len(full_wavelength_grid_um) > len(
+                    wavelength_grid_um
+                )
+                tracker_wl_grid_um = (
+                    full_wavelength_grid_um
+                    if tracker_uses_full_grid
+                    else wavelength_grid_um
+                )
+                tracker_base_field = (
+                    full_field_array if tracker_uses_full_grid else field_array
+                )
+                tracker_delay_fields = (
+                    _delay_state_fields_from_state(
+                        state=state,
+                        field_array=full_field_array,
+                        params=params,
+                        wavelength_grid_um=full_wavelength_grid_um,
+                    )
+                    if tracker_uses_full_grid
+                    else delay_state_fields
+                )
+                if tracker_uses_full_grid:
+                    tracker_phase_scales_t = torch_mod.from_numpy(
+                        _phase_scale_factors_numpy(
+                            wavelength_grid_um=full_wavelength_grid_um,
+                            wl_design_um=params.wl_design_um,
+                            chromaticity_params=params,
+                            rescale_per_wavelength=True,
+                        )
+                    ).to(device)
+                    tracker_theta_offsets_t = torch_mod.from_numpy(
+                        _theta_offsets_numpy(
+                            wavelength_grid_um=full_wavelength_grid_um,
+                            wl_design_um=params.wl_design_um,
+                            chromaticity_params=params,
+                            apply_chromaticity=True,
+                        )
+                    ).to(device)
+                    t_kappas_np = _coupler_kappa_numpy(
+                        wavelength_grid_um=full_wavelength_grid_um,
+                        wl_design_um=params.wl_design_um,
+                        chromaticity_params=params,
+                        apply_chromaticity=True,
+                    )
+                    tracker_kappas_t = (
+                        None
+                        if t_kappas_np is None
+                        else torch_mod.from_numpy(t_kappas_np).to(device)
+                    )
+                n_tracker_wl = len(tracker_wl_grid_um)
+                n_ch_req = (
+                    int(params.tracker_observability_n_spectral_channels)
+                    if int(params.tracker_observability_n_spectral_channels) > 0
+                    else n_tracker_wl
+                )
+                n_ch_eff = min(n_ch_req, n_tracker_wl)
+                tracker_wave_idx_np = np.arange(n_tracker_wl, dtype=np.int64)
+                tracker_channel_groups: tuple[Any, ...] | None = tuple(
+                    torch_mod.from_numpy(np.ascontiguousarray(grp, dtype=np.int64)).to(device)
+                    for grp in np.array_split(
+                        np.arange(n_tracker_wl, dtype=np.int64), n_ch_eff
+                    )
+                    if grp.size > 0
+                )
+            else:
+                tracker_wl_grid_um = wavelength_grid_um
+                tracker_base_field = field_array
+                tracker_delay_fields = delay_state_fields
+                tracker_wave_idx_np = _tracker_observability_wavelength_indices(
+                    len(wavelength_grid_um),
+                    int(params.tracker_observability_n_spectral_channels),
+                )
+                tracker_channel_groups = None
             if not params.broadband_refine and tracker_wave_idx_np.size > 1:
                 raise ValueError(
                     "chip_optimization.torch: tracker_observability_n_spectral_channels "
@@ -654,9 +765,9 @@ class ChipOptimizationTorch(BaseStage):
             tracker_basis_t = torch_mod.from_numpy(
                 np.ascontiguousarray(tracker_basis.chip_basis, dtype=np.float64),
             ).to(device)
-            if delay_state_fields is None:
+            if tracker_delay_fields is None:
                 tracker_field_np = np.moveaxis(
-                    field_array[:, tracker_wave_idx_np, :],
+                    tracker_base_field[:, tracker_wave_idx_np, :],
                     1,
                     0,
                 )
@@ -664,27 +775,27 @@ class ChipOptimizationTorch(BaseStage):
                 tracker_field_source = "nominal_on_axis_field"
                 tracker_n_field_states = 1
             else:
-                tracker_field_np = delay_state_fields[:, :, tracker_wave_idx_np, :]
+                tracker_field_np = tracker_delay_fields[:, :, tracker_wave_idx_np, :]
                 tracker_field_np = np.transpose(
                     tracker_field_np,
                     (2, 0, 1, 3),
                 ).reshape(
-                    tracker_wave_idx_np.size * delay_state_fields.shape[0],
+                    tracker_wave_idx_np.size * tracker_delay_fields.shape[0],
                     params.n_modes,
-                    delay_state_fields.shape[3],
+                    tracker_delay_fields.shape[3],
                 )
                 tracker_eval_wave_idx_np = np.repeat(
                     tracker_wave_idx_np,
-                    delay_state_fields.shape[0],
+                    tracker_delay_fields.shape[0],
                 ).astype(np.int64, copy=False)
                 tracker_field_source = "delay_state_fields"
-                tracker_n_field_states = int(delay_state_fields.shape[0])
+                tracker_n_field_states = int(tracker_delay_fields.shape[0])
             tracker_eval_wave_idx_t = torch_mod.from_numpy(
                 np.ascontiguousarray(tracker_eval_wave_idx_np, dtype=np.int64),
             ).to(device)
             tracker_wavelengths_m_t = torch_mod.from_numpy(
                 np.ascontiguousarray(
-                    np.asarray(wavelength_grid_um, dtype=np.float64)[
+                    np.asarray(tracker_wl_grid_um, dtype=np.float64)[
                         tracker_eval_wave_idx_np
                     ]
                     * 1.0e-6,
@@ -744,6 +855,7 @@ class ChipOptimizationTorch(BaseStage):
             tracker_wavelengths_m_t = None
             tracker_field_r_sel = None
             tracker_field_i_sel = None
+            tracker_channel_groups = None
 
         def _selected_field_tensors(
             wave_idx_np: NDArray[np.integer],
@@ -1143,8 +1255,20 @@ class ChipOptimizationTorch(BaseStage):
                 dtype=params_t.dtype,
             )
             if tracker_active:
-                u_r_tracker = u_r.index_select(0, tracker_eval_wave_idx_t)
-                u_i_tracker = u_i.index_select(0, tracker_eval_wave_idx_t)
+                if tracker_uses_full_grid:
+                    u_r_tr_all, u_i_tr_all = _chromatic_clements_unitary_ri_batched(
+                        params_t,
+                        params.n_modes,
+                        phase_scales_t=tracker_phase_scales_t,
+                        theta_offsets_t=tracker_theta_offsets_t,
+                        kappa_t=tracker_kappas_t,
+                        torch_mod=torch_mod,
+                    )
+                    u_r_tracker = u_r_tr_all.index_select(0, tracker_eval_wave_idx_t)
+                    u_i_tracker = u_i_tr_all.index_select(0, tracker_eval_wave_idx_t)
+                else:
+                    u_r_tracker = u_r.index_select(0, tracker_eval_wave_idx_t)
+                    u_i_tracker = u_i.index_select(0, tracker_eval_wave_idx_t)
                 tracker_loss, tracker_crlb_loss = (
                     _tracker_worst_state_losses_torch(
                         n_states=tracker_n_field_states,
@@ -1165,6 +1289,7 @@ class ChipOptimizationTorch(BaseStage):
                             params.tracker_observability_crlb_weight > 0.0
                         ),
                         eps=float(params.tracker_observability_eps),
+                        channel_groups=tracker_channel_groups,
                         torch_mod=torch_mod,
                     )
                 )
@@ -1425,9 +1550,15 @@ class ChipOptimizationTorch(BaseStage):
                 u_r_eval, u_i_eval = _chromatic_clements_unitary_ri_batched(
                     p_t,
                     params.n_modes,
-                    phase_scales_t=phase_scales_t,
-                    theta_offsets_t=theta_offsets_t,
-                    kappa_t=kappas_t,
+                    phase_scales_t=(
+                        tracker_phase_scales_t if tracker_uses_full_grid else phase_scales_t
+                    ),
+                    theta_offsets_t=(
+                        tracker_theta_offsets_t
+                        if tracker_uses_full_grid
+                        else theta_offsets_t
+                    ),
+                    kappa_t=tracker_kappas_t if tracker_uses_full_grid else kappas_t,
                     torch_mod=torch_mod,
                 )
                 singular_t = _tracker_per_state_singular_values_torch(
@@ -1440,6 +1571,7 @@ class ChipOptimizationTorch(BaseStage):
                     bright_indices=tracker_idx_bright_t,
                     piston_basis=tracker_basis_t,
                     eps=float(params.tracker_observability_eps),
+                    channel_groups=tracker_channel_groups,
                     torch_mod=torch_mod,
                 )
                 return singular_t.detach().cpu().numpy().astype(np.float64, copy=False)
@@ -1968,8 +2100,10 @@ class ChipOptimizationTorch(BaseStage):
                 if bs_index == 0 and warm_start_arr is not None:
                     x0 = warm_start_arr
                 else:
-                    x0 = np.random.default_rng(bs_seed).uniform(
-                        0.0, 2.0 * np.pi, n_params_total,
+                    x0 = _sample_initial_params(
+                        np.random.default_rng(bs_seed),
+                        n_modes=params.n_modes,
+                        minimal_branch_init=bool(params.minimal_branch_init),
                     )
                 bs_res = minimize(
                     _bs_obj_and_grad_np,
@@ -2091,8 +2225,10 @@ class ChipOptimizationTorch(BaseStage):
                 if k == 0 and warm_start_arr is not None:
                     x0 = warm_start_arr
                 else:
-                    x0 = np.random.default_rng(seed).uniform(
-                        0.0, 2.0 * np.pi, n_params_total,
+                    x0 = _sample_initial_params(
+                        np.random.default_rng(seed),
+                        n_modes=params.n_modes,
+                        minimal_branch_init=bool(params.minimal_branch_init),
                     )
                 # capture_convergence_history: record (nfev, loss) per BFGS
                 # iteration. Pre-fix the torch backend silently ignored the
@@ -2292,16 +2428,32 @@ class ChipOptimizationTorch(BaseStage):
         tracker_final_metadata: dict[str, Any] = {}
         if tracker_active:
             with torch_mod.no_grad():
+                if tracker_uses_full_grid:
+                    p_tr_t = torch_mod.from_numpy(
+                        np.asarray(optimal_params, dtype=np.float64),
+                    ).to(device)
+                    u_r_tr_diag, u_i_tr_diag = _chromatic_clements_unitary_ri_batched(
+                        p_tr_t,
+                        params.n_modes,
+                        phase_scales_t=tracker_phase_scales_t,
+                        theta_offsets_t=tracker_theta_offsets_t,
+                        kappa_t=tracker_kappas_t,
+                        torch_mod=torch_mod,
+                    )
+                else:
+                    u_r_tr_diag = u_r_opt_diag
+                    u_i_tr_diag = u_i_opt_diag
                 singular_t = _tracker_per_state_singular_values_torch(
                     n_states=tracker_n_field_states,
-                    u_r=u_r_opt_diag.index_select(0, tracker_eval_wave_idx_t),
-                    u_i=u_i_opt_diag.index_select(0, tracker_eval_wave_idx_t),
+                    u_r=u_r_tr_diag.index_select(0, tracker_eval_wave_idx_t),
+                    u_i=u_i_tr_diag.index_select(0, tracker_eval_wave_idx_t),
                     field_r_by_wl=tracker_field_r_sel,
                     field_i_by_wl=tracker_field_i_sel,
                     wavelengths_m=tracker_wavelengths_m_t,
                     bright_indices=tracker_idx_bright_t,
                     piston_basis=tracker_basis_t,
                     eps=float(params.tracker_observability_eps),
+                    channel_groups=tracker_channel_groups,
                     torch_mod=torch_mod,
                 )
                 per_state_np = (
@@ -2615,7 +2767,7 @@ class ChipOptimizationTorch(BaseStage):
                     optimizer_wavelength_grid_um=wavelength_grid_um,
                     optimizer_wavelength_indices=optimizer_wavelength_indices,
                 ),
-                **_delay_state_metadata(params, delay_state_fields),
+                **_delay_state_metadata(params, delay_state_fields, state=state),
                 **tracker_metadata,
                 **tracker_final_metadata,
                 **amplitude_metadata,
@@ -2875,6 +3027,24 @@ def _port_indices_for_set(
     raise ValueError(f"Unknown {option_name} {port_set!r}.")
 
 
+def _sample_initial_params(
+    rng: np.random.Generator,
+    *,
+    n_modes: int,
+    minimal_branch_init: bool,
+) -> NDArray[np.float64]:
+    """Sample initial Clements phases (full [0, 2*pi] or minimal physical branch)."""
+
+    n_mzi = n_modes * (n_modes - 1) // 2
+    n_total = 2 * n_mzi + n_modes
+    if not minimal_branch_init:
+        return rng.uniform(0.0, 2.0 * np.pi, n_total)
+    theta = rng.uniform(0.0, 0.5 * np.pi, n_mzi)
+    phi = rng.uniform(-0.5 * np.pi, 0.5 * np.pi, n_mzi)
+    alpha = rng.uniform(-0.5 * np.pi, 0.5 * np.pi, n_modes)
+    return np.concatenate((theta, phi, alpha))
+
+
 def _tracker_regularized_singular_values_torch(
     *,
     u_r: Any,
@@ -2885,6 +3055,7 @@ def _tracker_regularized_singular_values_torch(
     bright_indices: Any,
     piston_basis: Any,
     eps: float,
+    channel_groups: tuple[Any, ...] | None = None,
     torch_mod: Any,
 ) -> Any:
     """Regularized singular values of the tracker Fisher-proxy matrix."""
@@ -2898,6 +3069,7 @@ def _tracker_regularized_singular_values_torch(
         bright_indices=bright_indices,
         piston_basis=piston_basis,
         eps=eps,
+        channel_groups=channel_groups,
         torch_mod=torch_mod,
     )
     return _regularized_singular_values_torch(
@@ -2980,6 +3152,7 @@ def _tracker_observability_losses_torch(
     target_rms_nm: float,
     compute_crlb: bool,
     eps: float,
+    channel_groups: tuple[Any, ...] | None = None,
     torch_mod: Any,
 ) -> tuple[Any, Any]:
     """Hinge and CRLB tracker penalties from ONE eigendecomposition.
@@ -2998,6 +3171,7 @@ def _tracker_observability_losses_torch(
         bright_indices=bright_indices,
         piston_basis=piston_basis,
         eps=eps,
+        channel_groups=channel_groups,
         torch_mod=torch_mod,
     )
     n_modes = int(piston_basis.shape[1])
@@ -3202,6 +3376,7 @@ def _tracker_observability_singular_values_torch(
     bright_indices: Any,
     piston_basis: Any,
     eps: float,
+    channel_groups: tuple[Any, ...] | None = None,
     torch_mod: Any,
 ) -> Any:
     """Singular values for the tracker Fisher-proxy response matrix."""
@@ -3215,9 +3390,19 @@ def _tracker_observability_singular_values_torch(
         bright_indices=bright_indices,
         piston_basis=piston_basis,
         eps=eps,
+        channel_groups=channel_groups,
         torch_mod=torch_mod,
     )
-    return torch_mod.linalg.svdvals(matrix)
+    svals = torch_mod.linalg.svdvals(matrix)
+    n_dof = int(matrix.shape[1])
+    if int(svals.shape[0]) < n_dof:
+        pad = torch_mod.zeros(
+            n_dof - int(svals.shape[0]),
+            device=svals.device,
+            dtype=svals.dtype,
+        )
+        svals = torch_mod.cat([svals, pad], dim=0)
+    return svals
 
 
 def _regularized_singular_values_torch(
@@ -3256,9 +3441,16 @@ def _tracker_observability_matrix_torch(
     bright_indices: Any,
     piston_basis: Any,
     eps: float,
+    channel_groups: tuple[Any, ...] | None = None,
     torch_mod: Any,
 ) -> Any:
-    """Reference-power-weighted bright-port piston response per nm."""
+    """Reference-power-weighted bright-port piston response per nm.
+
+    When ``channel_groups`` is provided, sums signed intensity derivatives and
+    reference powers within each contiguous wavelength channel group (divided
+    by total wavelength count to conserve total bright-port power across the
+    AWG channels) before whitening.
+    """
 
     u_b_r = u_r.index_select(1, bright_indices)
     u_b_i = u_i.index_select(1, bright_indices)
@@ -3282,11 +3474,44 @@ def _tracker_observability_matrix_torch(
         "wbm,wmpc->wbpc", u_b_i, d_field_r
     )
 
-    response_power_per_m = 2.0 * torch_mod.sum(
-        out_r.unsqueeze(3) * d_out_r + out_i.unsqueeze(3) * d_out_i,
-        dim=2,
-    )
-    reference_power = torch_mod.sum(out_r**2 + out_i**2, dim=2)
+    if channel_groups is not None and len(channel_groups) > 0:
+        # Keep each polarization arm separately detected per AWG group so
+        # opposite-slope PBS arms never cancel before whitening.
+        response_power_per_m = 2.0 * (
+            out_r.unsqueeze(3) * d_out_r + out_i.unsqueeze(3) * d_out_i
+        )  # (W, B, P, C)
+        reference_power = out_r**2 + out_i**2  # (W, B, P)
+        n_wl_total = float(response_power_per_m.shape[0])
+        grp_resp = []
+        grp_pow = []
+        for grp in channel_groups:
+            grp_resp.append(
+                response_power_per_m.index_select(0, grp).sum(dim=0) / n_wl_total
+            )
+            grp_pow.append(
+                reference_power.index_select(0, grp).sum(dim=0) / n_wl_total
+            )
+        response_power_per_m = torch_mod.stack(grp_resp, dim=0)  # (G, B, P, C)
+        reference_power = torch_mod.stack(grp_pow, dim=0)        # (G, B, P)
+        tiny = torch_mod.tensor(
+            float(eps),
+            device=reference_power.device,
+            dtype=reference_power.dtype,
+        )
+        response_per_nm = response_power_per_m / torch_mod.sqrt(
+            torch_mod.clamp(
+                reference_power.unsqueeze(3),
+                min=tiny,
+            )
+        )
+        return response_per_nm.reshape(-1, piston_basis.shape[1]) * 1.0e-9
+
+    # Keep polarization arms separately detected per bright port and wavelength
+    # so opposite-slope PBS arms never cancel before whitening.
+    response_power_per_m = 2.0 * (
+        out_r.unsqueeze(3) * d_out_r + out_i.unsqueeze(3) * d_out_i
+    )  # (W, B, P, C)
+    reference_power = out_r**2 + out_i**2  # (W, B, P)
     tiny = torch_mod.tensor(
         float(eps),
         device=reference_power.device,
@@ -3294,7 +3519,7 @@ def _tracker_observability_matrix_torch(
     )
     response_per_nm = response_power_per_m / torch_mod.sqrt(
         torch_mod.clamp(
-            reference_power.unsqueeze(2),
+            reference_power.unsqueeze(3),
             min=tiny,
         )
     )
@@ -3307,13 +3532,18 @@ def _tracker_crlb_rms_nm_from_singular_values(
     *,
     eps: float,
 ) -> float:
-    """Return sqrt(mean(1/s_i^2)) for singular values in 1/nm."""
+    """Return unregularized sqrt(mean(1/s_i^2)) for singular values in 1/nm.
 
+    Structural zeros (rank-deficient / padded singular values <= 1e-15) return
+    ``inf``; positive singular values below ``eps`` are NOT clipped up to
+    ``eps`` so hard CRLB bounds cannot accept weakly observable modes.
+    """
+
+    del eps
     values = np.asarray(singular_values_per_nm, dtype=np.float64).reshape(-1)
-    if values.size == 0:
+    if values.size == 0 or bool(np.any(values <= 1.0e-15)):
         return float("inf")
-    clipped = np.maximum(values, float(eps))
-    return float(np.sqrt(np.mean(1.0 / (clipped * clipped))))
+    return float(np.sqrt(np.mean(1.0 / (values * values))))
 
 
 def _tracker_rank_priority_selection_key(
@@ -3448,7 +3678,16 @@ def _amplitude_observability_singular_values_torch(
         eps=eps,
         torch_mod=torch_mod,
     )
-    return torch_mod.linalg.svdvals(matrix)
+    svals = torch_mod.linalg.svdvals(matrix)
+    n_dof = int(matrix.shape[1])
+    if int(svals.shape[0]) < n_dof:
+        pad = torch_mod.zeros(
+            n_dof - int(svals.shape[0]),
+            device=svals.device,
+            dtype=svals.dtype,
+        )
+        svals = torch_mod.cat([svals, pad], dim=0)
+    return svals
 
 
 def _amplitude_observability_matrix_torch(
@@ -3655,7 +3894,16 @@ def _joint_phase_amplitude_observability_singular_values_torch(
         eps=eps,
         torch_mod=torch_mod,
     )
-    return torch_mod.linalg.svdvals(matrix)
+    svals = torch_mod.linalg.svdvals(matrix)
+    n_dof = int(matrix.shape[1])
+    if int(svals.shape[0]) < n_dof:
+        pad = torch_mod.zeros(
+            n_dof - int(svals.shape[0]),
+            device=svals.device,
+            dtype=svals.dtype,
+        )
+        svals = torch_mod.cat([svals, pad], dim=0)
+    return svals
 
 
 def _joint_phase_amplitude_observability_matrix_torch(

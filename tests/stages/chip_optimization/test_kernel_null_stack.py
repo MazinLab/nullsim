@@ -880,3 +880,134 @@ def test_chip_opt_numpy_stack_matches_kernel_offdesign() -> None:
     # precision. Without the wrap inside _build_unitary_stack_numpy, the
     # off-design slices diverge by O(1).
     np.testing.assert_allclose(stack_opt, stack_kernel, atol=1e-12, rtol=1e-12)
+
+
+def test_delay_state_replay_and_chained_splitters_preserve_aperture_map() -> None:
+    """Selective and chained mode splitters must map each copy back to its
+    originating physical aperture in both deployed delay stages and optimizer
+    delay-state replay."""
+
+    from pathlib import Path
+    import tempfile
+
+    from nullsim.pipeline import RunContext
+    from nullsim.stages._mode_splitter import (
+        aperture_indices_for_chip_modes,
+        splitter_physical_indices,
+    )
+    from nullsim.stages.delay_lines.geometric import GeometricDelayLines
+    from nullsim.stages.injection.mode_splitter import ModeSplitter
+
+    def _ctx(name: str) -> RunContext:
+        return RunContext(
+            run_dir=Path(tempfile.gettempdir()),
+            rng=np.random.default_rng(0),
+            config_hash="test",
+            sweep_coord_tuple=(),
+            instance_id=name,
+        )
+
+    pos_enu = np.array([[0.0, 0.0, 0.0], [85.0, 0.0, 0.0]], dtype=np.float64)
+    wl = (1.25,)
+    base = replace(
+        SimulationState.empty({"wavelength_grid_um": wl}),
+        scene=Scene(altitude_deg=60.0, azimuth_deg=0.0),
+        geometry=Geometry(
+            n_apertures=2,
+            aperture_positions_enu_m=pos_enu,
+            aperture_positions_pupil_m=pos_enu,
+        ),
+        throughput=Throughput(wavelength_grid_um=wl, transmission_fraction=(1.0,)),
+        field=Field(
+            amplitudes=np.ones((2, 1, 1), dtype=np.complex128),
+            wavelength_grid_um=wl,
+        ),
+    )
+
+    split1 = ModeSplitter(
+        {"copies": 3, "split_mode_indices": (0,)}, context=_ctx("split1")
+    ).apply(base)
+    delay_cfg = {
+        "max_delay_m": 200.0,
+        "fiber_lengths_m": (10.0, 10.0),
+        "attenuation_db_per_m": 0.02,
+        "n_eff": 1.4682,
+        "dispersion_ps_nm_km": 0.0,
+        "chromatic_control": "none",
+    }
+    split1_az90 = replace(split1, scene=Scene(altitude_deg=60.0, azimuth_deg=90.0))
+    deployed = GeometricDelayLines(delay_cfg, context=_ctx("delay1")).apply(split1_az90)
+    deployed_ratios = np.abs(deployed.field.amplitudes[:, 0, 0]) / np.abs(
+        split1_az90.field.amplitudes[:, 0, 0]
+    )
+
+    split1_az0 = GeometricDelayLines(delay_cfg, context=_ctx("delay1")).apply(split1)
+    scales = _delay_state_transport_scales_from_state(
+        state=split1_az0,
+        field_shape=split1_az0.field.amplitudes.shape,
+        params=ChipOptimizationParams(
+            n_modes=4,
+            n_bright_ports=1,
+            n_dark_ports=3,
+            wl_design_um=1.25,
+            delay_state_n_azimuths=4,
+        ),
+        wavelength_grid_um=wl,
+    )
+    assert scales is not None
+    np.testing.assert_allclose(np.abs(scales[1, 0, :]), deployed_ratios, rtol=1e-12)
+
+    split2 = ModeSplitter(
+        {"copies": 3, "split_mode_indices": (3,)}, context=_ctx("split2")
+    ).apply(split1)
+    ap_idx = aperture_indices_for_chip_modes(split2, 6, 2)
+    phys = splitter_physical_indices(split2, 6)
+    assert ap_idx is not None and phys is not None
+    np.testing.assert_array_equal(ap_idx, np.array([0, 0, 0, 1, 1, 1]))
+    np.testing.assert_array_equal(phys[0], np.array([0, 0, 0, 1, 1, 1]))
+    delayed2 = GeometricDelayLines(
+        {
+            "max_delay_m": 200.0,
+            "fiber_lengths_m": (10.0, 10.0),
+            "attenuation_db_per_m": 0.0,
+            "fixed_delay_line_loss_db_per_telescope": (2.0, 0.0),
+        },
+        context=_ctx("delay2"),
+    ).apply(split2)
+    ratios2 = np.abs(delayed2.field.amplitudes[:, 0, 0]) / np.abs(
+        split2.field.amplitudes[:, 0, 0]
+    )
+    expected = 10.0 ** (-2.0 / 20.0)
+    np.testing.assert_allclose(
+        ratios2, [expected, expected, expected, 1.0, 1.0, 1.0], rtol=1e-12
+    )
+
+    # Mid-chain static factor, unequal branch isometry, and closed-loop collapse.
+    from nullsim.stages._static_field import chip_static_field_factors
+    from nullsim.stages.background.nayra_sky import _splitter_isometry
+    from nullsim.stages.fringe_tracking.closed_loop import (
+        _fibers_per_telescope,
+        _physical_mode_collapse_matrix,
+    )
+
+    split_asym = ModeSplitter(
+        {"copies": 3, "split_mode_indices": (0,)}, context=_ctx("split_asym")
+    ).apply(split1)
+    assert _fibers_per_telescope(split_asym, "ft") == 1
+    collapse = _physical_mode_collapse_matrix(split_asym, 6, 2)
+    np.testing.assert_array_equal(np.argmax(collapse, axis=1), np.array([0, 0, 0, 0, 0, 1]))
+    iso = _splitter_isometry(split_asym, 6)
+    np.testing.assert_allclose(iso.T @ iso, np.eye(2), atol=1e-12)
+    np.testing.assert_allclose(
+        np.sum(iso**2, axis=1), [1.0 / 9.0, 1.0 / 9.0, 1.0 / 9.0, 1.0 / 3.0, 1.0 / 3.0, 1.0], atol=1e-12
+    )
+    mid_factor = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.complex128)[:, None, None]
+    state_mid = replace(
+        split_asym,
+        field=replace(split_asym.field, components={"mid": {"static_field_factor": mid_factor}}),
+    )
+    fac, _ = chip_static_field_factors(
+        state_mid, n_arms=1, n_wl=1, n_chip_modes=6, design_index=None
+    )
+    assert fac is not None
+    np.testing.assert_allclose(fac[0, 0, :], [1.0, 1.0, 1.0, 2.0, 3.0, 4.0])

@@ -302,3 +302,127 @@ def test_drift_time_solve_returns_inf_at_static_ceiling() -> None:
         correlation_time_s=600.0,
     )
     assert t == math.inf
+
+
+def test_effective_bandwidth_ignores_inactive_legs_with_fiber_active() -> None:
+    """An inactive leg (v=0) must not drop active f_fiber_hz."""
+
+    f_eff = effective_systematic_bandwidth_hz(
+        piston_leakage_variance=0.0,
+        amplitude_leakage_variance=0.0,
+        f_piston_hz=0.0,
+        f_amp_hz=0.0,
+        fiber_leakage_variance=1.0e-10,
+        f_fiber_hz=25.0,
+    )
+    assert f_eff == pytest.approx(25.0, rel=1.0e-12)
+
+
+def test_effective_bandwidth_returns_zero_when_active_leg_is_zero() -> None:
+    """An active quasi-static (0 Hz) leg must return 0 Hz, never max(f) (#84)."""
+
+    f_eff = effective_systematic_bandwidth_hz(
+        piston_leakage_variance=1.0,
+        amplitude_leakage_variance=0.0,
+        f_piston_hz=0.0,
+        f_amp_hz=100.0,
+    )
+    assert f_eff == 0.0
+    assert (
+        effective_systematic_bandwidth_hz(
+            piston_leakage_variance=0.0,
+            amplitude_leakage_variance=0.0,
+            f_piston_hz=100.0,
+            f_amp_hz=100.0,
+            fiber_leakage_variance=1.0,
+            f_fiber_hz=0.0,
+        )
+        == 0.0
+    )
+    assert (
+        effective_systematic_bandwidth_hz(
+            piston_leakage_variance=0.0,
+            amplitude_leakage_variance=0.0,
+            f_piston_hz=100.0,
+            f_amp_hz=100.0,
+            cross_leakage_variance=1.0,
+            f_cross_hz=0.0,
+        )
+        == 0.0
+    )
+
+
+def test_drift_time_solve_handles_zero_white_noise() -> None:
+    """Zero white variance rate solves cleanly against OU drift alone."""
+
+    t = integration_time_for_snr_with_drift(
+        target_snr=5.0,
+        signal_rate_hz=1.0,
+        white_variance_rate_hz=0.0,
+        static_amplitude_hz=0.0,
+        drift_amplitude_hz=0.5,
+        correlation_time_s=60.0,
+    )
+    assert math.isfinite(t) and t > 0.0
+    # Verify exact SNR = 5 at the returned t.
+    from nullsim.physics.systematic_bandwidth import leakage_drift_variance
+
+    var = leakage_drift_variance(
+        drift_fraction=0.5,
+        leakage_rate_hz=1.0,
+        integration_time_s=t,
+        correlation_time_s=60.0,
+    )
+    assert (1.0 * t) / math.sqrt(var) == pytest.approx(5.0, rel=1.0e-6)
+
+
+def test_split_systematic_bandwidth_keeps_fast_leg_averaging_beside_static_leg() -> None:
+    """A quasi-static (0 Hz) leg must not freeze an independent fast leg."""
+
+    from nullsim.physics.systematic_bandwidth import split_systematic_bandwidth_hz
+    from nullsim.stages.performance.standard import (
+        _integration_time_for_snr,
+        _systematic_variance,
+    )
+
+    v = 1.0e-10
+    split = split_systematic_bandwidth_hz(
+        piston_leakage_variance=v,
+        amplitude_leakage_variance=v,
+        f_piston_hz=0.0,
+        f_amp_hz=500.0,
+    )
+    assert split.effective_bandwidth_hz == 0.0
+    assert split.static_variance_fraction == pytest.approx(0.5, rel=1e-12)
+    assert split.fast_bandwidth_hz == pytest.approx(500.0, rel=1e-12)
+
+    L = 1.0e6
+    T = 100.0
+    eps = math.sqrt(2.0 * v)
+    var = _systematic_variance(
+        leakage_rate_hz=L,
+        integration_time_s=T,
+        eps=eps,
+        with_fringe_tracking=True,
+        servo_bw_hz=split.effective_bandwidth_hz,
+        static_variance_fraction=split.static_variance_fraction,
+        fast_servo_bw_hz=split.fast_bandwidth_hz,
+    )
+    assert var == pytest.approx(
+        (v * L * L) * T * T + (v * L * L) * T / (2.0 * 500.0), rel=1e-12
+    )
+    # Exposure-time solver keeps the static ceiling from V_static only (not 2 V).
+    t_solve = _integration_time_for_snr(
+        target_snr=5.0,
+        planet_rate_hz=6.0 * math.sqrt(v) * L,
+        leakage_rate_hz=L,
+        dark_rate_hz_per_port=0.0,
+        sky_rate_hz_per_port=0.0,
+        n_dark_ports=1,
+        eps=eps,
+        with_fringe_tracking=True,
+        servo_bw_hz=split.effective_bandwidth_hz,
+        static_variance_fraction=split.static_variance_fraction,
+        fast_servo_bw_hz=split.fast_bandwidth_hz,
+    )
+    assert math.isfinite(t_solve) and t_solve > 0.0

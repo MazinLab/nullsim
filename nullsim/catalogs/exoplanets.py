@@ -64,8 +64,15 @@ _CLASSIFY_RULES_V1: tuple[tuple[float, PlanetType], ...] = (
     (10.0, "Neptune-like"),
     (float("inf"), "Gas Giant"),
 )
+_CLASSIFY_RULES_KILO_PAPERV3: tuple[tuple[float, PlanetType], ...] = (
+    (1.5, "Rocky"),
+    (2.5, "Super-Earth"),
+    (6.0, "Neptune-like"),
+    (float("inf"), "Gas Giant"),
+)
 _CLASSIFY_RULES: dict[str, tuple[tuple[float, PlanetType], ...]] = {
     "v1": _CLASSIFY_RULES_V1,
+    "kilo_paperv3": _CLASSIFY_RULES_KILO_PAPERV3,
 }
 
 
@@ -77,9 +84,10 @@ def classify_planet(radius_earth: float, mass_earth: float | None, version: str)
         mass_earth: Planet mass in Earth masses (currently unused by ``v1`` but
             kept in the signature so future rules can dispatch on it without an
             API break).
-        version: Classification-rule version. ``"v1"`` is the only rule shipped
-            today; the version string is also folded into ``run_hash`` via
-            ``ExoplanetCatalogConfig``.
+        version: Classification-rule version. Shipped rules are ``"v1"``
+            (thresholds 1.5, 4.0, 10.0 R_Earth) and ``"kilo_paperv3"``
+            (thresholds 1.5, 2.5, 6.0 R_Earth); the version string is also
+            folded into ``run_hash`` via ``ExoplanetCatalogConfig``.
 
     Returns:
         One of ``"Rocky"`` | ``"Super-Earth"`` | ``"Neptune-like"`` | ``"Gas Giant"``.
@@ -174,6 +182,7 @@ class ExoplanetCatalogConfig(BaseModel):
     snapshot_path: Path
     snapshot_hash: str = ""
     classification_rule_version: str = "v1"
+    phase_convention: Literal["orbit_averaged", "quadrature"] = "orbit_averaged"
 
     DEFAULT_RULE_VERSION: ClassVar[str] = "v1"
 
@@ -269,6 +278,9 @@ class ExoplanetCatalogConfig(BaseModel):
         digest.update(self.retrieval_date.isoformat().encode("utf-8"))
         digest.update(b"\x00")
         digest.update(self.classification_rule_version.encode("utf-8"))
+        if self.phase_convention != "orbit_averaged":
+            digest.update(b"\x00")
+            digest.update(self.phase_convention.encode("utf-8"))
         return digest.hexdigest()
 
 

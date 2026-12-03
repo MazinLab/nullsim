@@ -2061,3 +2061,113 @@ def test_torch_parametric_chromaticity_changes_deployed_ustack(
     assert payload["phase_chromaticity_model"] == "fixed_opd_neff"
     assert payload["torch_u_stack_edge_delta_max"] > 1.0e-3
     assert np.max(np.abs(u_stack[:, :, 0] - u_stack[:, :, -1])) > 1.0e-3
+
+
+def test_torch_grouped_awg_with_delay_states_and_separate_pbs_arms(
+    tmp_path: Path,
+) -> None:
+    """Grouped AWG channels with active delay-state replay must not index past
+    n_wl (#15, #57), and ungrouped tracker observability must keep
+    opposite-slope PBS arms separately detected (#16)."""
+
+    if not _torch_available():
+        pytest.skip("torch unavailable")
+
+    import math
+    import torch
+
+    from nullsim.stages.chip_optimization.torch import (
+        ChipOptimizationTorch,
+        _tracker_observability_matrix_torch,
+    )
+
+    # #16: equal-and-opposite PBS slopes stay observable when kept separate.
+    # u_r/u_i shape is (W=1, M=1, M_in=2); field shape is (W=1, M_in=2, P=2).
+    u_r = torch.tensor([[[1.0 / math.sqrt(2.0), 0.0]]], dtype=torch.float64)
+    u_i = torch.tensor([[[0.0, 1.0 / math.sqrt(2.0)]]], dtype=torch.float64)
+    field_r = torch.tensor([[[1.0, 1.0], [1.0, -1.0]]], dtype=torch.float64)
+    field_i = torch.zeros((1, 2, 2), dtype=torch.float64)
+    basis = torch.tensor([[1.0], [-1.0]], dtype=torch.float64) / math.sqrt(2.0)
+    mat = _tracker_observability_matrix_torch(
+        u_r=u_r,
+        u_i=u_i,
+        field_r_by_wl=field_r,
+        field_i_by_wl=field_i,
+        wavelengths_m=torch.tensor([1.25e-6], dtype=torch.float64),
+        bright_indices=torch.tensor([0], dtype=torch.long),
+        piston_basis=basis,
+        eps=1.0e-12,
+        torch_mod=torch,
+    )
+    assert mat.shape == (2, 1)
+    assert float(mat[0, 0].item()) == pytest.approx(-float(mat[1, 0].item()), rel=1.0e-12)
+    assert abs(float(mat[0, 0].item())) > 1.0e-3
+
+    # #15 / #57: real delay-state replay (3 azimuths x 6 wavelengths x 3 AWG
+    # groups x 2 polarization arms). Previously indexed past axis length 6.
+    n_modes, n_wl = 4, 6
+    wls_um = tuple(float(w) for w in np.linspace(1.18, 1.32, n_wl))
+    delay_diag = {
+        "fiber_lengths_m": (1.0, 1.0),
+        "n_eff": 1.0003,
+        "phase_index_ref": 1.0003,
+        "group_index_ref": 1.0004,
+        "dispersion_ps_nm_km": 1.0,
+        "attenuation_db_per_m": 0.0,
+        "altitude_deg": 45.0,
+        "azimuth_deg": 0.0,
+        "fixed_delay_line_loss_db_per_telescope": None,
+        "chromatic_control": "multi_wavelength_group_delay",
+        "reference_wavelength_um": 1.25,
+        "per_mode_field_amplitude_applied": True,
+    }
+    state = SimulationState.empty({"wavelength_grid_um": wls_um})
+    state = replace(
+        state,
+        scene=Scene(star_jmag=4.0, altitude_deg=45.0, azimuth_deg=0.0),
+        field=Field(
+            amplitudes=np.ones((n_modes, n_wl, 2), dtype=np.complex128) / math.sqrt(n_modes),
+            wavelength_grid_um=wls_um,
+        ),
+        throughput=Throughput(
+            wavelength_grid_um=wls_um,
+            transmission_fraction=(1.0,) * n_wl,
+            components={
+                "delay_line_loss": {
+                    "wavelength_grid_um": wls_um,
+                    "transmission_fraction": (1.0,) * n_wl,
+                    "per_aperture": delay_diag,
+                },
+            },
+        ),
+        geometry=Geometry(
+            n_apertures=2,
+            aperture_positions_enu_m=np.array(
+                [[0.0, 0.0, 0.0], [0.0, 10.0, 0.0]],
+                dtype=np.float64,
+            ),
+        ),
+    )
+    stage = ChipOptimizationTorch(
+        {
+            "n_modes": n_modes,
+            "n_bright_ports": 2,
+            "n_dark_ports": 2,
+            "wl_design_um": 1.25,
+            "n_restarts": 1,
+            "max_iter": 2,
+            "single_lambda_bootstrap": False,
+            "broadband_refine": True,
+            "delay_state_n_azimuths": 3,
+            "tracker_observability_weight": 1.0e-2,
+            "tracker_observability_grouped_channels": True,
+            "tracker_observability_n_spectral_channels": 3,
+        },
+        _context(tmp_path, instance_id="chip_opt_grouped_delay"),
+    )
+    out = stage.apply(state)
+    payload = next(
+        p for k, p in out.results.components.items() if k.startswith("chip_optimization")
+    )
+    assert payload["delay_state_n_azimuths"] == 3
+    assert np.all(np.isfinite(payload["optimal_u_stack"]))

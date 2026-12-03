@@ -1828,3 +1828,394 @@ def test_closed_loop_fiber_drift_uses_one_pol_arm_photon_budget(tmp_path: Path) 
         math.sqrt(2.0) * dual["crlb_m_sqrt_s"], rel=1e-12
     )
     assert dual["fiber_per_mode_residual_nm"] > scalar["fiber_per_mode_residual_nm"]
+
+
+def test_chip_fisher_rank_deficient_joint_arms_and_visibility() -> None:
+    """Deployed-chip Fisher must return inf on rank-deficient or joint-arm
+    unobservable pistons, and scale Fisher information by fringe_visibility^2."""
+
+    from nullsim.stages.fringe_tracking.closed_loop import _chip_fisher_from_jacobians
+
+    # 1 bright port, 1 channel, 4 physical inputs (2 telescopes x 2 fibers):
+    # rank 1 < 3 differential DOFs -> common and intra CRLBs must be infinite.
+    j_single = np.array([[1.0, -1.0, 0.5, -0.5]], dtype=np.float64)
+    res_under = _chip_fisher_from_jacobians(
+        arm_jacobians=[j_single],
+        arm_rates=[np.array([1.0e6], dtype=np.float64)],
+        n_apertures=2,
+        n_fibers=2,
+    )
+    assert math.isinf(res_under.common_crlb_m_sqrt_s)
+    assert math.isinf(res_under.intra_rms_crlb_m_sqrt_s)
+
+    # Joint 2-arm test: arm 0 measures q + x_A, arm 1 measures q - x_B where x_A
+    # and x_B are independent intra-telescope offsets. Neither q nor x_A, x_B
+    # is identifiable without summing arms as if x_A == x_B.
+    # For n_apertures=2, n_fibers=2: common vector is [0.5, 0.5, -0.5, -0.5],
+    # intra vectors are [1, -1, 0, 0]/sqrt(2) and [0, 0, 1, -1]/sqrt(2).
+    # Construct arm 0 sensitive only to q + intra_0, arm 1 sensitive only to q - intra_0:
+    q_vec = np.array([0.5, 0.5, -0.5, -0.5], dtype=np.float64)
+    x_vec = np.array([1.0, -1.0, 0.0, 0.0], dtype=np.float64) / math.sqrt(2.0)
+    y_vec = np.array([0.0, 0.0, 1.0, -1.0], dtype=np.float64) / math.sqrt(2.0)
+    j_arm0 = np.vstack([q_vec + x_vec, y_vec])
+    j_arm1 = np.vstack([q_vec - x_vec, y_vec])
+    rates2 = np.array([1.0e6, 1.0e6], dtype=np.float64)
+    res_joint = _chip_fisher_from_jacobians(
+        arm_jacobians=[j_arm0, j_arm1],
+        arm_rates=[rates2, rates2],
+        n_apertures=2,
+        n_fibers=2,
+    )
+    assert math.isinf(res_joint.common_crlb_m_sqrt_s)
+
+    # Observable full-rank 3-row Jacobian: scaling by visibility v scales CRLB by 1/v.
+    j_full = np.vstack([q_vec, x_vec, y_vec])
+    rates3 = np.array([1.0e6, 1.0e6, 1.0e6], dtype=np.float64)
+    res_v1 = _chip_fisher_from_jacobians(
+        arm_jacobians=[j_full], arm_rates=[rates3], n_apertures=2, n_fibers=2,
+    )
+    res_v05 = _chip_fisher_from_jacobians(
+        arm_jacobians=[0.5 * j_full], arm_rates=[rates3], n_apertures=2, n_fibers=2,
+    )
+    assert res_v05.common_crlb_m_sqrt_s == pytest.approx(
+        2.0 * res_v1.common_crlb_m_sqrt_s, rel=1.0e-12
+    )
+    assert res_v05.intra_rms_crlb_m_sqrt_s == pytest.approx(
+        2.0 * res_v1.intra_rms_crlb_m_sqrt_s, rel=1.0e-12
+    )
+    # Inactive intra-telescope offsets (fiber_opd_rms_nm=0 => marginalize_intra_fiber=False)
+    # must not render a direct inter-telescope response row unobservable (#48).
+    j_direct = np.array([[1.0, 0.0, -1.0, 0.0]], dtype=np.float64)
+    res_marg = _chip_fisher_from_jacobians(
+        arm_jacobians=[j_direct], arm_rates=[np.array([1.0e6])],
+        n_apertures=2, n_fibers=2, marginalize_intra_fiber=True,
+    )
+    res_fixed = _chip_fisher_from_jacobians(
+        arm_jacobians=[j_direct], arm_rates=[np.array([1.0e6])],
+        n_apertures=2, n_fibers=2, marginalize_intra_fiber=False,
+    )
+    assert math.isinf(res_marg.common_crlb_m_sqrt_s)
+    assert math.isfinite(res_fixed.common_crlb_m_sqrt_s)
+
+
+def test_closed_loop_metrology_keeps_post_pbs_fibers_arm_local(tmp_path: Path) -> None:
+    """Laser metrology on post-PBS fibers puts full sigma_m^2 * I into
+    arm_local_fiber_covariance_m2 and leaves shared atmospheric common piston untouched."""
+
+    off = _fiber_drift_payload(tmp_path, n_apertures=2, n_subapertures=6)
+    metro = _fiber_drift_payload(
+        tmp_path,
+        n_apertures=2,
+        n_subapertures=6,
+        fiber_opd_rms_nm=50.0,
+        fiber_metrology_residual_nm=1.0,
+        fiber_metrology_bandwidth_hz=10.0,
+    )
+    assert metro["sigma2_common_differential_rad2"] == pytest.approx(
+        off["sigma2_common_differential_rad2"], rel=1.0e-12
+    )
+    assert metro["fiber_per_mode_bandwidth_hz"] == pytest.approx(10.0, rel=1.0e-12)
+    cov = np.asarray(metro["arm_local_fiber_covariance_m2"], dtype=np.float64)
+    np.testing.assert_allclose(cov, (1.0e-9) ** 2 * np.eye(12), rtol=1.0e-12, atol=0.0)
+
+
+def test_closed_loop_unobservable_common_piston_publishes_open_loop_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rank-deficient chip tracker (infinite common CRLB) must publish a
+    finite open-loop budget with both zero and nonzero fiber drift."""
+
+    from nullsim.physics.fringe_tracking import fiber_drift_kalman_bucy_residual
+    from nullsim.stages.fringe_tracking import closed_loop as cl_mod
+
+    # Rounding boundary of delayed OU solver preserves open-loop 1/(4*tau_c).
+    res_tiny = fiber_drift_kalman_bucy_residual(
+        sigma2_m2=(100.0e-9) ** 2,
+        correlation_time_s=1.0,
+        crlb_m_sqrt_s=1.0e3,
+        latency_s=1.0e-3,
+    )
+    assert res_tiny.f_3db_equiv_hz == pytest.approx(0.25, rel=1.0e-6)
+
+    def _blind_fisher(*_args, **_kwargs):
+        b_intra = np.array(
+            [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]],
+            dtype=np.float64,
+        ) / math.sqrt(2.0)
+        return cl_mod._ChipFisherResult(
+            common_crlb_m_sqrt_s=math.inf,
+            intra_rms_crlb_m_sqrt_s=math.inf,
+            arm_intra_eigen_crlbs_m_sqrt_s=(np.full(2, math.inf, dtype=np.float64),),
+            arm_intra_eigen_bases=(b_intra,),
+        )
+
+    monkeypatch.setattr(cl_mod, "_chip_fisher_result", _blind_fisher)
+    for fiber_nm in (0.0, 50.0):
+        payload = _fiber_drift_payload(
+            tmp_path,
+            n_apertures=2,
+            n_subapertures=2,
+            fiber_opd_rms_nm=fiber_nm,
+            fiber_crlb_model="chip_fisher",
+            use_full_piston_servo_residual=True,
+        )
+        assert math.isfinite(payload["residual_common_differential_nm"])
+        assert payload["f_3db_hz"] == 0.0
+
+
+def test_closed_loop_projected_chip_fisher_kalman_and_open_loop_bws(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Projected chip_fisher + kalman_bucy runs cleanly (#65), open-loop
+    disturbance bandwidths match sigma^2/S(0) (#67), and zero post-metrology
+    residual skips intra-offset marginalization (#69)."""
+
+    from nullsim.stages.fringe_tracking import closed_loop as cl_mod
+
+    # #65: projected covariance + chip_fisher + kalman_bucy must execute end-to-end.
+    b_intra = np.array(
+        [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]],
+        dtype=np.float64,
+    ) / math.sqrt(2.0)
+
+    def _valid_fisher(*_args, **_kwargs):
+        return cl_mod._ChipFisherResult(
+            common_crlb_m_sqrt_s=1.0e-10,
+            intra_rms_crlb_m_sqrt_s=2.0e-10,
+            arm_intra_eigen_crlbs_m_sqrt_s=(np.array([2.0e-10, 4.0e-10], dtype=np.float64),),
+            arm_intra_eigen_bases=(b_intra,),
+        )
+
+    monkeypatch.setattr(cl_mod, "_chip_fisher_result", _valid_fisher)
+    payload_proj = _fiber_drift_payload(
+        tmp_path,
+        n_apertures=2,
+        n_subapertures=2,
+        fiber_opd_rms_nm=50.0,
+        fiber_crlb_model="chip_fisher",
+        fiber_covariance_model="projected",
+        fiber_estimator_model="kalman_bucy",
+        use_full_piston_servo_residual=True,
+    )
+    assert math.isfinite(float(payload_proj["fiber_per_mode_residual_nm"]))
+    assert payload_proj["arm_local_fiber_eigenmodes_per_arm"] is not None
+
+    # #67: open-loop broadband vibration bandwidth = VIBRATION_BROADBAND_CUTOFF_HZ (500 Hz)
+    # and atmosphere bandwidth = (17/14) * atm_f_knee_hz.
+    def _blind_fisher(*_args, **_kwargs):
+        return cl_mod._ChipFisherResult(
+            common_crlb_m_sqrt_s=math.inf,
+            intra_rms_crlb_m_sqrt_s=math.inf,
+            arm_intra_eigen_crlbs_m_sqrt_s=(np.full(2, math.inf, dtype=np.float64),),
+            arm_intra_eigen_bases=(b_intra,),
+        )
+
+    monkeypatch.setattr(cl_mod, "_chip_fisher_result", _blind_fisher)
+    # Atmosphere-only open-loop effective bandwidth = (17/14) * atm_f_knee_hz.
+    payload_atm = _fiber_drift_payload(
+        tmp_path,
+        n_apertures=2,
+        n_subapertures=2,
+        fiber_opd_rms_nm=0.0,
+        vibration_broadband_rms_nm=0.0,
+        vibration_line_frequencies_hz=(),
+        vibration_line_rms_nm=(),
+        fiber_crlb_model="chip_fisher",
+        use_full_piston_servo_residual=True,
+    )
+    from nullsim.physics.fringe_tracking import piston_psd_knee_hz
+
+    expected_knee = piston_psd_knee_hz(
+        wind_speed_m_s=16.643, outer_scale_m=25.0, aperture_diameter_m=10.0,
+    )
+    assert payload_atm["effective_common_bandwidth_hz"] == pytest.approx(
+        (17.0 / 14.0) * expected_knee, rel=1.0e-6
+    )
+
+    # Broadband-vibration-only open-loop effective bandwidth = 500 Hz.
+    state_vib = _with_ao_residual(
+        _state(
+            atmos_piston_rms_opd_nm=0.0,
+            diameter_m=10.0,
+            bright_port_rate_hz=1.0e8,
+            n_ports=4,
+        ),
+        temporal_nm=1.0,
+        fitting_nm=1.0,
+        wfs_noise_nm=1.0,
+    )
+    ao_vib = dict(
+        state_vib.wavefront.components["ao_residual"],
+        n_subapertures_per_aperture=2,
+    )
+    state_vib = replace(
+        state_vib,
+        geometry=replace(state_vib.geometry, n_apertures=2),
+        wavefront=replace(state_vib.wavefront, components={"ao_residual": ao_vib}),
+    )
+    out_vib = ClosedLoopFringeTracker(
+        {
+            "control_model": "photon_kalman",
+            "n_modes": 4,
+            "n_spectral_channels": 20,
+            "fringe_visibility": 0.9,
+            "fiber_opd_rms_nm": 0.0,
+            "vibration_broadband_rms_nm": 30.0,
+            "vibration_line_frequencies_hz": (),
+            "vibration_line_rms_nm": (),
+            "fiber_crlb_model": "chip_fisher",
+            "use_full_piston_servo_residual": True,
+        },
+        _context(tmp_path),
+    ).apply(state_vib)
+    payload_vib = out_vib.results.components["fringe_tracking.closed_loop"]
+    assert payload_vib["effective_common_bandwidth_hz"] == pytest.approx(500.0, rel=1.0e-9)
+
+    # #87: adding a 30 nm narrowband line doubles variance with zero DC PSD -> 1000 Hz.
+    out_vib_line = ClosedLoopFringeTracker(
+        {
+            "control_model": "photon_kalman",
+            "n_modes": 4,
+            "n_spectral_channels": 20,
+            "fringe_visibility": 0.9,
+            "fiber_opd_rms_nm": 0.0,
+            "vibration_broadband_rms_nm": 30.0,
+            "vibration_line_frequencies_hz": (29.0,),
+            "vibration_line_rms_nm": (30.0,),
+            "fiber_crlb_model": "chip_fisher",
+            "use_full_piston_servo_residual": True,
+        },
+        _context(tmp_path),
+    ).apply(state_vib)
+    assert out_vib_line.results.components["fringe_tracking.closed_loop"][
+        "effective_common_bandwidth_hz"
+    ] == pytest.approx(1000.0, rel=1.0e-9)
+
+    # #88: exact delayed-OU x exponential piston cross bandwidth benchmark.
+    from nullsim.physics.fringe_tracking import delayed_ou_exponential_cross_bandwidth_hz
+
+    sigma2_ou = (50.0e-9) ** 2
+    p0_ou = sigma2_ou * 2.0 / 2001.0
+    f_cross_ou = delayed_ou_exponential_cross_bandwidth_hz(
+        sigma2_m2=np.array([sigma2_ou]),
+        p0_m2=np.array([p0_ou]),
+        a_s_inv=np.array([1.0]),
+        a_cl_s_inv=np.array([2000.0]),
+        latency_s=np.array([1.0e-3]),
+        f_exp_hz=500.0,
+    )
+    assert float(f_cross_ou[0]) == pytest.approx(725.455, rel=1.0e-4)
+
+    # #69: _chip_fisher_from_jacobians receives marginalize_intra_fiber=False
+    # when fiber_metrology_residual_nm=0.0, keeping common piston finite even
+    # when it would be collinear with unfixed intra-telescope offsets.
+    j_single = np.array([[1.0, 0.0, -1.0, 0.0]], dtype=np.float64) * 1.0e12
+    r_single = np.array([1.0e6], dtype=np.float64)
+    res_marg = cl_mod._chip_fisher_from_jacobians(
+        arm_jacobians=[j_single],
+        arm_rates=[r_single],
+        n_apertures=2,
+        n_fibers=2,
+        marginalize_intra_fiber=True,
+    )
+    res_fixed = cl_mod._chip_fisher_from_jacobians(
+        arm_jacobians=[j_single],
+        arm_rates=[r_single],
+        n_apertures=2,
+        n_fibers=2,
+        marginalize_intra_fiber=False,
+    )
+    assert math.isinf(res_marg.common_crlb_m_sqrt_s)
+    assert math.isfinite(res_fixed.common_crlb_m_sqrt_s)
+
+    seen_marginalize: list[bool] = []
+    monkeypatch.undo()
+
+    def _spy_from_jac(*args, **kwargs):
+        seen_marginalize.append(bool(kwargs.get("marginalize_intra_fiber", True)))
+        return _valid_fisher()
+
+    monkeypatch.setattr(cl_mod, "_chip_fisher_from_jacobians", _spy_from_jac)
+    u_id = np.repeat(np.eye(4, dtype=np.complex128)[:, :, np.newaxis], 3, axis=2)
+    state_chip = _with_ao_residual(
+        _state(
+            atmos_piston_rms_opd_nm=100.0,
+            diameter_m=10.0,
+            bright_port_rate_hz=1.0e8,
+            n_ports=4,
+        ),
+        temporal_nm=1.0,
+        fitting_nm=1.0,
+        wfs_noise_nm=1.0,
+    )
+    ao_chip = dict(
+        state_chip.wavefront.components["ao_residual"],
+        n_subapertures_per_aperture=2,
+    )
+    state_chip = replace(
+        state_chip,
+        geometry=replace(state_chip.geometry, n_apertures=2),
+        field=replace(
+            state_chip.field,
+            amplitudes=np.ones((4, 3, 1), dtype=np.complex128),
+            wavelength_grid_um=(1.2, 1.25, 1.3),
+        ),
+        wavefront=replace(
+            state_chip.wavefront,
+            components={"ao_residual": ao_chip},
+            wavelength_grid_um=(1.2, 1.25, 1.3),
+        ),
+        results=replace(
+            state_chip.results,
+            components={
+                "chip.kernel_mzi_mesh": {"u_stack": u_id, "n_bright_ports": 1},
+                "detector.mkid": {
+                    "port_labels": ("bright_0", "dark_0", "dark_1", "dark_2"),
+                    "port_rates": np.array([5.0e7, 1.0e2, 1.0e2, 1.0e2]),
+                    "port_rates_by_wavelength": np.full((4, 3), 1.0e7),
+                    "bright_port_rates_by_wavelength_uncapped": np.full((1, 3), 1.0e7),
+                },
+            },
+        ),
+    )
+    ClosedLoopFringeTracker(
+        {
+            "control_model": "photon_kalman",
+            "n_modes": 4,
+            "n_spectral_channels": 1,
+            "fringe_visibility": 0.9,
+            "fiber_opd_rms_nm": 50.0,
+            "fiber_metrology_residual_nm": 0.0,
+            "fiber_crlb_model": "chip_fisher",
+            "use_full_piston_servo_residual": True,
+        },
+        _context(tmp_path),
+    ).apply(state_chip)
+    assert seen_marginalize == [False]
+
+
+def test_chip_fisher_four_telescope_common_mode_matches_half_split_signs() -> None:
+    """For 4 telescopes, common_crlb measures [+, +, -, -] matching detection_curve."""
+
+    from nullsim.stages.fringe_tracking.closed_loop import _chip_fisher_from_jacobians
+
+    j_half = np.array([[1.0, 1.0, -1.0, -1.0]], dtype=np.float64) * 1.0e9
+    j_pair01 = np.array([[1.0, -1.0, 0.0, 0.0]], dtype=np.float64) * 1.0e9
+    res_half = _chip_fisher_from_jacobians(
+        arm_jacobians=[j_half],
+        arm_rates=[np.array([1.0])],
+        n_apertures=4,
+        n_fibers=1,
+        marginalize_intra_fiber=False,
+    )
+    res_pair01 = _chip_fisher_from_jacobians(
+        arm_jacobians=[j_pair01],
+        arm_rates=[np.array([1.0])],
+        n_apertures=4,
+        n_fibers=1,
+        marginalize_intra_fiber=False,
+    )
+    assert math.isfinite(res_half.common_crlb_m_sqrt_s)
+    assert math.isinf(res_pair01.common_crlb_m_sqrt_s)

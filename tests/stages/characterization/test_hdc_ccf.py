@@ -986,10 +986,13 @@ ACCEPTED_ONLY_SCALAR_KEYS: tuple[str, ...] = (
     "star_template_provenance",
     "star_template_sha256",
     "systematic_branch_source",
+    "systematic_fast_bandwidth_hz",
+    "systematic_static_variance_fraction",
     "target_snr",
     "telluric_mask_threshold",
     "telluric_template_provenance",
     "telluric_template_sha256",
+    "upstream_servo_bw_hz",
     "with_fringe_tracking",
 )
 """Keys an accepted payload has and a rejected one deliberately does not.

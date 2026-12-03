@@ -55,6 +55,7 @@ References:
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal, Self
 
@@ -62,13 +63,20 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, model_validator
 from pydantic import Field as PydanticField
 
+from nullsim.physics.fringe_observability import (
+    differential_piston_basis,
+    spectral_channel_count_response_matrix,
+)
 from nullsim.physics.fringe_tracking import (
+    PhotonKalmanResidual,
     VIBRATION_BROADBAND_CUTOFF_HZ,
+    fiber_drift_kalman_bucy_residual,
     fiber_drift_tracking_residual,
     fusion_effective_broadband_rms_m,
     ornstein_uhlenbeck_structure_function_m2,
     photon_kalman_residual_budget,
     piston_psd_knee_hz,
+    projected_within_telescope_covariance_m2,
     servo_residual_variance_flat_knee,
     vibration_residual_rms_nm,
     von_karman_differential_piston_rms_m,
@@ -114,6 +122,14 @@ class _TrackerPhotonBudget:
     rate_clipped: bool
     # Polarization arms whose counts were pooled into each physical port.
     n_pol_arms: int = 1
+    # Per-detector-port true-wavelength usable rates (n_bright_channels, n_wl),
+    # QE-adjusted, per-port SNSPD-capped, and scaled by information_scale.
+    bright_usable_rates_by_wl_hz: np.ndarray | None = None
+    # Unclipped physical rates (n_bright_channels, n_wl) and per-channel cap so
+    # multi-channel AWG Fisher builders can apply the cap per spectral channel.
+    bright_unclipped_phys_by_wl_hz: np.ndarray | None = None
+    information_to_photon_scale: float = 1.0
+    per_channel_cap_hz: float = 0.0
 
 
 @register_stage
@@ -124,9 +140,10 @@ class ClosedLoopFringeTracker(BaseStage):
     family = "fringe_tracking"
     consumes = frozenset({"photon_rates", "opd_budget", "wavefront", "geometry"})
     produces = frozenset({"opd_budget", "results"})
-    # Reads ``scene.star_jmag`` (simultaneous-band rate scale) and the ``field``
-    # mode count when those params are active, neither declared in ``consumes``.
-    cache_key_extras = frozenset({"scene", "field"})
+    # Reads ``scene.star_jmag`` (simultaneous-band rate scale), ``field``, and
+    # ``results`` (detector QE for ``tracker_qe``) opportunistically when those
+    # params are active.
+    cache_key_extras = frozenset({"scene", "field", "results"})
 
     class Params(BaseModel):
         """Validated params matching KILO/NAYRA fringe-tracking config names."""
@@ -217,12 +234,37 @@ class ClosedLoopFringeTracker(BaseStage):
         # inter-telescope loop. See tests/physics/notes/fringe_disturbances.md.
         fiber_opd_rms_nm: float = PydanticField(default=0.0, ge=0.0)
         fiber_correlation_time_s: float = PydanticField(default=1.0, gt=0.0)
+        # Optional tracker detector QE (e.g. 0.85 for SNSPD when upstream
+        # science rates carry MKID QE 0.70). Scales pre-clip bright rates by
+        # tracker_qe / upstream_detector_qe without breaking configs that
+        # already run SNSPD rates.
+        tracker_qe: float | None = PydanticField(default=None, gt=0.0, le=1.0)
+        # Fiber-tracking estimator and covariance models (opt-in upgrades;
+        # defaults preserve legacy boxcar/IID/scalar behavior).
+        fiber_estimator_model: Literal["boxcar", "kalman_bucy"] = "boxcar"
+        fiber_covariance_model: Literal["iid", "projected"] = "iid"
+        fiber_crlb_model: Literal["scalar", "chip_fisher"] = "scalar"
+        fiber_crlb_n_spectral_channels: int = PydanticField(default=4, ge=1)
+        # Optional post-metrology science-wavelength fiber OPD residual (nm).
+        # Kept strictly distinct from starlight tracking so the same
+        # disturbance is never corrected twice.
+        fiber_metrology_residual_nm: float | None = PydanticField(
+            default=None, ge=0.0
+        )
+        fiber_metrology_bandwidth_hz: float | None = PydanticField(
+            default=None, gt=0.0
+        )
 
         @model_validator(mode="after")
         def _validate_vibration_lines(self) -> Self:
-            if self.fiber_opd_rms_nm > 0.0 and self.control_model != "photon_kalman":
+            if (
+                self.fiber_opd_rms_nm > 0.0
+                or self.fiber_metrology_residual_nm is not None
+                or self.fiber_crlb_model == "chip_fisher"
+            ) and self.control_model != "photon_kalman":
                 raise ValueError(
-                    "fiber_opd_rms_nm > 0 is modeled only for "
+                    "fiber_opd_rms_nm > 0, fiber_metrology_residual_nm, and "
+                    "fiber_crlb_model='chip_fisher' are modeled only for "
                     "control_model='photon_kalman'."
                 )
             if not self.use_full_piston_servo_residual:
@@ -244,6 +286,12 @@ class ClosedLoopFringeTracker(BaseStage):
             if any(value < 0.0 for value in self.vibration_line_rms_nm):
                 raise ValueError("vibration_line_rms_nm must be non-negative.")
             return self
+
+    def required_consumes(self) -> frozenset[str]:
+        required = set(self.consumes)
+        if self.params_model.fiber_crlb_model == "chip_fisher":
+            required.update({"field", "results"})
+        return frozenset(required)
 
     def apply(self, state: SimulationState) -> SimulationState:
         params = self.params_model
@@ -303,10 +351,13 @@ class ClosedLoopFringeTracker(BaseStage):
                 sigma2_shot=0.0,
                 stage_name=self.type_name,
             )
-            if params.fiber_opd_rms_nm > 0.0:
-                sigma2_iid_per_mode += photon_kalman_breakdown[
-                    "sigma2_fiber_per_mode_rad2"
-                ]
+            if (
+                params.fiber_opd_rms_nm > 0.0
+                or params.fiber_metrology_residual_nm is not None
+            ):
+                sigma2_iid_per_mode += photon_kalman_breakdown.get(
+                    "sigma2_fiber_per_mode_rad2", 0.0
+                )
             breakdown.update(photon_kalman_breakdown)
         else:
             sample_rate_hz, servo_bandwidth_source = _resolve_sample_rate_hz(
@@ -763,15 +814,25 @@ def _tracker_photon_budget(
     # total over all bright ports. Without this division the photon
     # rate per channel is n_bright_ports× too high — Keck 6-bright =
     # 6× over, √6 ≈ 2.4× SNR overestimate on the FT path.
+    # Prefer pre-energy-response, pre-MKID-cap true-wavelength rates when
+    # modeling a dedicated SNSPD tracker (photon_kalman or explicit tracker_qe)
+    # so science-detector MKID saturation and energy redistribution never
+    # corrupt tracker flux or chromatic Fisher derivatives.
+    raw_detector_rates = _tracker_true_wavelength_rates(state, params, rates)
     n_bright_channels = int(bright_mask.sum())
-    bright_rate_hz = float(rates[bright_mask].sum())
+    bright_rates_2d = np.array(raw_detector_rates[bright_mask], dtype=np.float64, copy=True)
+    if params.tracker_qe is not None:
+        upstream_qe = _upstream_detector_qe(state)
+        if upstream_qe > 0.0:
+            bright_rates_2d *= float(params.tracker_qe) / upstream_qe
+    bright_rate_hz = float(bright_rates_2d.sum())
     # Dual-pol PBS-arm detectors publish each tracker port as n_pol_arms
     # channels (bright_0_A, bright_0_B, ...). Both arms of one physical
     # port carry the same piston fringe, so the per-port estimator pools
     # their counts: divide the summed bright rate by PHYSICAL ports, not
     # detector channels (otherwise the per-port shot variance doubles).
     # Each arm chip carries its own tracker detector set, so the per-port
-    # SNSPD capacity scales with the arm count.
+    # SNSPD capacity applies to each detector channel independently.
     n_pol_arms = detector_n_pol_arms(state)
     if n_pol_arms > 1 and n_bright_channels % n_pol_arms == 0:
         n_bright_ports = n_bright_channels // n_pol_arms
@@ -780,7 +841,7 @@ def _tracker_photon_budget(
         n_bright_ports = n_bright_channels
     # Physical photons set the detector cap; information-equivalent photons
     # at the reference wavelength set the phase noise (see
-    # simultaneous_band_rate_scale). The cap clips every band alike.
+    # simultaneous_band_rate_scale). The cap clips every band alike per port.
     photon_scale, _bands, _current_band = _simultaneous_science_band_scale(
         state, params, stage_name,
     )
@@ -788,22 +849,52 @@ def _tracker_photon_budget(
         state, params, stage_name, information_weighted=True,
     )
     rate_per_port_hz = bright_rate_hz * photon_scale / max(n_bright_ports, 1)
-    information_rate_per_port_hz = (
-        bright_rate_hz * information_scale / max(n_bright_ports, 1)
-    )
     if params.control_model == "photon_kalman":
-        rate_cap_hz = (
-            float(params.tracker_n_detectors_per_port)
-            * n_pol_arms
-            * _SNSPD_MAX_RATE_HZ
+        per_channel_cap_hz = float(params.tracker_n_detectors_per_port) * _SNSPD_MAX_RATE_HZ
+        n_wl_rates = int(bright_rates_2d.shape[1])
+        use_awg_group_cap = (
+            params.fiber_crlb_model == "chip_fisher"
+            and n_wl_rates > 1
+            and min(int(params.fiber_crlb_n_spectral_channels), n_wl_rates) > 1
         )
-        rate_clipped = rate_per_port_hz > rate_cap_hz
-        usable_rate_per_port_hz = information_rate_per_port_hz * min(
-            1.0, rate_cap_hz / rate_per_port_hz if rate_per_port_hz > 0.0 else 1.0
-        )
+        if use_awg_group_cap:
+            n_ch_cap = min(int(params.fiber_crlb_n_spectral_channels), n_wl_rates)
+            wl_groups_cap = tuple(
+                arr.astype(np.intp)
+                for arr in np.array_split(np.arange(n_wl_rates, dtype=np.intp), n_ch_cap)
+                if arr.size > 0
+            )
+            phys_2d = bright_rates_2d * photon_scale
+            bright_usable_2d = bright_rates_2d * information_scale
+            rate_clipped = False
+            for grp in wl_groups_cap:
+                grp_phys = phys_2d[:, grp].sum(axis=1)
+                if bool(np.any(grp_phys > per_channel_cap_hz)):
+                    rate_clipped = True
+                grp_clip = np.where(
+                    grp_phys > per_channel_cap_hz,
+                    per_channel_cap_hz / np.maximum(grp_phys, 1.0e-30),
+                    1.0,
+                )
+                bright_usable_2d[:, grp] *= grp_clip[:, np.newaxis]
+            rate_cap_hz = per_channel_cap_hz * n_pol_arms * len(wl_groups_cap)
+            usable_rate_per_port_hz = float(bright_usable_2d.sum()) / max(n_bright_ports, 1)
+        else:
+            rate_cap_hz = per_channel_cap_hz * n_pol_arms
+            per_channel_phys_hz = bright_rates_2d.sum(axis=1) * photon_scale
+            clip_factors = np.where(
+                per_channel_phys_hz > per_channel_cap_hz,
+                per_channel_cap_hz / np.maximum(per_channel_phys_hz, 1.0e-30),
+                1.0,
+            )
+            rate_clipped = bool(np.any(per_channel_phys_hz > per_channel_cap_hz))
+            bright_usable_2d = bright_rates_2d * (information_scale * clip_factors[:, np.newaxis])
+            usable_rate_per_port_hz = float(bright_usable_2d.sum()) / max(n_bright_ports, 1)
     else:
+        per_channel_cap_hz = 0.0
         rate_cap_hz = 0.0
-        usable_rate_per_port_hz = information_rate_per_port_hz
+        bright_usable_2d = bright_rates_2d * information_scale
+        usable_rate_per_port_hz = float(bright_usable_2d.sum()) / max(n_bright_ports, 1)
         rate_clipped = False
     tau_frame_s = 1.0 / float(sample_rate_hz)
     rate_per_channel_hz = usable_rate_per_port_hz / params.n_spectral_channels
@@ -814,6 +905,12 @@ def _tracker_photon_budget(
         rate_cap_hz=float(rate_cap_hz),
         rate_clipped=bool(rate_clipped),
         n_pol_arms=int(n_pol_arms),
+        bright_usable_rates_by_wl_hz=bright_usable_2d,
+        bright_unclipped_phys_by_wl_hz=bright_rates_2d * photon_scale,
+        information_to_photon_scale=(
+            float(information_scale / photon_scale) if photon_scale > 0.0 else 1.0
+        ),
+        per_channel_cap_hz=float(per_channel_cap_hz),
     )
 
 
@@ -992,14 +1089,17 @@ def _piston_servo_residual_rad2(
     )
 
     f_piston_hz = float(f_char_hz)
-    bandwidth_ratio = f_piston_hz / f_3db_hz
     sigma2_temp_correctable = eta * sigma2_temporal
     sigma2_temp_uncorrectable = (1.0 - eta) * sigma2_temporal
-    sigma2_lag = (
-        params.predictive_lag_reduction
-        * sigma2_temp_correctable
-        * bandwidth_ratio ** _FIVE_THIRDS
-    )
+    if f_3db_hz <= 0.0:
+        sigma2_lag = sigma2_temp_correctable
+    else:
+        bandwidth_ratio = f_piston_hz / f_3db_hz
+        sigma2_lag = (
+            params.predictive_lag_reduction
+            * sigma2_temp_correctable
+            * bandwidth_ratio ** _FIVE_THIRDS
+        )
 
     sigma2_residual_raw = (
         sigma2_lag + sigma2_shot + sigma2_temp_uncorrectable + sigma2_irreducible
@@ -1088,21 +1188,147 @@ def _photon_kalman_common_terms_rad2(
         / (2.0 * math.pi)
     )
     crlb_m_sqrt_s = sigma_shot_frame_m * math.sqrt(1.0 / crlb_sample_rate_hz)
+    fisher_model: _ChipFisherResult | None = None
+    if params.fiber_crlb_model == "chip_fisher":
+        fisher_model = _chip_fisher_result(
+            state=state,
+            params=params,
+            tracker_budget=tracker_budget,
+            stage_name=stage_name,
+        )
+        crlb_m_sqrt_s = float(fisher_model.common_crlb_m_sqrt_s)
     n_fibers, fiber_intra_m2, fiber_diff_m2 = _fiber_drift_split_m2(
         state, params, stage_name
     )
-    result = photon_kalman_residual_budget(
-        atm_sigma2_m2=atm_sigma2_m2,
-        atm_f_knee_hz=atm_f_knee_hz,
-        broadband_sigma2_m2=broadband_rms_m**2,
-        broadband_max_hz=VIBRATION_BROADBAND_CUTOFF_HZ,
-        tracked_line_count=len(params.vibration_line_frequencies_hz),
-        line_tracking_floor_m=float(params.line_tracking_residual_floor_nm) / _M_TO_NM,
-        crlb_m_sqrt_s=crlb_m_sqrt_s,
-        latency_s=float(params.loop_latency_s),
-        ou_sigma2_m2=fiber_diff_m2,
-        ou_correlation_time_s=float(params.fiber_correlation_time_s),
-    )
+    if params.fiber_metrology_residual_nm is not None:
+        # Post-metrology science-wavelength residual: independent per fiber per
+        # PBS arm, so the full per-arm covariance sigma^2 * I (including its
+        # per-arm telescope-mean differential part) lives in arm_local_cov at
+        # fiber_metrology_bandwidth_hz rather than the shared atmospheric loop.
+        n_fibers = _fibers_per_telescope(state, stage_name)
+        fiber_diff_for_pk_m2 = 0.0
+    elif (
+        params.fiber_covariance_model == "projected"
+        and params.fiber_crlb_model == "chip_fisher"
+        and tracker_budget.n_pol_arms >= 2
+    ):
+        # Independent post-PBS arms split their inter-telescope telescope-mean
+        # fiber drift into a symmetric (shared) part of variance fiber_diff_m2 / n_arms
+        # and (n_arms - 1) orthogonal arm-differential modes carried in the joint
+        # arm-local Fisher / OU filter, preserving full 2*sigma_f^2/N per-arm
+        # prior variance with zero cross-arm prior correlation.
+        fiber_diff_for_pk_m2 = fiber_diff_m2 / float(tracker_budget.n_pol_arms)
+    else:
+        fiber_diff_for_pk_m2 = fiber_diff_m2
+    open_loop_common_bw_hz: float | None = None
+    if not math.isfinite(crlb_m_sqrt_s):
+        # Unobservable common piston: zero Fisher information -> zero tracker
+        # gain, so the residual equals the open-loop disturbance variance.
+        open_pred_m2 = (
+            float(atm_sigma2_m2)
+            + float(broadband_rms_m) ** 2
+            + float(fiber_diff_for_pk_m2)
+        )
+        open_lines_m2 = float(
+            sum((float(rms_nm) / _M_TO_NM) ** 2 for rms_nm in params.vibration_line_rms_nm)
+        )
+        result = PhotonKalmanResidual(
+            total_m2=open_pred_m2 + open_lines_m2,
+            estimation_m2=0.0,
+            prediction_m2=open_pred_m2,
+            line_floor_m2=open_lines_m2,
+            window_s=math.inf,
+            f_3db_equiv_hz=0.0,
+        )
+        # Open-loop averaging bandwidth of the untracked common disturbance:
+        # variance-weighted harmonic mean of active open-loop DC-PSD legs so
+        # downstream sensitivity does not substitute the 100 Hz servo fallback.
+        open_legs: list[tuple[float, float]] = []
+        if float(atm_sigma2_m2) > 0.0 and float(atm_f_knee_hz) > 0.0:
+            # Flat-to-knee / f^(-17/3) PSD has S(0) = 14/(17 f_knee) * sigma^2,
+            # so f_eff = sigma^2 / S(0) = (17/14) * f_knee.
+            open_legs.append(
+                (float(atm_sigma2_m2), (17.0 / 14.0) * float(atm_f_knee_hz))
+            )
+        if float(broadband_rms_m) > 0.0 and VIBRATION_BROADBAND_CUTOFF_HZ > 0.0:
+            # One-sided flat PSD on [0, f_max] has S(0) = sigma^2 / f_max,
+            # so f_eff = sigma^2 / S(0) = f_max.
+            open_legs.append(
+                (float(broadband_rms_m) ** 2, float(VIBRATION_BROADBAND_CUTOFF_HZ))
+            )
+        if float(fiber_diff_for_pk_m2) > 0.0 and float(params.fiber_correlation_time_s) > 0.0:
+            open_legs.append(
+                (
+                    float(fiber_diff_for_pk_m2),
+                    1.0 / (4.0 * float(params.fiber_correlation_time_s)),
+                )
+            )
+        dc_line_m2 = float(
+            sum(
+                (float(rms_nm) / _M_TO_NM) ** 2
+                for freq_hz, rms_nm in zip(
+                    params.vibration_line_frequencies_hz,
+                    params.vibration_line_rms_nm,
+                    strict=True,
+                )
+                if float(freq_hz) <= 0.0 and float(rms_nm) > 0.0
+            )
+        )
+        pos_lines: list[tuple[float, float]] = [
+            ((float(rms_nm) / _M_TO_NM) ** 2, float(freq_hz))
+            for freq_hz, rms_nm in zip(
+                params.vibration_line_frequencies_hz,
+                params.vibration_line_rms_nm,
+                strict=True,
+            )
+            if float(freq_hz) > 0.0 and float(rms_nm) > 0.0
+        ]
+        pos_lines_m2 = sum(v for v, _ in pos_lines)
+        v_fast_open = sum(v for v, _ in open_legs) + pos_lines_m2
+        if open_legs:
+            # Positive-frequency narrowband lines contribute variance
+            # pos_lines_m2 and zero DC spectral density: f_eff = sigma^2 / S(0).
+            inv_f_open = sum(v / f for v, f in open_legs)
+            open_loop_common_fast_bw_hz = (
+                v_fast_open / inv_f_open if inv_f_open > 0.0 else 0.0
+            )
+        elif pos_lines:
+            # Pure positive-frequency lines (no continuous DC PSD) average at
+            # least as fast as their harmonic line frequency, never quasi-static 0 Hz.
+            inv_f_lines = sum(v / f for v, f in pos_lines)
+            open_loop_common_fast_bw_hz = (
+                pos_lines_m2 / inv_f_lines if inv_f_lines > 0.0 else 0.0
+            )
+        else:
+            open_loop_common_fast_bw_hz = 0.0
+        if dc_line_m2 > 0.0:
+            # A 0 Hz vibration line is a static DC offset (infinite S(0));
+            # retain its OPD variance share separately so fast atmospheric /
+            # broadband terms still average at open_loop_common_fast_bw_hz.
+            open_loop_common_bw_hz = 0.0
+            open_loop_common_static_frac = (
+                dc_line_m2 / (dc_line_m2 + v_fast_open)
+                if (dc_line_m2 + v_fast_open) > 0.0
+                else 1.0
+            )
+        else:
+            open_loop_common_bw_hz = open_loop_common_fast_bw_hz
+            open_loop_common_static_frac = 0.0
+    else:
+        open_loop_common_fast_bw_hz = None
+        open_loop_common_static_frac = 0.0
+        result = photon_kalman_residual_budget(
+            atm_sigma2_m2=atm_sigma2_m2,
+            atm_f_knee_hz=atm_f_knee_hz,
+            broadband_sigma2_m2=broadband_rms_m**2,
+            broadband_max_hz=VIBRATION_BROADBAND_CUTOFF_HZ,
+            tracked_line_count=len(params.vibration_line_frequencies_hz),
+            line_tracking_floor_m=float(params.line_tracking_residual_floor_nm) / _M_TO_NM,
+            crlb_m_sqrt_s=crlb_m_sqrt_s,
+            latency_s=float(params.loop_latency_s),
+            ou_sigma2_m2=fiber_diff_for_pk_m2,
+            ou_correlation_time_s=float(params.fiber_correlation_time_s),
+        )
     estimation_rad2 = result.estimation_m2 * rad_per_m**2
     prediction_rad2 = result.prediction_m2 * rad_per_m**2
     line_floor_rad2 = result.line_floor_m2 * rad_per_m**2
@@ -1122,6 +1348,34 @@ def _photon_kalman_common_terms_rad2(
         "pk_prediction_includes_broadband_vibration": True,
         "photon_kalman_window_s": float(result.window_s),
         "photon_kalman_f_3db_equiv_hz": float(result.f_3db_equiv_hz),
+        "effective_common_bandwidth_hz": (
+            float(result.f_3db_equiv_hz)
+            if result.f_3db_equiv_hz > 0.0
+            else (
+                float(open_loop_common_bw_hz)
+                if open_loop_common_bw_hz is not None
+                else 0.0
+            )
+        ),
+        "effective_common_fast_bandwidth_hz": (
+            float(result.f_3db_equiv_hz)
+            if result.f_3db_equiv_hz > 0.0
+            else (
+                float(open_loop_common_fast_bw_hz)
+                if open_loop_common_fast_bw_hz is not None
+                else 0.0
+            )
+        ),
+        "effective_common_opd_static_variance_fraction": (
+            0.0
+            if result.f_3db_equiv_hz > 0.0
+            else float(open_loop_common_static_frac)
+        ),
+        "effective_common_static_variance_fraction": (
+            0.0
+            if result.f_3db_equiv_hz > 0.0
+            else float(open_loop_common_static_frac ** 2)
+        ),
         "photon_kalman_estimation_nm": float(math.sqrt(result.estimation_m2) * _M_TO_NM),
         "photon_kalman_prediction_nm": float(math.sqrt(result.prediction_m2) * _M_TO_NM),
         "photon_kalman_line_floor_nm": float(math.sqrt(result.line_floor_m2) * _M_TO_NM),
@@ -1149,66 +1403,444 @@ def _photon_kalman_common_terms_rad2(
         "tracker_rate_cap_hz": float(tracker_budget.rate_cap_hz),
         "tracker_rate_clipped": bool(tracker_budget.rate_clipped),
     }
-    if params.fiber_opd_rms_nm > 0.0:
+    if params.fiber_metrology_residual_nm is not None:
+        metro_sigma_m = float(params.fiber_metrology_residual_nm) / _M_TO_NM
+        n_ap = int(state.geometry.n_apertures or 1)
+        n_phys = n_ap * n_fibers
+        mode_var_m2 = metro_sigma_m**2
+        # Every post-PBS fiber carries independent metrology residual sigma_m^2,
+        # including its per-arm telescope-mean differential mode, averaged at
+        # fiber_metrology_bandwidth_hz (never placed in the shared atmospheric draw).
+        arm_local_cov = np.eye(n_phys, dtype=np.float64) * mode_var_m2
+        marginal_var_m2 = mode_var_m2
+        metro_bw_hz = (
+            float(params.fiber_metrology_bandwidth_hz)
+            if params.fiber_metrology_bandwidth_hz is not None
+            else 1.0 / (4.0 * float(params.fiber_correlation_time_s))
+        )
+        n_arms = tracker_budget.n_pol_arms
+        metro_eigenmodes = [
+            {
+                "variances_m2": np.full(n_phys, mode_var_m2, dtype=np.float64),
+                "bandwidths_hz": np.full(n_phys, float(metro_bw_hz), dtype=np.float64),
+                "basis": np.eye(n_phys, dtype=np.float64),
+            }
+            for _ in range(n_arms)
+        ]
+        breakdown.update(
+            {
+                "fiber_opd_rms_nm": float(params.fiber_opd_rms_nm),
+                "fiber_metrology_residual_nm": float(params.fiber_metrology_residual_nm),
+                "fiber_correlation_time_s": float(params.fiber_correlation_time_s),
+                "fibers_per_telescope": int(n_fibers),
+                "fiber_per_mode_residual_nm": math.sqrt(marginal_var_m2) * _M_TO_NM,
+                "fiber_per_mode_f_3db_equiv_hz": float(metro_bw_hz),
+                "fiber_per_mode_bandwidth_hz": float(metro_bw_hz),
+                "fiber_covariance_model": "metrology_iid",
+                "fiber_crlb_model": params.fiber_crlb_model,
+                "arm_local_fiber_covariance_m2": arm_local_cov,
+                "arm_local_fiber_covariance_m2_per_arm": np.stack(
+                    [arm_local_cov] * n_arms, axis=0
+                ),
+                "arm_local_fiber_eigenmodes_per_arm": metro_eigenmodes,
+                "sigma2_fiber_per_mode_rad2": float(marginal_var_m2 * rad_per_m**2),
+            }
+        )
+    elif params.fiber_opd_rms_nm > 0.0:
         tau_f_s = float(params.fiber_correlation_time_s)
         # Atmospheric and AO piston are common to both polarization arms and
         # pool their counts; each arm's fiber drift is seen only by that
         # arm's own bright ports, so its tracker gets one arm's photons.
         n_arms = tracker_budget.n_pol_arms
-        sigma2_arm_frame_rad2 = _shao_colavita_shot_variance_rad2(
-            photons_per_channel_per_frame=(
-                tracker_budget.photons_per_channel_per_frame / n_arms
-            ),
-            dark_per_channel_per_frame=params.dark_rate_hz_per_channel
-            / crlb_sample_rate_hz,
-            visibility=params.fringe_visibility,
-        ) / float(params.n_spectral_channels)
-        fiber_crlb_m_sqrt_s = (
-            math.sqrt(sigma2_arm_frame_rad2 / crlb_sample_rate_hz)
-            * float(wavelength_center_m)
-            / (2.0 * math.pi)
+        fiber_solver = (
+            fiber_drift_kalman_bucy_residual
+            if params.fiber_estimator_model == "kalman_bucy"
+            else fiber_drift_tracking_residual
         )
-        per_mode = fiber_drift_tracking_residual(
-            sigma2_m2=fiber_intra_m2,
-            correlation_time_s=tau_f_s,
-            crlb_m_sqrt_s=fiber_crlb_m_sqrt_s,
-            latency_s=float(params.loop_latency_s),
-        )
-        # Bandwidth at which the per-mode fiber residual decorrelates, for the
-        # systematic-noise averaging: the fiber loop's own f_3dB when it
-        # tracks, the OU process's 1/(4 tau_f) (N = t / (2 tau_f)
-        # independent samples) when the drift is left open loop.
-        fiber_bandwidth_hz = (
-            per_mode.f_3db_equiv_hz
-            if per_mode.f_3db_equiv_hz > 0.0
-            else 1.0 / (4.0 * tau_f_s)
-        )
-        # The fiber share of the joint inter-telescope prediction residual.
-        common_prediction_m2 = (
-            ornstein_uhlenbeck_structure_function_m2(
-                tau_s=result.window_s + float(params.loop_latency_s),
-                sigma2_m2=fiber_diff_m2,
-                correlation_time_s=tau_f_s,
+        n_ap = int(state.geometry.n_apertures or 1)
+        n_phys = n_ap * n_fibers
+        tel_ids = np.repeat(np.arange(n_ap, dtype=np.intp), n_fibers)
+        arm_local_cov_per_arm: tuple[np.ndarray, ...] | None = None
+        arm_local_cov_joint: np.ndarray | None = None
+        arm_eigenmodes_joint: dict[str, np.ndarray] | None = None
+        common_local_cross_cov_joint: np.ndarray | None = None
+
+        if (
+            fisher_model is not None
+            and params.fiber_covariance_model == "projected"
+            and (
+                n_fibers > 1
+                or (
+                    fisher_model.joint_intra_eigen_crlbs_m_sqrt_s is not None
+                    and fisher_model.joint_intra_eigen_crlbs_m_sqrt_s.size > 0
+                )
             )
-            / 2.0
-        )
+        ):
+            # Solve the OU filter along the exact joint multi-arm arm-local
+            # Fisher eigenmodes (both intra-telescope and arm-differential
+            # inter-telescope fiber modes, retaining cross-arm estimation
+            # covariance) and compute the exact common-to-local estimation
+            # cross-covariance from the inverse Fisher cross block.
+            sigma2_full_m2 = (float(params.fiber_opd_rms_nm) / _M_TO_NM) ** 2
+            is_kb = params.fiber_estimator_model == "kalman_bucy"
+            a_ou = 1.0 / tau_f_s
+
+            def _solve_ou_eigenmodes(
+                eig_crlbs: np.ndarray,
+            ) -> tuple[
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                list[float],
+                list[float],
+                list[float],
+            ]:
+                p_v = np.empty(eig_crlbs.size, dtype=np.float64)
+                bw_v = np.empty(eig_crlbs.size, dtype=np.float64)
+                p0_v = np.empty(eig_crlbs.size, dtype=np.float64)
+                a_v = np.full(eig_crlbs.size, a_ou, dtype=np.float64)
+                a_cl_v = np.empty(eig_crlbs.size, dtype=np.float64)
+                lat_v = np.full(
+                    eig_crlbs.size,
+                    float(params.loop_latency_s) if is_kb else 0.0,
+                    dtype=np.float64,
+                )
+                win_v = np.empty(eig_crlbs.size, dtype=np.float64)
+                tots: list[float] = []
+                ests: list[float] = []
+                preds: list[float] = []
+                for k_i, c_k in enumerate(eig_crlbs):
+                    if not math.isfinite(c_k):
+                        res_k = PhotonKalmanResidual(
+                            total_m2=sigma2_full_m2,
+                            estimation_m2=0.0,
+                            prediction_m2=sigma2_full_m2,
+                            line_floor_m2=0.0,
+                            window_s=math.inf,
+                            f_3db_equiv_hz=0.0,
+                        )
+                        p0_v[k_i] = sigma2_full_m2
+                        a_cl_v[k_i] = a_ou
+                    else:
+                        res_k = fiber_solver(
+                            sigma2_m2=sigma2_full_m2,
+                            correlation_time_s=tau_f_s,
+                            crlb_m_sqrt_s=float(c_k),
+                            latency_s=float(params.loop_latency_s),
+                        )
+                        if is_kb:
+                            if float(c_k) == 0.0:
+                                p0_v[k_i] = 0.0
+                                a_cl_v[k_i] = math.inf
+                            else:
+                                snr_p = (2.0 * sigma2_full_m2) / (a_ou * float(c_k) * float(c_k))
+                                p0_v[k_i] = (2.0 * sigma2_full_m2) / (1.0 + math.sqrt(1.0 + snr_p))
+                                a_cl_v[k_i] = math.sqrt(
+                                    a_ou * a_ou + (2.0 * a_ou * sigma2_full_m2) / (float(c_k) * float(c_k))
+                                )
+                        else:
+                            p0_v[k_i] = res_k.total_m2
+                            f_tmp = (
+                                res_k.f_3db_equiv_hz
+                                if res_k.f_3db_equiv_hz > 0.0
+                                else 1.0 / (4.0 * tau_f_s)
+                            )
+                            a_cl_v[k_i] = 4.0 * f_tmp
+                    p_v[k_i] = res_k.total_m2
+                    win_v[k_i] = float(res_k.window_s)
+                    tots.append(res_k.total_m2)
+                    ests.append(res_k.estimation_m2)
+                    preds.append(res_k.prediction_m2)
+                    bw_v[k_i] = (
+                        res_k.f_3db_equiv_hz
+                        if res_k.f_3db_equiv_hz > 0.0
+                        else 1.0 / (4.0 * tau_f_s)
+                    )
+                return p_v, bw_v, p0_v, a_v, a_cl_v, lat_v, win_v, tots, ests, preds
+
+            arm_covs: list[np.ndarray] = []
+            arm_eigenmodes_out: list[dict[str, np.ndarray]] = []
+            if (
+                fisher_model.joint_intra_eigen_crlbs_m_sqrt_s is not None
+                and fisher_model.joint_intra_eigen_bases is not None
+            ):
+                (
+                    p_j,
+                    bw_j,
+                    p0_j,
+                    a_j,
+                    a_cl_j,
+                    lat_j,
+                    win_j,
+                    mode_totals,
+                    mode_ests,
+                    mode_preds,
+                ) = _solve_ou_eigenmodes(fisher_model.joint_intra_eigen_crlbs_m_sqrt_s)
+                b_joint = np.asarray(fisher_model.joint_intra_eigen_bases, dtype=np.float64)
+                b_flat = b_joint.reshape(n_arms * n_phys, -1)
+                cov_j = (b_flat * p_j[np.newaxis, :]) @ b_flat.T
+                arm_local_cov_joint = 0.5 * (cov_j + cov_j.T)
+                for arm_i in range(n_arms):
+                    sl_p = slice(arm_i * n_phys, (arm_i + 1) * n_phys)
+                    c_blk = arm_local_cov_joint[sl_p, sl_p]
+                    c_blk = 0.5 * (c_blk + c_blk.T)
+                    arm_covs.append(c_blk)
+                    # Build per-arm eigenmodes directly from c_blk so reconstructing
+                    # sum_k p_k v_k v_k^T matches arm_local_fiber_covariance_m2_per_arm
+                    # identically, with exact S(0)-projected harmonic bandwidths.
+                    lam_a, vec_a = np.linalg.eigh(c_blk)
+                    lam_max = float(np.max(lam_a)) if lam_a.size else 0.0
+                    keep_a = lam_a > 1.0e-15 * max(lam_max, 1.0e-30)
+                    p_a = np.maximum(lam_a[keep_a], 0.0)
+                    v_a = vec_a[:, keep_a]
+                    if p_a.size > 0:
+                        proj_mj = v_a.T @ b_joint[arm_i]
+                        w_mj = (proj_mj * proj_mj) * p_j[np.newaxis, :]
+                        inv_bw_a = np.sum(w_mj / bw_j[np.newaxis, :], axis=1)
+                        bw_a = np.where(
+                            inv_bw_a > 0.0, p_a / inv_bw_a, 1.0 / (4.0 * tau_f_s)
+                        )
+                    else:
+                        bw_a = np.zeros(0, dtype=np.float64)
+                    arm_eigenmodes_out.append({
+                        "variances_m2": p_a.copy(),
+                        "bandwidths_hz": bw_a.copy(),
+                        "basis": v_a.copy(),
+                    })
+                inv_bw_weighted = float(np.sum(p_j / bw_j))
+                total_var_sum = float(np.sum(p_j))
+                arm_eigenmodes_joint = {
+                    "variances_m2": p_j.copy(),
+                    "bandwidths_hz": bw_j.copy(),
+                    "basis": b_joint.copy(),
+                }
+                if is_kb:
+                    arm_eigenmodes_joint.update({
+                        "sigma2_m2": np.full(p_j.size, sigma2_full_m2, dtype=np.float64),
+                        "p0_m2": p0_j.copy(),
+                        "a_s_inv": a_j.copy(),
+                        "a_cl_s_inv": a_cl_j.copy(),
+                        "latency_s": lat_j.copy(),
+                    })
+                # Exact L2-Gram cross-covariance between shared common-piston
+                # estimation error and arm-local fiber estimation errors.
+                if (
+                    fisher_model.common_local_crlb_cross_m2_s is not None
+                    and n_ap >= 2
+                    and math.isfinite(result.window_s)
+                    and result.window_s > 0.0
+                ):
+                    r_cross = np.asarray(
+                        fisher_model.common_local_crlb_cross_m2_s, dtype=np.float64
+                    )
+                    t_c = float(result.window_s)
+                    cov_delta_ek = np.zeros(r_cross.size, dtype=np.float64)
+                    for k_i, (r_ck, c_k) in enumerate(
+                        zip(
+                            r_cross,
+                            fisher_model.joint_intra_eigen_crlbs_m_sqrt_s,
+                            strict=True,
+                        )
+                    ):
+                        if not (math.isfinite(c_k) and c_k > 0.0 and math.isfinite(r_ck)):
+                            continue
+                        if is_kb:
+                            a_cl_k = float(a_cl_j[k_i])
+                            g_k = max(a_cl_k - a_ou, 0.0)
+                            if math.isfinite(a_cl_k) and a_cl_k > 0.0 and g_k > 0.0:
+                                x_ct = a_cl_k * t_c
+                                lat_atten = (
+                                    math.exp(-a_ou * float(lat_j[k_i]))
+                                    if float(lat_j[k_i]) > 0.0
+                                    else 1.0
+                                )
+                                overlap_k = lat_atten * g_k * (
+                                    -math.expm1(-x_ct) / x_ct
+                                    if x_ct > 1.0e-12
+                                    else 1.0
+                                )
+                            else:
+                                overlap_k = 0.0
+                        else:
+                            t_k = float(win_j[k_i])
+                            overlap_k = (
+                                1.0 / max(t_c, t_k)
+                                if (math.isfinite(t_k) and t_k > 0.0)
+                                else 0.0
+                            )
+                        cov_delta_ek[k_i] = float(r_ck) * overlap_k
+                    if np.any(cov_delta_ek != 0.0):
+                        signs_phys = np.where(tel_ids < (n_ap / 2.0), 1.0, -1.0)
+                        u_common_phys = np.tile(0.5 * signs_phys, n_arms)
+                        v_local_cross = b_flat @ cov_delta_ek
+                        cross_mat = (
+                            np.outer(u_common_phys, v_local_cross)
+                            + np.outer(v_local_cross, u_common_phys)
+                        )
+                        common_local_cross_cov_joint = 0.5 * (cross_mat + cross_mat.T)
+            else:
+                mode_totals = []
+                mode_ests = []
+                mode_preds = []
+                inv_bw_weighted = 0.0
+                total_var_sum = 0.0
+                for eig_crlbs, eig_basis in zip(
+                    fisher_model.arm_intra_eigen_crlbs_m_sqrt_s,
+                    fisher_model.arm_intra_eigen_bases,
+                    strict=True,
+                ):
+                    p_vec, bw_vec, p0_vec, a_vec, a_cl_vec, lat_vec, _, tots, ests, preds = (
+                        _solve_ou_eigenmodes(eig_crlbs)
+                    )
+                    mode_totals.extend(tots)
+                    mode_ests.extend(ests)
+                    mode_preds.extend(preds)
+                    inv_bw_weighted += float(np.sum(p_vec / bw_vec))
+                    total_var_sum += float(np.sum(p_vec))
+                    cov_a = (eig_basis * p_vec[np.newaxis, :]) @ eig_basis.T
+                    arm_covs.append(0.5 * (cov_a + cov_a.T))
+                    entry_dict = {
+                        "variances_m2": p_vec.copy(),
+                        "bandwidths_hz": bw_vec.copy(),
+                        "basis": np.asarray(eig_basis, dtype=np.float64).copy(),
+                    }
+                    if is_kb:
+                        entry_dict.update({
+                            "sigma2_m2": np.full(eig_crlbs.size, sigma2_full_m2, dtype=np.float64),
+                            "p0_m2": p0_vec.copy(),
+                            "a_s_inv": a_vec.copy(),
+                            "a_cl_s_inv": a_cl_vec.copy(),
+                            "latency_s": lat_vec.copy(),
+                        })
+                    arm_eigenmodes_out.append(entry_dict)
+            arm_local_cov_per_arm = tuple(arm_covs)
+            arm_local_cov = np.mean(arm_covs, axis=0)
+            # Marginal per-fiber variance carried in arm_local_cov is trace / n_phys.
+            marginal_total_m2 = float(np.trace(arm_local_cov)) / float(n_phys)
+            sum_tots = float(np.sum(mode_totals))
+            scale_est = float(np.sum(mode_ests)) / sum_tots if sum_tots > 0.0 else 0.0
+            scale_pred = float(np.sum(mode_preds)) / sum_tots if sum_tots > 0.0 else 0.0
+            marginal_est_m2 = marginal_total_m2 * scale_est
+            marginal_pred_m2 = marginal_total_m2 * scale_pred
+            fiber_bandwidth_hz = (
+                total_var_sum / inv_bw_weighted
+                if inv_bw_weighted > 0.0
+                else 1.0 / (4.0 * tau_f_s)
+            )
+            fiber_f3db_hz = fiber_bandwidth_hz
+            fiber_crlb_m_sqrt_s = fisher_model.intra_rms_crlb_m_sqrt_s
+        else:
+            if fisher_model is not None:
+                fiber_crlb_mode_m_sqrt_s = fisher_model.intra_rms_crlb_m_sqrt_s
+                fiber_crlb_m_sqrt_s = (
+                    fiber_crlb_mode_m_sqrt_s
+                    if params.fiber_covariance_model == "projected"
+                    else fiber_crlb_mode_m_sqrt_s * math.sqrt(max(1.0 - 1.0 / n_fibers, 1.0e-12))
+                )
+            else:
+                sigma2_arm_frame_rad2 = _shao_colavita_shot_variance_rad2(
+                    photons_per_channel_per_frame=(
+                        tracker_budget.photons_per_channel_per_frame / n_arms
+                    ),
+                    dark_per_channel_per_frame=params.dark_rate_hz_per_channel
+                    / crlb_sample_rate_hz,
+                    visibility=params.fringe_visibility,
+                ) / float(params.n_spectral_channels)
+                fiber_crlb_m_sqrt_s = (
+                    math.sqrt(sigma2_arm_frame_rad2 / crlb_sample_rate_hz)
+                    * float(wavelength_center_m)
+                    / (2.0 * math.pi)
+                )
+                fiber_crlb_mode_m_sqrt_s = fiber_crlb_m_sqrt_s
+
+            if params.fiber_covariance_model == "projected" and n_fibers > 1:
+                sigma2_full_m2 = (float(params.fiber_opd_rms_nm) / _M_TO_NM) ** 2
+                if not math.isfinite(fiber_crlb_mode_m_sqrt_s):
+                    per_mode = PhotonKalmanResidual(
+                        total_m2=sigma2_full_m2,
+                        estimation_m2=0.0,
+                        prediction_m2=sigma2_full_m2,
+                        line_floor_m2=0.0,
+                        window_s=math.inf,
+                        f_3db_equiv_hz=0.0,
+                    )
+                else:
+                    per_mode = fiber_solver(
+                        sigma2_m2=sigma2_full_m2,
+                        correlation_time_s=tau_f_s,
+                        crlb_m_sqrt_s=fiber_crlb_mode_m_sqrt_s,
+                        latency_s=float(params.loop_latency_s),
+                    )
+                arm_local_cov = projected_within_telescope_covariance_m2(
+                    mode_variance_m2=per_mode.total_m2,
+                    telescope_indices=tel_ids,
+                )
+                marginal_factor = 1.0 - 1.0 / n_fibers
+                marginal_total_m2 = per_mode.total_m2 * marginal_factor
+                marginal_est_m2 = per_mode.estimation_m2 * marginal_factor
+                marginal_pred_m2 = per_mode.prediction_m2 * marginal_factor
+            else:
+                if not math.isfinite(fiber_crlb_m_sqrt_s):
+                    per_mode = PhotonKalmanResidual(
+                        total_m2=fiber_intra_m2,
+                        estimation_m2=0.0,
+                        prediction_m2=fiber_intra_m2,
+                        line_floor_m2=0.0,
+                        window_s=math.inf,
+                        f_3db_equiv_hz=0.0,
+                    )
+                else:
+                    per_mode = fiber_solver(
+                        sigma2_m2=fiber_intra_m2,
+                        correlation_time_s=tau_f_s,
+                        crlb_m_sqrt_s=fiber_crlb_m_sqrt_s,
+                        latency_s=float(params.loop_latency_s),
+                    )
+                arm_local_cov = np.eye(n_phys, dtype=np.float64) * per_mode.total_m2
+                marginal_total_m2 = per_mode.total_m2
+                marginal_est_m2 = per_mode.estimation_m2
+                marginal_pred_m2 = per_mode.prediction_m2
+
+            fiber_f3db_hz = float(per_mode.f_3db_equiv_hz)
+            fiber_bandwidth_hz = (
+                fiber_f3db_hz if fiber_f3db_hz > 0.0 else 1.0 / (4.0 * tau_f_s)
+            )
+        # The fiber share of the joint inter-telescope prediction residual.
+        if not math.isfinite(result.window_s):
+            common_prediction_m2 = fiber_diff_for_pk_m2
+        else:
+            common_prediction_m2 = (
+                ornstein_uhlenbeck_structure_function_m2(
+                    tau_s=result.window_s + float(params.loop_latency_s),
+                    sigma2_m2=fiber_diff_for_pk_m2,
+                    correlation_time_s=tau_f_s,
+                )
+                / 2.0
+            )
         breakdown.update(
             {
                 "fiber_opd_rms_nm": float(params.fiber_opd_rms_nm),
                 "fiber_correlation_time_s": tau_f_s,
                 "fibers_per_telescope": int(n_fibers),
+                "fiber_estimator_model": params.fiber_estimator_model,
+                "fiber_covariance_model": params.fiber_covariance_model,
+                "fiber_crlb_model": params.fiber_crlb_model,
                 "fiber_intra_telescope_rms_nm": math.sqrt(fiber_intra_m2) * _M_TO_NM,
                 "fiber_inter_telescope_differential_rms_nm": (
                     math.sqrt(fiber_diff_m2) * _M_TO_NM
                 ),
-                "fiber_per_mode_residual_nm": math.sqrt(per_mode.total_m2) * _M_TO_NM,
+                "fiber_per_mode_residual_nm": math.sqrt(marginal_total_m2) * _M_TO_NM,
                 "fiber_per_mode_estimation_nm": (
-                    math.sqrt(per_mode.estimation_m2) * _M_TO_NM
+                    math.sqrt(marginal_est_m2) * _M_TO_NM
                 ),
                 "fiber_per_mode_prediction_nm": (
-                    math.sqrt(per_mode.prediction_m2) * _M_TO_NM
+                    math.sqrt(marginal_pred_m2) * _M_TO_NM
                 ),
-                "fiber_per_mode_f_3db_equiv_hz": float(per_mode.f_3db_equiv_hz),
+                "fiber_per_mode_f_3db_equiv_hz": float(fiber_f3db_hz),
                 "fiber_per_mode_bandwidth_hz": float(fiber_bandwidth_hz),
                 "fiber_crlb_m_sqrt_s": float(fiber_crlb_m_sqrt_s),
                 "fiber_photon_budget": (
@@ -1217,9 +1849,22 @@ def _photon_kalman_common_terms_rad2(
                     else "all_bright_ports"
                 ),
                 "fiber_common_prediction_nm": math.sqrt(common_prediction_m2) * _M_TO_NM,
-                "sigma2_fiber_per_mode_rad2": float(per_mode.total_m2 * rad_per_m**2),
+                "arm_local_fiber_covariance_m2": arm_local_cov,
+                "sigma2_fiber_per_mode_rad2": float(marginal_total_m2 * rad_per_m**2),
             }
         )
+        if arm_local_cov_per_arm is not None:
+            breakdown["arm_local_fiber_covariance_m2_per_arm"] = arm_local_cov_per_arm
+            if "arm_eigenmodes_out" in locals() and arm_eigenmodes_out:
+                breakdown["arm_local_fiber_eigenmodes_per_arm"] = tuple(arm_eigenmodes_out)
+        if arm_local_cov_joint is not None:
+            breakdown["arm_local_fiber_covariance_m2_joint"] = arm_local_cov_joint
+        if arm_eigenmodes_joint is not None:
+            breakdown["arm_local_fiber_eigenmodes_joint"] = arm_eigenmodes_joint
+        if common_local_cross_cov_joint is not None:
+            breakdown["common_local_fiber_cross_covariance_m2_joint"] = (
+                common_local_cross_cov_joint
+            )
     return common_terms, breakdown
 
 
@@ -1242,9 +1887,14 @@ def _fiber_drift_split_m2(
     n_fibers = _fibers_per_telescope(state, stage_name)
     sigma2_m2 = (float(params.fiber_opd_rms_nm) / _M_TO_NM) ** 2
     intra_m2 = sigma2_m2 * (1.0 - 1.0 / n_fibers)
-    differential_m2 = (
-        2.0 * sigma2_m2 / n_fibers if int(state.geometry.n_apertures or 1) >= 2 else 0.0
-    )
+    n_ap = int(state.geometry.n_apertures or 1)
+    if n_ap >= 2:
+        midpoint = n_ap / 2.0
+        n_pos = sum(1 for ap in range(n_ap) if ap < midpoint)
+        n_neg = n_ap - n_pos
+        differential_m2 = (1.0 / n_pos + 1.0 / n_neg) * sigma2_m2 / n_fibers
+    else:
+        differential_m2 = 0.0
     return n_fibers, intra_m2, differential_m2
 
 
@@ -1261,14 +1911,55 @@ def _fibers_per_telescope(state: SimulationState, stage_name: str) -> int:
     ao_payload = state.wavefront.components.get("ao_residual")
     if isinstance(ao_payload, dict) and ao_payload.get("n_subapertures_per_aperture"):
         return int(ao_payload["n_subapertures_per_aperture"])
-    n_physical = next(
-        (
-            int(payload["n_input_modes"])
-            for payload in reversed(tuple(state.geometry.components.values()))
-            if isinstance(payload, dict) and payload.get("n_input_modes")
-        ),
-        None,
-    )
+    from nullsim.stages._mode_splitter import unwind_splitter_chain
+
+    n_chip_modes: int | None = None
+    if state.field.amplitudes is not None:
+        n_chip_modes = int(np.asarray(state.field.amplitudes).shape[0])
+    elif state.geometry.aperture_positions_pupil_m is not None:
+        n_chip_modes = len(state.geometry.aperture_positions_pupil_m)
+    else:
+        n_chip_modes = next(
+            (
+                int(payload["n_output_modes"])
+                for payload in reversed(tuple(state.geometry.components.values()))
+                if isinstance(payload, dict) and payload.get("n_output_modes")
+            ),
+            None,
+        )
+    n_physical: int | None = None
+    if n_chip_modes is not None:
+        unwound = unwind_splitter_chain(state, n_chip_modes)
+        if unwound is not None:
+            n_physical = int(unwound[1])
+    if n_physical is None:
+        # Rectangular chips (e.g. quadrature reference mesh) widen the field
+        # beyond the last splitter's output count; start unwinding from the
+        # newest splitter's own n_output_modes when present.
+        last_splitter_out = next(
+            (
+                int(payload["n_output_modes"])
+                for payload in reversed(tuple(state.geometry.components.values()))
+                if isinstance(payload, dict)
+                and payload.get("n_output_modes")
+                and payload.get("n_input_modes")
+                and payload.get("copies")
+            ),
+            None,
+        )
+        if last_splitter_out is not None:
+            unwound = unwind_splitter_chain(state, last_splitter_out)
+            if unwound is not None:
+                n_physical = int(unwound[1])
+    if n_physical is None:
+        n_physical = next(
+            (
+                int(payload["n_input_modes"])
+                for payload in reversed(tuple(state.geometry.components.values()))
+                if isinstance(payload, dict) and payload.get("n_input_modes")
+            ),
+            None,
+        )
     if n_physical is None and state.geometry.aperture_positions_pupil_m is not None:
         n_physical = len(state.geometry.aperture_positions_pupil_m)
     if n_physical is None or n_physical % n_apertures != 0:
@@ -1534,6 +2225,552 @@ def _updated_opd_budget(
         state.opd_budget,
         components=updated_components,
         total_rms_opd_nm=total_rms_opd_nm,
+    )
+
+
+def _upstream_detector_qe(state: SimulationState) -> float:
+    """Return upstream detector QE from the newest detector results component."""
+
+    for name, payload in reversed(tuple(state.results.components.items())):
+        if not name.startswith("detector.") or not isinstance(payload, dict):
+            continue
+        raw = payload.get("detector_qe")
+        if raw is None:
+            continue
+        try:
+            qe = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(qe) and qe > 0.0:
+            return qe
+    return 1.0
+
+
+def _tracker_true_wavelength_rates(
+    state: SimulationState,
+    params: ClosedLoopFringeTracker.Params,
+    fallback_rates: np.ndarray,
+) -> np.ndarray:
+    """Return pre-MKID-response, pre-MKID-cap rates when modeling an SNSPD tracker."""
+
+    if params.control_model != "photon_kalman" and params.tracker_qe is None:
+        return fallback_rates
+    for name, payload in reversed(tuple(state.results.components.items())):
+        if not name.startswith("detector.") or not isinstance(payload, dict):
+            continue
+        for key in (
+            "pre_energy_response_port_rate_hz_per_wavelength",
+            "true_rates_hz_per_port_wavelength",
+            "uncapped_port_rate_hz_per_wavelength",
+        ):
+            raw = payload.get(key)
+            if raw is not None:
+                arr = np.asarray(raw, dtype=np.float64)
+                if arr.shape == fallback_rates.shape and np.all(np.isfinite(arr)):
+                    return arr
+        break
+    return fallback_rates
+
+
+def _physical_mode_collapse_matrix(
+    state: SimulationState,
+    n_modes: int,
+    n_phys: int,
+) -> np.ndarray:
+    """Map ``n_phys`` physical mode pistons onto ``n_modes`` chip inputs (coherent copies)."""
+
+    if n_modes == n_phys:
+        return np.eye(n_modes, dtype=np.float64)
+    from nullsim.stages._mode_splitter import splitter_indices_for_input_count
+
+    chained = splitter_indices_for_input_count(state, n_modes, n_phys)
+    if chained is not None:
+        mat = np.zeros((n_modes, n_phys), dtype=np.float64)
+        mat[np.arange(n_modes), chained] = 1.0
+        return mat
+    for payload in reversed(tuple(state.geometry.components.values())):
+        if not isinstance(payload, dict):
+            continue
+        for key in ("physical_mode_indices", "mode_group_indices"):
+            groups = payload.get(key)
+            if groups is not None:
+                arr = np.asarray(groups, dtype=np.intp)
+                if arr.shape == (n_modes,) and int(arr.max(initial=-1)) + 1 == n_phys:
+                    mat = np.zeros((n_modes, n_phys), dtype=np.float64)
+                    mat[np.arange(n_modes), arr] = 1.0
+                    return mat
+    # Fallback: repeated copies per telescope (kilo_keck_6 layout: K1 c0, K1 c1, K2 c0, K2 c1)
+    n_ap = max(int(state.geometry.n_apertures or 1), 1)
+    if n_modes % n_phys == 0 and n_phys % n_ap == 0:
+        copies = n_modes // n_phys
+        per_tel = n_phys // n_ap
+        mat = np.zeros((n_modes, n_phys), dtype=np.float64)
+        for t in range(n_ap):
+            for c in range(copies):
+                for s in range(per_tel):
+                    row = (t * copies + c) * per_tel + s
+                    col = t * per_tel + s
+                    mat[row, col] = 1.0
+        return mat
+    return np.eye(n_modes, dtype=np.float64)[:, :n_phys]
+
+
+@dataclass(frozen=True)
+class _ChipFisherResult:
+    common_crlb_m_sqrt_s: float
+    intra_rms_crlb_m_sqrt_s: float
+    arm_intra_eigen_crlbs_m_sqrt_s: tuple[np.ndarray, ...]
+    arm_intra_eigen_bases: tuple[np.ndarray, ...]
+    joint_intra_eigen_crlbs_m_sqrt_s: np.ndarray | None = None
+    joint_intra_eigen_bases: np.ndarray | None = None
+    common_local_crlb_cross_m2_s: np.ndarray | None = None
+
+
+def _chip_fisher_result(
+    *,
+    state: SimulationState,
+    params: ClosedLoopFringeTracker.Params,
+    tracker_budget: _TrackerPhotonBudget,
+    stage_name: str,
+) -> _ChipFisherResult:
+    """Compute rank-checked joint 2-arm deployed-chip Fisher CRLBs and eigenmodes.
+
+    Treats the inter-telescope common piston ``q`` as shared across PBS arms
+    while giving each PBS arm its own independent within-telescope fiber
+    nuisance coordinates ``x_a``, applies ``fringe_visibility``, and uses
+    pre-MKID-response per-port SNSPD-capped bright-port rates. Unobservable
+    directions return ``math.inf`` rather than zero-variance ``pinv`` artifacts.
+    """
+
+    chip_payload = next(
+        (
+            payload
+            for name, payload in reversed(tuple(state.results.components.items()))
+            if name.startswith("chip.")
+            and isinstance(payload, dict)
+            and ("u_stack_per_arm" in payload or "u_stack" in payload)
+        ),
+        None,
+    )
+    if chip_payload is None:
+        raise ValueError(
+            f"{stage_name}: fiber_crlb_model='chip_fisher' requires an upstream "
+            "chip stage publishing 'u_stack' or 'u_stack_per_arm'."
+        )
+    if state.field.amplitudes is None:
+        raise ValueError(
+            f"{stage_name}: fiber_crlb_model='chip_fisher' requires state.field.amplitudes."
+        )
+    if tracker_budget.bright_usable_rates_by_wl_hz is None:
+        raise ValueError(
+            f"{stage_name}: fiber_crlb_model='chip_fisher' requires bright-port rates."
+        )
+
+    wavelength_grid_um = _require_wavelength_grid_um(state, stage_name)
+    wavelengths_m = np.asarray(wavelength_grid_um, dtype=np.float64) * _MICRON_TO_M
+    n_wl = wavelengths_m.size
+    if n_wl == 0:
+        raise ValueError(f"{stage_name}: empty wavelength grid for chip_fisher.")
+
+    # Reconstruct pre-chip input fields per arm via U^H @ E_out (exact up to scalar chip loss).
+    field_out = np.asarray(state.field.amplitudes, dtype=np.complex128)
+    raw_stacks = chip_payload.get("u_stack_per_arm")
+    if raw_stacks is not None:
+        arm_stacks = [np.asarray(u, dtype=np.complex128) for u in raw_stacks]
+    else:
+        base_stack = np.asarray(chip_payload["u_stack"], dtype=np.complex128)
+        n_pol_field = int(field_out.shape[2]) if field_out.ndim == 3 else 1
+        arm_stacks = [base_stack] * max(n_pol_field, 1)
+    n_arms = len(arm_stacks)
+    n_ports, n_modes, stack_wl = arm_stacks[0].shape
+    if stack_wl != n_wl:
+        raise ValueError(
+            f"{stage_name}: chip u_stack wavelength axis {stack_wl} != grid {n_wl}."
+        )
+
+    n_bright = int(chip_payload.get("n_bright_ports") or 0)
+    if n_bright <= 0 or n_bright > n_ports:
+        raise ValueError(
+            f"{stage_name}: invalid n_bright_ports={n_bright} for chip_fisher."
+        )
+    bright_idx = np.arange(n_bright, dtype=np.intp)
+
+    if field_out.ndim != 3 or field_out.shape[0] != n_ports or field_out.shape[1] != n_wl:
+        raise ValueError(
+            f"{stage_name}: field_out shape {field_out.shape} incompatible with chip "
+            f"({n_ports}, {n_modes}, {n_wl})."
+        )
+
+    bright_usable_2d = np.asarray(
+        tracker_budget.bright_usable_rates_by_wl_hz, dtype=np.float64
+    )
+    if bright_usable_2d.shape[1] != n_wl:
+        raise ValueError(
+            f"{stage_name}: bright-port rate wavelength axis {bright_usable_2d.shape[1]} != {n_wl}."
+        )
+
+    n_ch = min(int(params.fiber_crlb_n_spectral_channels), n_wl)
+    wl_groups = tuple(
+        arr.astype(np.intp)
+        for arr in np.array_split(np.arange(n_wl, dtype=np.intp), n_ch)
+        if arr.size > 0
+    )
+    # Apply the per-channel SNSPD capacity cap independently to each AWG
+    # spectral group (matching diagnostics.fringe_observability) rather than
+    # clipping the full wavelength-integrated port rate first.
+    if (
+        tracker_budget.bright_unclipped_phys_by_wl_hz is not None
+        and tracker_budget.per_channel_cap_hz > 0.0
+    ):
+        phys_2d = np.asarray(
+            tracker_budget.bright_unclipped_phys_by_wl_hz, dtype=np.float64
+        )
+        cap_ch = float(tracker_budget.per_channel_cap_hz)
+        info_scale = float(tracker_budget.information_to_photon_scale)
+        bright_group_clipped_2d = phys_2d * info_scale
+        for grp in wl_groups:
+            grp_phys = phys_2d[:, grp].sum(axis=1)
+            grp_clip = np.where(
+                grp_phys > cap_ch,
+                cap_ch / np.maximum(grp_phys, 1.0e-30),
+                1.0,
+            )
+            bright_group_clipped_2d[:, grp] *= grp_clip[:, np.newaxis]
+        bright_usable_2d = bright_group_clipped_2d
+
+    n_ap = max(int(state.geometry.n_apertures or 1), 1)
+    n_fibers = _fibers_per_telescope(state, stage_name)
+    n_phys = n_ap * n_fibers
+    if n_phys < 2:
+        raise ValueError(f"{stage_name}: chip_fisher requires at least 2 physical modes.")
+
+    collapse = _physical_mode_collapse_matrix(state, n_modes, n_phys)
+    vis = float(params.fringe_visibility)
+    arm_jacobians: list[np.ndarray] = []
+    arm_rates: list[np.ndarray] = []
+    for arm_i, u_arm in enumerate(arm_stacks):
+        pol_i = min(arm_i, field_out.shape[2] - 1)
+        out_arm = field_out[:, :, pol_i]  # (n_ports, n_wl)
+        in_arm = np.einsum("pmk,pk->mk", u_arm.conj(), out_arm)
+        if bright_usable_2d.shape[0] == n_bright * n_arms:
+            # Match detector.mkid's arm-interleaved (bright_0_A, bright_0_B) layout.
+            arm_rows = bright_usable_2d[arm_i::n_arms]
+            if arm_rows.shape[0] != n_bright:
+                arm_rows = bright_usable_2d[arm_i * n_bright : (arm_i + 1) * n_bright]
+        elif bright_usable_2d.shape[0] == n_bright:
+            arm_rows = bright_usable_2d / n_arms
+        else:
+            raise ValueError(
+                f"{stage_name}: bright-port count {bright_usable_2d.shape[0]} "
+                f"does not match n_bright={n_bright} x n_arms={n_arms}."
+            )
+        resp = spectral_channel_count_response_matrix(
+            u_stack=u_arm,
+            input_fields=in_arm,
+            wavelengths_m=wavelengths_m,
+            port_indices=bright_idx,
+            wavelength_groups=wl_groups,
+            expected_counts_by_wavelength=arm_rows,
+        )
+        mu_src = np.asarray(resp.expected_counts, dtype=np.float64)
+        dark_ch = float(params.dark_rate_hz_per_channel)
+        mu_var = np.where(mu_src > 0.0, mu_src + dark_ch, 0.0)
+        arm_jacobians.append(vis * (resp.response_counts_per_m @ collapse))
+        arm_rates.append(mu_var)
+
+    effective_fiber_rms_nm = (
+        float(params.fiber_metrology_residual_nm)
+        if params.fiber_metrology_residual_nm is not None
+        else float(params.fiber_opd_rms_nm)
+    )
+    return _chip_fisher_from_jacobians(
+        arm_jacobians=arm_jacobians,
+        arm_rates=arm_rates,
+        n_apertures=n_ap,
+        n_fibers=n_fibers,
+        marginalize_intra_fiber=effective_fiber_rms_nm > 0.0,
+        include_arm_diff_inter=(
+            params.fiber_covariance_model == "projected"
+            and params.fiber_metrology_residual_nm is None
+            and len(arm_jacobians) >= 2
+            and effective_fiber_rms_nm > 0.0
+        ),
+    )
+
+
+def _chip_fisher_from_jacobians(
+    *,
+    arm_jacobians: Sequence[np.ndarray],
+    arm_rates: Sequence[np.ndarray],
+    n_apertures: int,
+    n_fibers: int,
+    marginalize_intra_fiber: bool = True,
+    include_arm_diff_inter: bool = False,
+) -> _ChipFisherResult:
+    """Build the joint multi-arm Fisher matrix with shared inter-telescope
+    pistons, arm-local intra-telescope fiber offsets, and optional
+    arm-differential inter-telescope fiber modes, checking null spaces so
+    unobservable directions always return ``math.inf``."""
+
+    n_ap = int(n_apertures)
+    n_fib = int(n_fibers)
+    n_phys = n_ap * n_fib
+    n_arms = len(arm_jacobians)
+    tel_ids = np.repeat(np.arange(n_ap, dtype=np.intp), n_fib)
+    if n_ap >= 2:
+        h_ap = differential_piston_basis(n_ap)
+        q_inter = np.zeros((n_phys, h_ap.shape[1]), dtype=np.float64)
+        for col_i in range(h_ap.shape[1]):
+            for tel in range(n_ap):
+                q_inter[tel_ids == tel, col_i] = h_ap[tel, col_i] / math.sqrt(n_fib)
+    else:
+        q_inter = np.zeros((n_phys, 0), dtype=np.float64)
+    d_inter = int(q_inter.shape[1])
+
+    intra_cols: list[np.ndarray] = []
+    for tel in range(n_ap):
+        idx = np.flatnonzero(tel_ids == tel)
+        if idx.size <= 1:
+            continue
+        sub_h = differential_piston_basis(idx.size)
+        for col_i in range(sub_h.shape[1]):
+            vec = np.zeros(n_phys, dtype=np.float64)
+            vec[idx] = sub_h[:, col_i]
+            intra_cols.append(vec)
+    q_intra = (
+        np.column_stack(intra_cols)
+        if intra_cols
+        else np.zeros((n_phys, 0), dtype=np.float64)
+    )
+    d_intra = int(q_intra.shape[1])
+    d_arm_diff_inter = (
+        (n_arms - 1) * d_inter
+        if (include_arm_diff_inter and n_arms >= 2 and d_inter > 0)
+        else 0
+    )
+    d_local = n_arms * d_intra + d_arm_diff_inter
+
+    # Build orthonormal arm-local fiber basis Q_local (n_arms, n_phys, d_local):
+    # first n_arms * d_intra intra-telescope modes, followed by (n_arms - 1) * d_inter
+    # antisymmetric arm-differential inter-telescope modes when enabled.
+    q_local = np.zeros((n_arms, n_phys, d_local), dtype=np.float64)
+    for arm_i in range(n_arms):
+        if d_intra > 0:
+            q_local[arm_i, :, arm_i * d_intra : (arm_i + 1) * d_intra] = q_intra
+    if d_arm_diff_inter > 0:
+        h_arms = differential_piston_basis(n_arms)  # (n_arms, n_arms - 1)
+        col_off = n_arms * d_intra
+        for k_arm in range(n_arms - 1):
+            for j_int in range(d_inter):
+                for arm_i in range(n_arms):
+                    q_local[arm_i, :, col_off] = h_arms[arm_i, k_arm] * q_inter[:, j_int]
+                col_off += 1
+
+    d_joint = d_inter + d_local
+    f_joint = np.zeros((d_joint, d_joint), dtype=np.float64)
+    for arm_i, (j_raw, mu) in enumerate(zip(arm_jacobians, arm_rates, strict=True)):
+        mu_arr = np.asarray(mu, dtype=np.float64)
+        inv_mu = np.where(mu_arr > 0.0, 1.0 / np.maximum(mu_arr, 1.0e-30), 0.0)
+        j_inter = j_raw @ q_inter
+        j_local = j_raw @ q_local[arm_i]
+        j_all = np.hstack([j_inter, j_local])
+        f_joint += (j_all.T * inv_mu) @ j_all
+
+    f_joint = 0.5 * (f_joint + f_joint.T)
+    evals_j, evecs_j = np.linalg.eigh(f_joint)
+    max_ev = float(np.max(evals_j)) if evals_j.size else 0.0
+    tol = 1.0e-12 * max_ev if max_ev > 0.0 else 0.0
+    pos_mask = evals_j > tol
+    pos_vecs = evecs_j[:, pos_mask]
+    pos_inv = 1.0 / evals_j[pos_mask]
+    null_vecs = evecs_j[:, ~pos_mask]
+
+    # Exact inter-telescope differential common-piston CRLB. When post-PBS
+    # intra-telescope fiber drift is active (marginalize_intra_fiber=True),
+    # marginalize arm-local fiber offsets as independent nuisances;
+    # when fiber_opd_rms_nm == 0, those offsets are fixed and only the
+    # inter-telescope Fisher block enters.
+    v_inter = np.zeros(d_inter, dtype=np.float64)
+    if n_ap >= 2 and d_inter > 0:
+        # Match sensitivity.detection_curve._telescope_signs_for_modes:
+        # differential piston between the first half (ap < n_ap / 2) and
+        # second half (ap >= n_ap / 2) of the telescope list. For 2 telescopes
+        # this is mean(tel 0) - mean(tel 1); for 4 telescopes it is
+        # mean(tel 0, tel 1) - mean(tel 2, tel 3).
+        midpoint = n_ap / 2.0
+        n_pos_ap = sum(1 for ap in range(n_ap) if ap < midpoint)
+        n_neg_ap = n_ap - n_pos_ap
+        g_diff = np.zeros(n_phys, dtype=np.float64)
+        for ap in range(n_ap):
+            sl_ap = slice(ap * n_fib, (ap + 1) * n_fib)
+            if ap < midpoint:
+                g_diff[sl_ap] = 1.0 / (n_pos_ap * n_fib)
+            else:
+                g_diff[sl_ap] = -1.0 / (n_neg_ap * n_fib)
+        v_inter = q_inter.T @ g_diff
+        if marginalize_intra_fiber:
+            v_q = np.zeros(d_joint, dtype=np.float64)
+            v_q[:d_inter] = v_inter
+            v_norm = float(np.linalg.norm(v_q))
+            if (
+                max_ev <= 0.0
+                or (
+                    null_vecs.shape[1] > 0
+                    and float(np.linalg.norm(null_vecs.T @ v_q)) > 1.0e-9 * v_norm
+                )
+            ):
+                common_crlb = math.inf
+            else:
+                proj = pos_vecs.T @ v_q
+                common_var = float(np.sum((proj * proj) * pos_inv))
+                common_crlb = math.sqrt(common_var) if common_var > 0.0 else math.inf
+        else:
+            f_inter = 0.5 * (f_joint[:d_inter, :d_inter] + f_joint[:d_inter, :d_inter].T)
+            ev_c, vec_c = np.linalg.eigh(f_inter)
+            max_ev_c = float(np.max(ev_c)) if ev_c.size else 0.0
+            tol_c = 1.0e-12 * max_ev_c if max_ev_c > 0.0 else 0.0
+            pos_c = ev_c > tol_c
+            null_c = vec_c[:, ~pos_c]
+            v_norm_c = float(np.linalg.norm(v_inter))
+            if (
+                max_ev_c <= 0.0
+                or (
+                    null_c.shape[1] > 0
+                    and float(np.linalg.norm(null_c.T @ v_inter)) > 1.0e-9 * v_norm_c
+                )
+            ):
+                common_crlb = math.inf
+            else:
+                proj_c = vec_c[:, pos_c].T @ v_inter
+                common_var = float(np.sum((proj_c * proj_c) / ev_c[pos_c]))
+                common_crlb = math.sqrt(common_var) if common_var > 0.0 else math.inf
+    else:
+        common_crlb = math.inf
+
+    # Per-arm and joint multi-arm arm-local Fisher eigenmodes & exact 1-second CRLBs,
+    # plus exact common-to-local measurement-error cross-covariance R_{c, local}.
+    arm_eig_crlbs: list[np.ndarray] = []
+    arm_eig_bases: list[np.ndarray] = []
+    all_intra_vars: list[float] = []
+    joint_eig_crlbs: np.ndarray | None = None
+    joint_eig_bases: np.ndarray | None = None
+    common_local_cross: np.ndarray | None = None
+    if d_local > 0:
+        sl_all = slice(d_inter, d_inter + d_local)
+        if max_ev <= 0.0:
+            joint_eig_crlbs = np.full(d_local, math.inf, dtype=np.float64)
+            joint_eig_bases = q_local.copy()
+            common_local_cross = np.zeros(d_local, dtype=np.float64)
+        elif null_vecs.shape[1] == 0:
+            c_all = (pos_vecs[sl_all, :] * pos_inv) @ pos_vecs[sl_all, :].T
+            c_all = 0.5 * (c_all + c_all.T)
+            lam_all, vec_all = np.linalg.eigh(c_all)
+            lam_all = np.maximum(lam_all, 0.0)
+            joint_eig_crlbs = np.sqrt(lam_all)
+            joint_eig_bases = np.einsum("apk,kl->apl", q_local, vec_all)
+            if d_inter > 0 and math.isfinite(common_crlb):
+                c_cl = (pos_vecs[:d_inter, :] * pos_inv) @ pos_vecs[sl_all, :].T
+                common_local_cross = (v_inter @ c_cl) @ vec_all
+            else:
+                common_local_cross = np.zeros(d_local, dtype=np.float64)
+        else:
+            n_all = null_vecs[sl_all, :]
+            u_n_all, s_n_all, _ = np.linalg.svd(n_all, full_matrices=True)
+            unobs_all = np.zeros(d_local, dtype=bool)
+            unobs_all[: s_n_all.size] = s_n_all > 1.0e-9
+            u_unobs_all = u_n_all[:, unobs_all]
+            u_obs_all = u_n_all[:, ~unobs_all]
+            j_crlbs: list[float] = []
+            j_vecs: list[np.ndarray] = []
+            j_cross: list[float] = []
+            c_cl_obs = (
+                (pos_vecs[:d_inter, :] * pos_inv) @ pos_vecs[sl_all, :].T
+                if (d_inter > 0 and math.isfinite(common_crlb))
+                else None
+            )
+            if u_obs_all.shape[1] > 0:
+                c_blk_all = (pos_vecs[sl_all, :] * pos_inv) @ pos_vecs[sl_all, :].T
+                c_obs_all = u_obs_all.T @ c_blk_all @ u_obs_all
+                c_obs_all = 0.5 * (c_obs_all + c_obs_all.T)
+                lam_oa, vec_oa = np.linalg.eigh(c_obs_all)
+                lam_oa = np.maximum(lam_oa, 0.0)
+                for lv, col_i in zip(lam_oa, range(vec_oa.shape[1]), strict=True):
+                    w_col = u_obs_all @ vec_oa[:, col_i]
+                    j_crlbs.append(math.sqrt(float(lv)))
+                    j_vecs.append(w_col)
+                    j_cross.append(
+                        float((v_inter @ c_cl_obs) @ w_col)
+                        if c_cl_obs is not None
+                        else 0.0
+                    )
+            for col_i in range(u_unobs_all.shape[1]):
+                j_crlbs.append(math.inf)
+                j_vecs.append(u_unobs_all[:, col_i])
+                j_cross.append(0.0)
+            j_mat = np.column_stack(j_vecs)
+            joint_eig_crlbs = np.asarray(j_crlbs, dtype=np.float64)
+            joint_eig_bases = np.einsum("apk,kl->apl", q_local, j_mat)
+            common_local_cross = np.asarray(j_cross, dtype=np.float64)
+
+    if d_intra > 0:
+        for arm_i in range(n_arms):
+            sl_a = slice(d_inter + arm_i * d_intra, d_inter + (arm_i + 1) * d_intra)
+            if max_ev <= 0.0:
+                arm_eig_crlbs.append(np.full(d_intra, math.inf, dtype=np.float64))
+                arm_eig_bases.append(q_intra.copy())
+                all_intra_vars.append(math.inf)
+                continue
+            if null_vecs.shape[1] == 0:
+                c_intra = (pos_vecs[sl_a, :] * pos_inv) @ pos_vecs[sl_a, :].T
+                c_intra = 0.5 * (c_intra + c_intra.T)
+                lam_c, vec_c = np.linalg.eigh(c_intra)
+                lam_c = np.maximum(lam_c, 0.0)
+                arm_eig_crlbs.append(np.sqrt(lam_c))
+                arm_eig_bases.append(q_intra @ vec_c)
+                all_intra_vars.extend(float(v) for v in lam_c)
+            else:
+                n_a = null_vecs[sl_a, :]
+                u_n, s_n, _ = np.linalg.svd(n_a, full_matrices=True)
+                unobs = np.zeros(d_intra, dtype=bool)
+                unobs[: s_n.size] = s_n > 1.0e-9
+                u_unobs = u_n[:, unobs]
+                u_obs = u_n[:, ~unobs]
+                crlb_list: list[float] = []
+                basis_list: list[np.ndarray] = []
+                if u_obs.shape[1] > 0:
+                    c_block = (pos_vecs[sl_a, :] * pos_inv) @ pos_vecs[sl_a, :].T
+                    c_obs = u_obs.T @ c_block @ u_obs
+                    c_obs = 0.5 * (c_obs + c_obs.T)
+                    lam_obs, vec_obs = np.linalg.eigh(c_obs)
+                    lam_obs = np.maximum(lam_obs, 0.0)
+                    for lv, col_i in zip(lam_obs, range(vec_obs.shape[1]), strict=True):
+                        crlb_list.append(math.sqrt(float(lv)))
+                        basis_list.append(q_intra @ (u_obs @ vec_obs[:, col_i]))
+                        all_intra_vars.append(float(lv))
+                for col_i in range(u_unobs.shape[1]):
+                    crlb_list.append(math.inf)
+                    basis_list.append(q_intra @ u_unobs[:, col_i])
+                    all_intra_vars.append(math.inf)
+                arm_eig_crlbs.append(np.asarray(crlb_list, dtype=np.float64))
+                arm_eig_bases.append(np.column_stack(basis_list))
+        if all(math.isfinite(v) for v in all_intra_vars):
+            intra_rms = math.sqrt(float(np.mean(all_intra_vars)))
+        else:
+            intra_rms = math.inf
+    else:
+        intra_rms = common_crlb
+
+    if n_ap == 1:
+        common_crlb = intra_rms
+
+    return _ChipFisherResult(
+        common_crlb_m_sqrt_s=float(common_crlb),
+        intra_rms_crlb_m_sqrt_s=float(intra_rms),
+        arm_intra_eigen_crlbs_m_sqrt_s=tuple(arm_eig_crlbs),
+        arm_intra_eigen_bases=tuple(arm_eig_bases),
+        joint_intra_eigen_crlbs_m_sqrt_s=joint_eig_crlbs,
+        joint_intra_eigen_bases=joint_eig_bases,
+        common_local_crlb_cross_m2_s=common_local_cross,
     )
 
 

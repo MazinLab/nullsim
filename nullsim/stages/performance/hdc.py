@@ -271,19 +271,63 @@ class HdcPerformanceStage(BaseStage):
         integration_time_s = basis.integration_time_s
         target_snr = basis.target_snr
         eps_systematic = float(performance["eps_systematic_used"])
-        servo_bw_hz = float(performance["servo_bw_hz"])
+        raw_servo_bw_hz = float(performance["servo_bw_hz"])
+        raw_fast_bw = performance.get("systematic_fast_bandwidth_hz")
+        fast_bw_hz = (
+            float(raw_fast_bw)
+            if raw_fast_bw is not None and math.isfinite(float(raw_fast_bw))
+            else None
+        )
+        raw_static_frac = min(
+            max(
+                float(performance.get("systematic_static_variance_fraction", 0.0) or 0.0),
+                0.0,
+            ),
+            1.0,
+        )
+        static_var_frac = raw_static_frac
+        fluct_rms_p = performance.get("null_fluctuation_rms")
+        leak_p = float(performance.get("leakage_rate_hz", 0.0) or 0.0)
+        star_p = float(performance.get("stellar_rate_hz_total", 0.0) or 0.0)
+        det_frac_p = float(performance.get("dark_detected_fraction", 1.0) or 1.0)
+        nsc_p = max(float(performance.get("nsc_systematic_reduction", 1.0) or 1.0), 1.0e-12)
+        if (
+            raw_static_frac > 0.0
+            and eps_systematic > 0.0
+            and fluct_rms_p is not None
+            and math.isfinite(float(fluct_rms_p))
+            and float(fluct_rms_p) >= 0.0
+            and leak_p > 0.0
+            and star_p > 0.0
+        ):
+            eps_instab_p = float(fluct_rms_p) * star_p * det_frac_p / (nsc_p * leak_p)
+            static_var_frac = raw_static_frac * min(
+                1.0, (eps_instab_p / eps_systematic) ** 2
+            )
         # The slow drift is a fraction of each anchor's leak, inherited from
         # performance.standard like eps. Older payloads carry no drift.
         drift_fraction = float(performance.get("leakage_drift_fraction", 0.0))
         drift_tau_s = float(
             performance.get("leakage_drift_correlation_time_s", math.inf)
         )
-        with_fringe_tracking, systematic_branch_source = _resolve_fringe_tracking(
+        base_with_fringe_tracking, systematic_branch_source = _resolve_fringe_tracking(
             performance,
             eps_systematic=eps_systematic,
             leakage_rate_hz=float(performance["leakage_rate_hz"]),
             integration_time_s=integration_time_s,
         )
+        from nullsim.physics.systematic_bandwidth import (
+            equivalent_bandwidth_at_exposure_hz,
+        )
+
+        servo_bw_hz = equivalent_bandwidth_at_exposure_hz(
+            servo_bw_hz=raw_servo_bw_hz,
+            static_variance_fraction=static_var_frac,
+            fast_bandwidth_hz=fast_bw_hz,
+            integration_time_s=integration_time_s,
+            with_fringe_tracking=base_with_fringe_tracking,
+        )
+        with_fringe_tracking = bool(base_with_fringe_tracking and servo_bw_hz > 0.0)
 
         stellar_rate_hz_total, stellar_rate_source = _resolve_stellar_rate_hz_total(
             performance, performance_name
@@ -380,11 +424,59 @@ class HdcPerformanceStage(BaseStage):
         )
         n_channels = reference_channels.n_channels
 
-        leak_per_anchor = _leak_rate_hz_per_anchor(
-            performance, separations_mas, float(params.awg_throughput)
+        leak_per_anchor_raw = _leak_rate_hz_per_anchor(
+            performance, separations_mas, 1.0
         )
+        leak_per_anchor = leak_per_anchor_raw * float(params.awg_throughput)
         eps_per_anchor = _eps_systematic_per_anchor(
             performance, separations_mas, eps_systematic
+        )
+        static_frac_published = _performance_curve_on_anchors(
+            performance, "contrast_curve_static_variance_fraction", separations_mas
+        )
+        if static_frac_published is not None:
+            static_frac_per_anchor = np.clip(static_frac_published, 0.0, 1.0)
+        elif raw_static_frac <= 0.0:
+            static_frac_per_anchor = np.zeros(separations_mas.size, dtype=np.float64)
+        else:
+            has_fluct_rate = (
+                fluct_rms_p is not None
+                and math.isfinite(float(fluct_rms_p))
+                and float(fluct_rms_p) >= 0.0
+                and star_p > 0.0
+            )
+            fluct_rate_p = (
+                float(fluct_rms_p) * star_p * det_frac_p / nsc_p
+                if has_fluct_rate
+                else None
+            )
+            rel_instab_p = float(performance.get("null_instability", 0.0) or 0.0) / nsc_p
+            static_frac_per_anchor = np.zeros(separations_mas.size, dtype=np.float64)
+            for idx_a in range(separations_mas.size):
+                eps_a = float(eps_per_anchor[idx_a])
+                leak_a = float(leak_per_anchor_raw[idx_a])
+                if eps_a <= 0.0:
+                    continue
+                eps_instab_a = (
+                    fluct_rate_p / leak_a
+                    if (fluct_rate_p is not None and leak_a > 0.0)
+                    else rel_instab_p
+                )
+                static_frac_per_anchor[idx_a] = raw_static_frac * min(
+                    1.0, (eps_instab_a / eps_a) ** 2
+                )
+        servo_bw_per_anchor = np.asarray(
+            [
+                equivalent_bandwidth_at_exposure_hz(
+                    servo_bw_hz=raw_servo_bw_hz,
+                    static_variance_fraction=float(static_frac_per_anchor[idx_a]),
+                    fast_bandwidth_hz=fast_bw_hz,
+                    integration_time_s=integration_time_s,
+                    with_fringe_tracking=base_with_fringe_tracking,
+                )
+                for idx_a in range(separations_mas.size)
+            ],
+            dtype=np.float64,
         )
         sky_per_anchor = _sky_rate_hz_per_anchor(
             performance,
@@ -454,9 +546,14 @@ class HdcPerformanceStage(BaseStage):
             # The whole solve-and-refine sits inside the catch: the refinement
             # calls matched_filter_ccf, which validates its own inputs and can
             # raise ValueError too, and one bad anchor must not abort the curve.
+            anchor_bw_hz = float(servo_bw_per_anchor[index])
             anchor_kwargs = {
                 **solver_kwargs,
                 "eps_systematic": float(eps_per_anchor[index]),
+                "servo_bw_hz": anchor_bw_hz,
+                "with_fringe_tracking": bool(
+                    base_with_fringe_tracking and anchor_bw_hz > 0.0
+                ),
             }
             try:
                 solution = ccf_contrast_at_target_snr(
@@ -587,6 +684,16 @@ class HdcPerformanceStage(BaseStage):
                 np.float64, copy=True
             ),
             "servo_bw_hz_used": servo_bw_hz,
+            "servo_bw_hz_per_anchor": servo_bw_per_anchor.astype(
+                np.float64, copy=True
+            ),
+            "systematic_fast_bandwidth_hz": (
+                None if fast_bw_hz is None else float(fast_bw_hz)
+            ),
+            "systematic_static_variance_fraction": float(static_var_frac),
+            "systematic_static_variance_fraction_per_anchor": (
+                static_frac_per_anchor.astype(np.float64, copy=True)
+            ),
             "leakage_drift_fraction": drift_fraction,
             "leakage_drift_correlation_time_s": drift_tau_s,
             "with_fringe_tracking_used": bool(with_fringe_tracking),

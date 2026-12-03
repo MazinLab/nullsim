@@ -232,19 +232,20 @@ class GeometricDelayLines(BaseStage):
             if state.field.amplitudes is not None
             else None
         )
+        from nullsim.stages._mode_splitter import aperture_indices_for_chip_modes
+
         n_modes = field_array.shape[0] if field_array is not None else 0
-        # KILO_PARITY_PLAN §4.2: when n_modes is a multiple of n_apertures
-        # (the sub-aperture broadcast case — e.g. KILO Keck 2 telescopes ×
-        # 12 sub-apertures = 24 modes) each sub-aperture inherits its
-        # parent aperture's delay-line transmission. The pre-Phase-4.2
-        # fallback mean-smeared into a scalar throughput, dropping the
-        # per-arm chromatic loss imbalance the chip's unitary depends on.
-        can_apply_per_mode = (
-            field_array is not None
-            and field_array.ndim == 3
-            and n_modes >= n_apertures
-            and n_modes % n_apertures == 0
+        # KILO_PARITY_PLAN §4.2: map every field mode to its parent physical
+        # aperture (honoring asymmetric injection.mode_splitter fanout when
+        # present, and falling back to uniform contiguous repetition when no
+        # splitter ran) so each mode inherits its parent aperture's delay-line
+        # transmission and chromatic phase.
+        ap_indices = (
+            aperture_indices_for_chip_modes(state, n_modes, n_apertures)
+            if field_array is not None and field_array.ndim == 3
+            else None
         )
+        can_apply_per_mode = ap_indices is not None
         if params.chromatic_control != "none" and field_array is None:
             raise ValueError(
                 "delay_lines.geometric chromatic_control requires field amplitudes "
@@ -267,15 +268,10 @@ class GeometricDelayLines(BaseStage):
             medium=delay_medium,
             chromatic_control=params.chromatic_control,
         )
-        if can_apply_per_mode:
-            modes_per_aperture = n_modes // n_apertures
+        if can_apply_per_mode and ap_indices is not None:
             amp_scale = np.sqrt(per_aperture_transmission)
-            per_mode_scale = np.repeat(amp_scale, modes_per_aperture)
-            per_mode_phase = np.repeat(
-                chromatic_phase_rad,
-                modes_per_aperture,
-                axis=0,
-            )
+            per_mode_scale = amp_scale[ap_indices]
+            per_mode_phase = chromatic_phase_rad[ap_indices, :]
             new_amplitudes = (
                 field_array * per_mode_scale[:, np.newaxis, np.newaxis]
                 * np.exp(1j * per_mode_phase[:, :, np.newaxis])

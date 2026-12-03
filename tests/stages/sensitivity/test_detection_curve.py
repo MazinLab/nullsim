@@ -3069,3 +3069,351 @@ def test_fringe_observability_covariance_has_no_ft_fiber_leg(tmp_path: Path) -> 
     diagnostics = payload["effective_systematic_bandwidth_diagnostics"]
     assert "fiber_leakage_variance" not in diagnostics
     assert diagnostics["fiber_leg_model"].startswith("none")
+
+
+def test_chip_fiber_bandwidth_doubles_for_pure_quadratic_exact_null() -> None:
+    """At an exact dark port (d0 == 0, no bias), single-mode Gaussian OU
+    leakage ~ x^2 decorrelates at 2 * f_k (#6)."""
+
+    from nullsim.physics.realized_null import RealizedNullResult
+    from nullsim.stages.sensitivity.detection_curve import (
+        _fiber_effective_bandwidths_from_chip,
+    )
+
+    u = np.array([[1.0, 1.0], [1.0, -1.0]], dtype=np.complex128) / math.sqrt(2.0)
+    u_stacks = u[np.newaxis, :, :, np.newaxis]
+    f_mode = 7.5
+    state = replace(
+        SimulationState.empty(),
+        results=Results(
+            components={
+                "fringe_tracking.closed_loop": {
+                    "arm_local_fiber_eigenmodes_per_arm": [
+                        {
+                            "variances_m2": np.array([(20.0e-9) ** 2]),
+                            "bandwidths_hz": np.array([f_mode]),
+                            "basis": np.array([[1.0], [-1.0]]) / math.sqrt(2.0),
+                        }
+                    ]
+                }
+            }
+        ),
+    )
+    dummy_mc = RealizedNullResult(
+        mean_null_depth=0.0,
+        median_null_depth=0.0,
+        std_null_depth=0.0,
+        ideal_null_depth=0.0,
+        mean_null_depth_kilo=0.0,
+        ideal_null_depth_kilo=0.0,
+        null_fluctuation_rms=0.0,
+        null_instability=0.0,
+        n_samples=0,
+        n_azimuths=1,
+        n_realizations_per_azimuth=0,
+    )
+    f_eff, f_cross = _fiber_effective_bandwidths_from_chip(
+        state=state,
+        unitary_stacks=u_stacks,
+        unitary_arm_weights=np.array([1.0]),
+        stellar_fields_per_arm=[np.array([1.0, 1.0], dtype=np.complex128)],
+        dark_indices=np.array([1], dtype=np.intp),
+        wavelengths_m=np.array([1.25e-6]),
+        wavelength_weights=np.array([1.0]),
+        mode_group_indices=None,
+        bias_leakage_per_arm=[0.0],
+        mc_per_arm=[dummy_mc],
+    )
+    assert f_eff == pytest.approx(2.0 * f_mode, rel=1.0e-12)
+    assert f_cross == pytest.approx(f_mode, rel=1.0e-12)
+    # Phase-invariant identity output has zero quadratic/linear leakage variance (#44).
+    u_id = np.eye(2, dtype=np.complex128)[np.newaxis, :, :, np.newaxis]
+    f_eff_id, f_cross_id = _fiber_effective_bandwidths_from_chip(
+        state=state,
+        unitary_stacks=u_id,
+        unitary_arm_weights=np.array([1.0]),
+        stellar_fields_per_arm=[np.array([1.0, 1.0], dtype=np.complex128)],
+        dark_indices=np.array([0], dtype=np.intp),
+        wavelengths_m=np.array([1.25e-6]),
+        wavelength_weights=np.array([1.0]),
+        mode_group_indices=None,
+        bias_leakage_per_arm=[0.0],
+        mc_per_arm=[dummy_mc],
+    )
+    assert f_eff_id is None
+    assert f_cross_id is None
+
+
+def test_2d_pointing_jitter_matches_between_known_pa_and_pa_averaged_at_origin() -> None:
+    """At sep = 0 with 2-D isotropic pointing jitter, known_pa0 and pa_averaged
+    matched-filter templates draw from the same 2-D Gaussian and agree (#20)."""
+
+    from nullsim.physics.realized_null import RealizedNullResult
+    from nullsim.stages.sensitivity.detection_curve import _matched_filter_diagnostics
+
+    v_b = np.array([1.0, 1.0, 1.0]) / math.sqrt(3.0)
+    v_d1 = np.array([1.0, -1.0, 0.0]) / math.sqrt(2.0)
+    v_d2 = np.array([1.0, 1.0, -2.0]) / math.sqrt(6.0)
+    u = np.vstack([v_b, v_d1, v_d2]).astype(np.complex128)
+    u_stacks = u[np.newaxis, :, :, np.newaxis]
+    angles = np.array([0.0, 2.0 * math.pi / 3.0, 4.0 * math.pi / 3.0])
+    positions = 5.0 * np.column_stack([np.cos(angles), np.sin(angles)])
+    dummy_mc = RealizedNullResult(
+        mean_null_depth=5.0e-4,
+        median_null_depth=5.0e-4,
+        std_null_depth=0.0,
+        ideal_null_depth=0.0,
+        mean_null_depth_kilo=5.0e-4,
+        ideal_null_depth_kilo=0.0,
+        null_fluctuation_rms=0.0,
+        null_instability=0.0,
+        n_samples=1,
+        n_azimuths=1,
+        n_realizations_per_azimuth=1,
+        mean_dark_power_by_port_wl=np.array([[1.0e-2], [1.0e-1]], dtype=np.float64),
+    )
+    diag = _matched_filter_diagnostics(
+        state=SimulationState.empty(),
+        unitary_stacks=u_stacks,
+        unitary_arm_weights=np.array([1.0]),
+        planet_scales_per_arm=[None],
+        piston_covariances_per_arm=[None],
+        pointing_jitter_rms_mas=0.5,
+        positions_m=positions,
+        dark_indices=np.array([1, 2], dtype=np.intp),
+        coupling_per_sub=np.ones(3),
+        sub_areas_m2=np.ones(3),
+        sub_diameters_m=None,
+        subaperture_shape="circle",
+        sector_bisector_angles_rad=None,
+        wavelengths_m=np.array([1.25e-6]),
+        wavelength_weights=np.array([1.0]),
+        mc_per_arm=[dummy_mc],
+        stellar_diameter_rad=0.0,
+        disk_floor=0.0,
+        bias_leakage_per_arm=[0.0],
+        total_stellar_rate_hz=1.0e8,
+        n_pa_samples=36,
+        separations_mas=(0.0,),
+    )
+    pa0_gain = float(diag["matched_filter_gain_known_pa0"][0])
+    pa_avg_gain = float(diag["matched_filter_gain_pa_averaged"][0])
+    assert pa0_gain > 1.05
+    assert pa0_gain == pytest.approx(pa_avg_gain, rel=1.0e-4)
+
+
+def test_chip_fiber_cross_bandwidth_uses_opd_not_doubled_leakage_bw() -> None:
+    """At exact null with equal piston/fiber OPD bandwidth f, fiber leakage
+    averages at 2f and the mixed piston-fiber cross term averages at f+f=2f,
+    not f+2f=3f (#66)."""
+
+    from nullsim.stages.sensitivity.detection_curve import (
+        _fiber_effective_bandwidths_from_chip,
+    )
+
+    f_bw = 2.0
+    u = np.array([[1.0, 1.0], [1.0, -1.0]], dtype=np.complex128) / math.sqrt(2.0)
+    v_diff = np.array([[1.0], [-1.0]], dtype=np.float64) / math.sqrt(2.0)
+    state = replace(
+        SimulationState.empty(),
+        results=SimulationState.empty().results.add_component(
+            "fringe_tracking.closed_loop",
+            {
+                "arm_local_fiber_eigenmodes_per_arm": [
+                    {
+                        "variances_m2": np.array([(50.0e-9) ** 2], dtype=np.float64),
+                        "bandwidths_hz": np.array([f_bw], dtype=np.float64),
+                        "basis": v_diff,
+                    }
+                ]
+            },
+        ),
+    )
+    dummy_mc = RealizedNullResult(
+        mean_null_depth=1.0e-4,
+        median_null_depth=1.0e-4,
+        std_null_depth=0.0,
+        ideal_null_depth=0.0,
+        mean_null_depth_kilo=1.0e-4,
+        ideal_null_depth_kilo=0.0,
+        null_fluctuation_rms=0.0,
+        null_instability=0.0,
+        n_samples=1,
+        n_azimuths=1,
+        n_realizations_per_azimuth=1,
+    )
+    f_leak, f_cross = _fiber_effective_bandwidths_from_chip(
+        state=state,
+        unitary_stacks=u[np.newaxis, :, :, np.newaxis],
+        unitary_arm_weights=np.array([1.0]),
+        stellar_fields_per_arm=[np.ones(2, dtype=np.complex128)],
+        dark_indices=np.array([1], dtype=np.intp),
+        wavelengths_m=np.array([1.25e-6]),
+        wavelength_weights=np.array([1.0]),
+        mode_group_indices=None,
+        bias_leakage_per_arm=[0.0],
+        mc_per_arm=[dummy_mc],
+        f_piston_hz=f_bw,
+        shared_piston_covariance_m2=(50.0e-9) ** 2 * (v_diff @ v_diff.T),
+    )
+    assert f_leak == pytest.approx(2.0 * f_bw, rel=1.0e-12)
+    assert f_cross == pytest.approx(2.0 * f_bw, rel=1.0e-12)
+
+
+def test_matched_filter_residual_max_replace_and_downstream_background() -> None:
+    """Band-level max matches scalar total (#73), replace is continuous when
+    residual equals base (#74), and downstream background recomputation
+    matches upstream background (#75)."""
+
+    from nullsim.stages.sensitivity.detection_curve import (
+        _matched_filter_diagnostics,
+        _recompute_matched_filter_with_background,
+    )
+
+    v_b = np.array([1.0, 1.0, 1.0]) / math.sqrt(3.0)
+    v_d1 = np.array([1.0, -1.0, 0.0]) / math.sqrt(2.0)
+    v_d2 = np.array([1.0, 1.0, -2.0]) / math.sqrt(6.0)
+    u = np.vstack([v_b, v_d1, v_d2]).astype(np.complex128)
+    u_stacks = np.repeat(u[np.newaxis, :, :, np.newaxis], 2, axis=3)
+    angles = np.array([0.0, 2.0 * math.pi / 3.0, 4.0 * math.pi / 3.0])
+    positions = 5.0 * np.column_stack([np.cos(angles), np.sin(angles)])
+    # Unequal dark ports, bin 0 = 2e-4 total, bin 1 = 0 total -> band avg = 1e-4.
+    mc_pw = np.array([[0.2e-4, 0.0], [1.8e-4, 0.0]], dtype=np.float64)
+    dummy_mc = RealizedNullResult(
+        mean_null_depth=1.0e-4,
+        median_null_depth=1.0e-4,
+        std_null_depth=0.0,
+        ideal_null_depth=0.0,
+        mean_null_depth_kilo=1.0e-4,
+        ideal_null_depth_kilo=0.0,
+        null_fluctuation_rms=0.0,
+        null_instability=0.0,
+        n_samples=1,
+        n_azimuths=1,
+        n_realizations_per_azimuth=1,
+        mean_dark_power_by_port_wl=mc_pw,
+    )
+    # #73: residual surface (0, 2e-4) has same band sum 1e-4 -> max must leave base unchanged.
+    common_kw = dict(
+        unitary_stacks=u_stacks,
+        unitary_arm_weights=np.array([1.0]),
+        planet_scales_per_arm=[None],
+        piston_covariances_per_arm=[None],
+        positions_m=positions,
+        dark_indices=np.array([1, 2], dtype=np.intp),
+        coupling_per_sub=np.ones(3),
+        sub_areas_m2=np.ones(3),
+        sub_diameters_m=None,
+        subaperture_shape="circle",
+        sector_bisector_angles_rad=None,
+        wavelengths_m=np.array([1.15e-6, 1.35e-6]),
+        wavelength_weights=np.array([0.5, 0.5]),
+        mc_per_arm=[dummy_mc],
+        stellar_diameter_rad=0.0,
+        disk_floor=0.0,
+        bias_leakage_per_arm=[0.0],
+        total_stellar_rate_hz=1.0e8,
+        n_pa_samples=36,
+        separations_mas=(20.0,),
+    )
+    bg_state = replace(
+        SimulationState.empty(),
+        results=SimulationState.empty().results.add_component(
+            "background.space_zodi",
+            {"background_rate_hz_per_dark_port": 5000.0},
+        ),
+    )
+    base_diag = _matched_filter_diagnostics(state=bg_state, **common_kw)
+    max_diag = _matched_filter_diagnostics(
+        state=bg_state,
+        residual_starlight_applied=True,
+        residual_starlight_combine_mode="max",
+        residual_starlight_separations_mas=np.array([20.0]),
+        residual_starlight_surface=np.array([[0.0, 2.0e-4]]),
+        **common_kw,
+    )
+    assert max_diag["matched_filter_gain_known_pa0"] == pytest.approx(
+        base_diag["matched_filter_gain_known_pa0"], rel=1.0e-12
+    )
+
+    # #74: replace with residual == base must be continuous with base * (1 + 1e-6).
+    rep_eq = _matched_filter_diagnostics(
+        state=bg_state,
+        residual_starlight_applied=True,
+        residual_starlight_combine_mode="replace",
+        residual_starlight_separations_mas=np.array([20.0]),
+        residual_starlight_profile=np.array([1.0e-4]),
+        **common_kw,
+    )
+    rep_hi = _matched_filter_diagnostics(
+        state=bg_state,
+        residual_starlight_applied=True,
+        residual_starlight_combine_mode="replace",
+        residual_starlight_separations_mas=np.array([20.0]),
+        residual_starlight_profile=np.array([1.0e-4 * (1.0 + 1.0e-6)]),
+        **common_kw,
+    )
+    assert rep_eq["matched_filter_gain_known_pa0"][0] == pytest.approx(
+        rep_hi["matched_filter_gain_known_pa0"][0], rel=1.0e-5
+    )
+
+    # #75: running without upstream background warns and downstream recompute matches upstream.
+    with pytest.warns(UserWarning, match="no upstream background"):
+        no_bg_diag = _matched_filter_diagnostics(state=SimulationState.empty(), **common_kw)
+    assert no_bg_diag["matched_filter_background_source"] == "none (no upstream background stage)"
+    recomp = _recompute_matched_filter_with_background(
+        bg_state, no_bg_diag["_matched_filter_recompute_inputs"],
+    )
+    assert recomp is not None
+    assert recomp["matched_filter_background_source"] == "background.space_zodi"
+    assert recomp["matched_filter_gain_known_pa0"] == pytest.approx(
+        base_diag["matched_filter_gain_known_pa0"], rel=1.0e-12
+    )
+    assert recomp["matched_filter_rank1dc_gain_known_pa0"] == pytest.approx(
+        base_diag["matched_filter_rank1dc_gain_known_pa0"], rel=1.0e-12
+    )
+
+    # Downstream MKID detector recomputation must match upstream MKID detector
+    # with active energy redistribution, per-port saturation, chromatic weights,
+    # and detector dark counts (#1, #2, #3, #8).
+    mkid_payload = {
+        "resolving_power_ref": 15.0,
+        "lambda_ref_um": 1.25,
+        "port_labels": ("bright_0", "dark_0", "dark_1"),
+        "uncapped_port_rates": np.array([1.0e8, 200.0, 400.0]),
+        "port_rates": np.array([1.0e8, 100.0, 120.0]),
+        "pre_energy_response_port_rate_hz_per_wavelength": np.array(
+            [[3.0e7, 7.0e7], [60.0, 140.0], [120.0, 280.0]]
+        ),
+        "dark_rate_hz_per_port": 20.0,
+    }
+    mkid_state = replace(
+        bg_state,
+        results=bg_state.results.add_component("detector.mkid", mkid_payload),
+    )
+    mkid_up = _matched_filter_diagnostics(
+        state=mkid_state,
+        **(common_kw | {"wavelength_weights": np.array([0.3, 0.7])}),
+    )
+    with pytest.warns(UserWarning, match="without a positive upstream detector"):
+        no_det_diag = _matched_filter_diagnostics(
+            state=SimulationState.empty(),
+            **(common_kw | {"total_stellar_rate_hz": None}),
+        )
+    mkid_recomp = _recompute_matched_filter_with_background(
+        mkid_state,
+        no_det_diag["_matched_filter_recompute_inputs"],
+        total_stellar_rate_hz=1.0e8,
+    )
+    assert mkid_up["matched_filter_mkid_binned"] is True
+    assert mkid_recomp is not None
+    assert mkid_recomp["matched_filter_mkid_binned"] is True
+    assert mkid_recomp["matched_filter_gain_known_pa0"] != pytest.approx(
+        base_diag["matched_filter_gain_known_pa0"], rel=1.0e-3
+    )
+    assert mkid_recomp["matched_filter_gain_known_pa0"] == pytest.approx(
+        mkid_up["matched_filter_gain_known_pa0"], rel=1.0e-12
+    )
+    assert mkid_recomp["matched_filter_rank1dc_gain_known_pa0"] == pytest.approx(
+        mkid_up["matched_filter_rank1dc_gain_known_pa0"], rel=1.0e-12
+    )

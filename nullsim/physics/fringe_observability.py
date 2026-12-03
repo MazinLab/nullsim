@@ -1946,6 +1946,7 @@ def cophasing_handoff_monte_carlo(
     lock_threshold_m: float = 10.0e-9,
     shot_noise: bool = True,
     relative_threshold: float = 1.0e-6,
+    cophasing_counts_by_wavelength_per_arm: NDArray[np.floating] | None = None,
 ) -> CophasingHandoffMonteCarlo:
     """Acquire with a dedicated pairwise cophasing unitary, then hand off.
 
@@ -2020,6 +2021,20 @@ def cophasing_handoff_monte_carlo(
         counts_by_wavelength < 0.0
     ):
         raise ValueError("cophasing_counts_by_wavelength must be non-negative.")
+    counts_per_arm: NDArray[np.float64] | None = None
+    if cophasing_counts_by_wavelength_per_arm is not None:
+        counts_per_arm = np.asarray(
+            cophasing_counts_by_wavelength_per_arm, dtype=np.float64
+        )
+        if counts_per_arm.ndim != 2 or counts_per_arm.shape[1] != wavelengths.size:
+            raise ValueError(
+                "cophasing_counts_by_wavelength_per_arm must have shape "
+                "(n_arms, n_wavelengths)."
+            )
+        if not np.all(np.isfinite(counts_per_arm)) or np.any(counts_per_arm < 0.0):
+            raise ValueError(
+                "cophasing_counts_by_wavelength_per_arm must be non-negative."
+            )
     phase_offsets = (
         np.array([0.0, 0.5 * np.pi, np.pi, 1.5 * np.pi], dtype=np.float64)
         if phase_offsets_rad is None
@@ -2103,6 +2118,13 @@ def cophasing_handoff_monte_carlo(
             wavelength_groups=groups,
             counts_per_wavelength=(
                 counts_by_wavelength
+                * float(tracker_fraction)
+                * float(edge_throughput)
+            ),
+            counts_per_wavelength_per_arm=(
+                None
+                if counts_per_arm is None
+                else counts_per_arm
                 * float(tracker_fraction)
                 * float(edge_throughput)
             ),
@@ -2241,6 +2263,7 @@ def _measure_abcd_pair_edges(
     wavelengths_m: NDArray[np.floating],
     wavelength_groups: tuple[NDArray[np.integer], ...],
     counts_per_wavelength: NDArray[np.floating],
+    counts_per_wavelength_per_arm: NDArray[np.floating] | None = None,
     visibility: float,
     phase_offsets_rad: NDArray[np.floating],
     edge_count_weights: NDArray[np.floating],
@@ -2258,6 +2281,11 @@ def _measure_abcd_pair_edges(
     counts = np.asarray(counts_per_wavelength, dtype=np.float64)
     if counts.shape != wavelengths.shape:
         raise ValueError("counts_per_wavelength must match wavelengths_m.")
+    arm_counts: NDArray[np.float64] | None = (
+        None
+        if counts_per_wavelength_per_arm is None
+        else np.asarray(counts_per_wavelength_per_arm, dtype=np.float64)
+    )
     phase_offsets = np.asarray(phase_offsets_rad, dtype=np.float64)
     edge_weights = np.asarray(edge_count_weights, dtype=np.float64)
     edge_opd = np.zeros(edge_arr.shape[0], dtype=np.float64)
@@ -2272,20 +2300,37 @@ def _measure_abcd_pair_edges(
                 counts[group] * float(edge_weights[edge_i])
             )
             phase = _TWO_PI * opd / wavelengths[group]
-            means = np.sum(
-                0.25
-                * edge_counts_by_wave[:, np.newaxis]
-                * (
-                    1.0
-                    + float(visibility)
-                    * np.cos(phase[:, np.newaxis] + phase_offsets[np.newaxis, :])
-                ),
-                axis=0,
+            fringe_factor = 0.25 * (
+                1.0
+                + float(visibility)
+                * np.cos(phase[:, np.newaxis] + phase_offsets[np.newaxis, :])
             )
-            means = np.maximum(means, 0.0) + float(dark_counts_per_output)
-            if count_cap_per_output is not None:
-                means = np.minimum(means, float(count_cap_per_output))
-            observed = rng.poisson(means) if shot_noise else means
+            if arm_counts is not None and arm_counts.shape[0] > 1:
+                n_arms = int(arm_counts.shape[0])
+                # Each PBS arm has its own physical ABCD detectors, so every
+                # arm contributes the full per-channel dark_counts_per_output.
+                dark_per_arm = float(dark_counts_per_output)
+                observed = np.zeros(4, dtype=np.float64)
+                for arm_i in range(n_arms):
+                    arm_edge_counts = arm_counts[arm_i, group] * float(
+                        edge_weights[edge_i]
+                    )
+                    means_arm = np.sum(
+                        arm_edge_counts[:, np.newaxis] * fringe_factor, axis=0
+                    )
+                    means_arm = np.maximum(means_arm, 0.0) + dark_per_arm
+                    if count_cap_per_output is not None:
+                        means_arm = np.minimum(means_arm, float(count_cap_per_output))
+                    observed += rng.poisson(means_arm) if shot_noise else means_arm
+            else:
+                means = np.sum(
+                    edge_counts_by_wave[:, np.newaxis] * fringe_factor,
+                    axis=0,
+                )
+                means = np.maximum(means, 0.0) + float(dark_counts_per_output)
+                if count_cap_per_output is not None:
+                    means = np.minimum(means, float(count_cap_per_output))
+                observed = rng.poisson(means) if shot_noise else means
             x_quad = float(observed[0] - observed[2])
             y_quad = float(observed[3] - observed[1])
             effective_wavelength = _effective_group_wavelength(

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import shutil
 import tempfile
 from collections.abc import Callable, Iterable, Mapping
@@ -25,6 +26,7 @@ from nullsim.outputs import RunCollection, RunRecord
 from nullsim.pipeline import registry
 
 LOGGER = logging.getLogger(__name__)
+_FOUR_HOURS_S = 4.0 * 3600.0
 
 
 @dataclass(frozen=True)
@@ -1187,11 +1189,20 @@ def _write_exoplanet_survey(
 ) -> tuple[Path, ...]:
     import csv
 
-    from nullsim.outputs.plots.detection_space import _BUNDLED_PLANET_CATALOG
+    from nullsim.outputs.plots.detection_space import (
+        _BUNDLED_PLANET_CATALOG,
+        _catalog_config,
+    )
 
     rows = _survey_rows(collection)
+    catalog_cfg = _catalog_config(collection)
+    catalog_path = (
+        catalog_cfg.snapshot_path
+        if catalog_cfg is not None
+        else _BUNDLED_PLANET_CATALOG
+    )
     archive_path = paper_dir / "nasa_exoplanet_archive.csv"
-    shutil.copy2(_BUNDLED_PLANET_CATALOG, archive_path)
+    shutil.copy2(catalog_path, archive_path)
 
     csv_path = paper_dir / "exoplanet_table.csv"
     fieldnames = _exoplanet_table_columns()
@@ -1201,14 +1212,21 @@ def _write_exoplanet_survey(
         for row in rows:
             writer.writerow({name: row.get(name, "") for name in fieldnames})
 
+    catalog_label = (
+        f"configured NASA archive snapshot ({catalog_path.name})"
+        if catalog_cfg is not None
+        else "bundled NASA archive"
+    )
     results = {
         "config": _survey_config_summary(collection),
         "all_rows": rows,
         "top_by_category": _top_rows_by_category(rows, n=10),
         "top_by_category_char": _top_rows_by_char_snr(rows, n=10),
         "source_model": (
-            "nullsim paper survey: bundled NASA archive filtered like detection_space; "
-            "SNR is scaled from the active run's 5-sigma contrast curves."
+            f"nullsim paper survey: {catalog_label} filtered like detection_space; "
+            "detection SNR is computed directly from each cell's detected photon, "
+            "background, and systematic rates (falling back to target-SNR "
+            "contrast-curve scaling when rate budgets are unavailable)."
         ),
     }
     json_path = paper_dir / "exoplanet_table_results.json"
@@ -1250,13 +1268,32 @@ def _write_pdi_products(
     # exports still retain every planet.
     pdi_rows.sort(key=_pdi_displayed_snr, reverse=True)
 
+    record_hwp_rates = {
+        float(_pdi_hwp_rotation_rate_hz(rec)) for rec in collection.records
+    }
+    row_hwp_rates = {
+        float(row["pdi_hwp_rotation_rate_hz"])
+        for row in pdi_rows
+        if row.get("pdi_hwp_rotation_rate_hz") is not None
+        and np.isfinite(float(row["pdi_hwp_rotation_rate_hz"]))
+    }
+    all_hwp_rates = sorted(record_hwp_rates | row_hwp_rates)
+    if len(all_hwp_rates) == 1:
+        pdi_hwp_rate_hz: float | None = all_hwp_rates[0]
+    elif len(all_hwp_rates) > 1:
+        pdi_hwp_rate_hz = None
+    else:
+        pdi_hwp_rate_hz = float(_pdi_hwp_rotation_rate_hz(collection))
+    pdi_config: dict[str, Any] = {
+        "integration_time_s": _integration_time_s(collection),
+        "dual_pol_throughput_vs_scalar": _scalar_to_dual_pol_rate_scale(collection),
+        "hwp_rotation_rate_hz": pdi_hwp_rate_hz,
+        "pol_model_crossover_rearth": _POL_MODEL_CROSSOVER_REARTH,
+    }
+    if len(all_hwp_rates) > 1:
+        pdi_config["hwp_rotation_rates_hz"] = all_hwp_rates
     json_payload = {
-        "config": {
-            "integration_time_s": _integration_time_s(collection),
-            "dual_pol_throughput_vs_scalar": _scalar_to_dual_pol_rate_scale(collection),
-            "hwp_rotation_rate_hz": _PDI_HWP_ROTATION_RATE_HZ,
-            "pol_model_crossover_rearth": _POL_MODEL_CROSSOVER_REARTH,
-        },
+        "config": pdi_config,
         "all_rows": pdi_rows,
         "top_rows": pdi_rows[:10],
     }
@@ -1299,7 +1336,6 @@ def _write_pdi_sensitivity_curves(
 
     targets = _named_or_top_rows(rows, ("tau Boo b", "tau Cet h"), n=2)
     times_s = np.array([60.0, 600.0, 3600.0, 3.6e4, 3.6e5, 3.6e6])
-    n_dark = _n_dark_ports_per_arm(collection)
     rate_scale = _scalar_to_dual_pol_rate_scale(collection)
     with publication_style():
         fig, axes = plt.subplots(
@@ -1317,45 +1353,123 @@ def _write_pdi_sensitivity_curves(
             )
             axes[0].set_axis_off()
         for ax, row in zip(axes, targets, strict=False):
+            row_record = _record_for_pdi_row(collection, row)
+            n_dark = _pdi_n_dark_ports_for_row(row, row_record)
+            recover_both_qu = (
+                _coerce_bool(row["pdi_recover_both_qu"])
+                if "pdi_recover_both_qu" in row
+                else _pdi_recover_both_qu(row_record)
+            )
+            row_sens = _find_component(row_record, "sensitivity.detection_curve")
+            row_perf = _find_component(row_record, "performance.standard")
+            row_sep = _float_value(row, "ang_sep_mas")
+            row_planet_rate = float(row.get("planet_signal_rate_dark") or 0.0)
+            row_leak_rate = float(row.get("leakage_rate_dark") or 0.0)
+            row_sep_valid = (
+                _coerce_bool(row["separation_valid"])
+                if "separation_valid" in row
+                else float(row.get("snr_det_4h") or 0.0) > 0.0
+            )
+            row_det_valid = row_sep_valid and float(row.get("snr_det_4h") or 0.0) > 0.0
+            saved_hwp_rate = _row_pdi_hwp_rotation_rate_hz(row)
+            row_hwp_rate_hz = (
+                saved_hwp_rate
+                if saved_hwp_rate is not None
+                else _pdi_hwp_rotation_rate_hz(row_record)
+            )
+            row_hwp_period_s = 1.0 / row_hwp_rate_hz if row_hwp_rate_hz > 0.0 else 0.0
+            row_pdi_budget = _pdi_imperfection_budget_for_row(row, row_record)
+            has_direct_scalar = (
+                row_det_valid
+                and row_perf is not None
+                and row_perf.get("n_dark_ports") is not None
+                and row_perf.get("eps_systematic_used") is not None
+                and row_perf.get("servo_bw_hz") is not None
+                and row_sep is not None
+                and (row_planet_rate > 0.0 or row_leak_rate > 0.0)
+            )
             scalar = []
             ideal = []
             continuous = []
             stepped = []
+            row_host_jmag = _float_value(row, "host_jmag")
+            row_record_jmag = _record_jmag(row_record)
+            row_jmag_scale = (
+                10.0 ** (-0.4 * (row_host_jmag - row_record_jmag))
+                if row_record_jmag is not None and row_host_jmag is not None
+                else 1.0
+            )
+            row_stellar_rate = _float_value(row, "photon_rate_at_chip")
+            if row_stellar_rate is None or not (
+                np.isfinite(row_stellar_rate) and row_stellar_rate > 0.0
+            ):
+                row_stellar_rate = _stellar_rate_hz(row_record) * row_jmag_scale
             for t in times_s:
-                scalar.append(_scale_snr_time(float(row["snr_det_4h"]), t, collection))
-                ideal.append(
-                    _pdi_snr(
-                        row,
-                        t,
-                        modulation_period_s=0.0,
-                        n_dark_ports=n_dark,
-                        rate_scale=rate_scale,
-                        ideal=True,
+                if not row_det_valid:
+                    scalar.append(0.0)
+                elif has_direct_scalar:
+                    scalar.append(
+                        _detection_snr_for_planet(
+                            record=row_record,
+                            sensitivity=row_sens,
+                            reflected_contrast=1.0,
+                            separation_mas=float(row_sep),
+                            throughput_dark=1.0,
+                            effective_null=0.0,
+                            stellar_rate_hz=float(row_stellar_rate),
+                            jmag_flux_scale=float(row_jmag_scale),
+                            contrast_limit=None,
+                            planet_rate_detected_hz=row_planet_rate,
+                            leakage_rate_detected_hz=row_leak_rate,
+                            integration_time_s=float(t),
+                        )
                     )
-                )
-                continuous.append(
-                    _pdi_snr(
-                        row,
-                        t,
-                        modulation_period_s=1.0 / _PDI_HWP_ROTATION_RATE_HZ,
-                        n_dark_ports=n_dark,
-                        rate_scale=rate_scale,
+                else:
+                    scalar.append(_scale_snr_time(float(row["snr_det_4h"]), t, collection))
+                if not row_sep_valid:
+                    ideal.append(0.0)
+                    continuous.append(0.0)
+                    stepped.append(0.0)
+                else:
+                    ideal.append(
+                        _pdi_snr(
+                            row,
+                            t,
+                            modulation_period_s=0.0,
+                            n_dark_ports=n_dark,
+                            rate_scale=rate_scale,
+                            ideal=True,
+                            recover_both_qu=recover_both_qu,
+                        )
                     )
-                )
-                stepped.append(
-                    _pdi_snr(
-                        row,
-                        t,
-                        modulation_period_s=60.0,
-                        n_dark_ports=n_dark,
-                        rate_scale=rate_scale,
+                    continuous.append(
+                        _pdi_snr(
+                            row,
+                            t,
+                            modulation_period_s=row_hwp_period_s,
+                            n_dark_ports=n_dark,
+                            rate_scale=rate_scale,
+                            recover_both_qu=recover_both_qu,
+                            imperfection_budget=row_pdi_budget,
+                        )
                     )
-                )
+                    stepped.append(
+                        _pdi_snr(
+                            row,
+                            t,
+                            modulation_period_s=60.0,
+                            n_dark_ports=n_dark,
+                            rate_scale=rate_scale,
+                            recover_both_qu=recover_both_qu,
+                            imperfection_budget=row_pdi_budget,
+                        )
+                    )
             t_hr = times_s / 3600.0
             ax.plot(t_hr, scalar, "o-", color="0.35", label="scalar detection")
             ax.plot(t_hr, ideal, "s--", color="#88aa55", label="PDI ideal")
             ax.plot(t_hr, stepped, "v-", color="#cc5544", label="PDI stepped")
-            ax.plot(t_hr, continuous, "^-", color="#3377aa", label="PDI continuous")
+            cont_label = "PDI continuous" if row_hwp_period_s > 0.0 else "PDI unmodulated"
+            ax.plot(t_hr, continuous, "^-", color="#3377aa", label=cont_label)
             ax.axhline(5.0, color="black", linestyle=":", alpha=0.5)
             ax.set_xscale("log")
             ax.set_yscale("log")
@@ -1389,7 +1503,6 @@ def _write_hwp_rate_sweep(
     targets = _named_or_top_rows(rows, ("tau Boo b", "tau Cet h"), n=2)
     rates_hz = np.logspace(0.0, 4.0, 41)
     tint = _integration_time_s(collection)
-    n_dark = _n_dark_ports_per_arm(collection)
     rate_scale = _scalar_to_dual_pol_rate_scale(collection)
     with publication_style():
         fig, ax = plt.subplots(figsize=(7.5, 4.6))
@@ -1403,27 +1516,49 @@ def _write_hwp_rate_sweep(
                 transform=ax.transAxes,
             )
         for row, color in zip(targets, ("#cc5544", "#3377aa"), strict=False):
-            snrs = [
-                _pdi_snr(
-                    row,
-                    tint,
-                    modulation_period_s=1.0 / float(rate),
-                    n_dark_ports=n_dark,
-                    rate_scale=rate_scale,
-                )
-                for rate in rates_hz
-            ]
-            ax.semilogx(
-                rates_hz, snrs, "-", color=color, linewidth=2, label=row["name"]
+            row_record = _record_for_pdi_row(collection, row)
+            n_dark = _pdi_n_dark_ports_for_row(row, row_record)
+            row_pdi_budget = _pdi_imperfection_budget_for_row(row, row_record)
+            recover_both_qu = (
+                _coerce_bool(row["pdi_recover_both_qu"])
+                if "pdi_recover_both_qu" in row
+                else _pdi_recover_both_qu(row_record)
             )
-            ax.axhline(
-                _pdi_snr(
+            row_sep_valid = (
+                _coerce_bool(row["separation_valid"])
+                if "separation_valid" in row
+                else float(row.get("snr_det_4h") or 0.0) > 0.0
+            )
+            if not row_sep_valid:
+                snrs = [0.0 for _ in rates_hz]
+                stepped_snr = 0.0
+            else:
+                snrs = [
+                    _pdi_snr(
+                        row,
+                        tint,
+                        modulation_period_s=1.0 / float(rate),
+                        n_dark_ports=n_dark,
+                        rate_scale=rate_scale,
+                        recover_both_qu=recover_both_qu,
+                        imperfection_budget=row_pdi_budget,
+                    )
+                    for rate in rates_hz
+                ]
+                stepped_snr = _pdi_snr(
                     row,
                     tint,
                     modulation_period_s=60.0,
                     n_dark_ports=n_dark,
                     rate_scale=rate_scale,
-                ),
+                    recover_both_qu=recover_both_qu,
+                    imperfection_budget=row_pdi_budget,
+                )
+            ax.semilogx(
+                rates_hz, snrs, "-", color=color, linewidth=2, label=row["name"]
+            )
+            ax.axhline(
+                stepped_snr,
                 linestyle="--",
                 alpha=0.6,
                 color=color,
@@ -1434,7 +1569,8 @@ def _write_hwp_rate_sweep(
         ax.set_ylabel("PDI SNR")
         ax.set_title("PDI SNR vs HWP modulation rate")
         ax.grid(alpha=0.3, which="both")
-        ax.legend(loc="lower right", fontsize=8)
+        if rows:
+            ax.legend(loc="lower right", fontsize=8)
         fig.tight_layout()
         path = paper_dir / "hwp_rate_sweep.pdf"
         fig.savefig(path)
@@ -1504,10 +1640,27 @@ def _write_pdi_planet_table_scatter(
         ax.axhline(5.0, color="green", linestyle=":", alpha=0.5)
         ax.axvline(5.0, color="green", linestyle=":", alpha=0.5)
         ax.set_xlabel("Scalar detection SNR")
-        ax.set_ylabel("Continuous-mode PDI SNR")
+        if rows:
+            hwp_rates = [
+                float(row.get("pdi_hwp_rotation_rate_hz", 1.0)) for row in rows
+            ]
+            if all(r > 0.0 for r in hwp_rates):
+                pdi_ylabel = "Continuous-mode PDI SNR"
+            elif all(r <= 0.0 for r in hwp_rates):
+                pdi_ylabel = "Unmodulated PDI SNR"
+            else:
+                pdi_ylabel = "PDI SNR"
+        else:
+            pdi_ylabel = (
+                "Continuous-mode PDI SNR"
+                if _pdi_hwp_rotation_rate_hz(_collection) > 0.0
+                else "Unmodulated PDI SNR"
+            )
+        ax.set_ylabel(pdi_ylabel)
         ax.set_title("PDI survey: scalar vs polarized detection")
         ax.grid(alpha=0.3, which="both")
-        ax.legend(loc="lower right", fontsize=8)
+        if rows:
+            ax.legend(loc="lower right", fontsize=8)
         fig.tight_layout()
         path = paper_dir / "pdi_planet_table_scatter.pdf"
         fig.savefig(path)
@@ -1652,29 +1805,58 @@ def _loss_budget_summary(collection: RunCollection) -> dict[str, Any]:
 def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
     import pandas as pd
 
+    from nullsim.catalogs import load_catalog
     from nullsim.outputs.plots._kilo_planet_overlay import (
         GEOMETRIC_ALBEDO_DEFAULT,
-        LAT_KECK_DEG,
+        _resolve_lambertian_phase,
         chen_kipping_2017_radius,
         classify_by_radius,
-        lambertian_orbit_averaged_phase,
         load_planets,
+        planets_from_catalog,
     )
-    from nullsim.outputs.plots.detection_space import _BUNDLED_PLANET_CATALOG
-
-    planets = load_planets(
+    from nullsim.outputs.plots.detection_space import (
         _BUNDLED_PLANET_CATALOG,
-        latitude_deg=LAT_KECK_DEG,
-        min_altitude_deg=45.0,
-        geometric_albedo=GEOMETRIC_ALBEDO_DEFAULT,
-        max_distance_pc=50.0,
+        _catalog_config,
+        _observability_config,
     )
-    source = pd.read_csv(_BUNDLED_PLANET_CATALOG, comment="#")
+
+    obs_cfg = _observability_config(collection)
+    catalog_cfg = _catalog_config(collection)
+    catalog_path = (
+        catalog_cfg.snapshot_path
+        if catalog_cfg is not None
+        else _BUNDLED_PLANET_CATALOG
+    )
+    phase_convention = (
+        catalog_cfg.phase_convention
+        if catalog_cfg is not None
+        else "orbit_averaged"
+    )
+    if catalog_cfg is not None:
+        planets = planets_from_catalog(
+            load_catalog(catalog_cfg),
+            rule_version=catalog_cfg.classification_rule_version,
+            latitude_deg=obs_cfg.latitude_deg,
+            min_altitude_deg=obs_cfg.min_altitude_deg,
+            geometric_albedo=GEOMETRIC_ALBEDO_DEFAULT,
+            max_distance_pc=50.0,
+            phase_convention=phase_convention,
+        )
+    else:
+        planets = load_planets(
+            catalog_path,
+            latitude_deg=obs_cfg.latitude_deg,
+            min_altitude_deg=obs_cfg.min_altitude_deg,
+            geometric_albedo=GEOMETRIC_ALBEDO_DEFAULT,
+            max_distance_pc=50.0,
+            phase_convention=phase_convention,
+        )
+    source = pd.read_csv(catalog_path, comment="#")
     by_name = {
         str(row.get("pl_name") or "").strip(): row for _, row in source.iterrows()
     }
     rows: list[dict[str, Any]] = []
-    phi = lambertian_orbit_averaged_phase()
+    phi = _resolve_lambertian_phase(phase_convention)
     # Whether this run produces separation-resolved characterization curves at
     # all (some cells may be skipped via skip_jmags); used to suppress the
     # single-scene scalar char SNR fallback on cells whose curve was skipped.
@@ -1689,11 +1871,12 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
         raw = by_name.get(planet.name)
         record = _record_for_jmag(collection, _float_value(raw, "sy_jmag"))
         sensitivity = _find_component(record, "sensitivity.detection_curve")
+        performance = _find_component(record, "performance.standard")
         # The sweep simulates a discrete J-mag grid; _record_for_jmag picks the
         # nearest cell. Rescale that cell's stellar photon rate to the planet's
-        # actual host J mag (first-order flux scaling 10^(-0.4*dJ)). This fixes
-        # the reported photon-rate columns and characterization SNR magnitudes;
-        # snr_det_4h is contrast-curve-based and still uses the nearest cell.
+        # actual host J mag (first-order flux scaling 10^(-0.4*dJ)) consistently
+        # across photon rates, detection SNR, and characterization SNR while
+        # keeping sky and detector dark counts unscaled.
         record_jmag = _record_jmag(record)
         target_jmag = _float_value(raw, "sy_jmag")
         jmag_flux_scale = (
@@ -1703,18 +1886,51 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
         )
         reflected_contrast = float(planet.contrast)
         limit = _contrast_limit_at(record, planet.separation_mas)
-        snr_det = (
-            0.0
-            if limit is None or not np.isfinite(limit) or limit <= 0
-            else 5.0 * reflected_contrast / limit
+        has_sens_tp = (
+            sensitivity is not None
+            and sensitivity.get("separations_mas") is not None
+            and sensitivity.get("planet_throughputs") is not None
         )
-        throughput_dark = _interp_payload(
-            sensitivity,
-            "separations_mas",
-            "planet_throughputs",
-            planet.separation_mas,
-            default=1.0,
+        donor_dark_detected_fraction = _first_float(
+            performance, "dark_detected_fraction", default=1.0
         )
+        dark_detected_fraction = _target_dark_detected_fraction(
+            record,
+            performance,
+            jmag_flux_scale=float(jmag_flux_scale),
+        )
+        stellar_rate = _stellar_rate_hz(record) * jmag_flux_scale
+        if has_sens_tp:
+            throughput_dark = _interp_payload(
+                sensitivity,
+                "separations_mas",
+                "planet_throughputs",
+                planet.separation_mas,
+                default=1.0,
+            )
+            planet_base_hz = stellar_rate * dark_detected_fraction
+        elif performance is not None:
+            throughput_dark = _first_float(
+                performance, "planet_dark_throughput_used", default=1.0
+            )
+            perf_base = _first_float(
+                performance, "planet_rate_base_hz", default=float("nan")
+            )
+            if np.isfinite(perf_base) and perf_base >= 0.0:
+                sat_ratio = (
+                    dark_detected_fraction / donor_dark_detected_fraction
+                    if donor_dark_detected_fraction > 0.0
+                    else 1.0
+                )
+                planet_base_hz = perf_base * jmag_flux_scale * sat_ratio
+            else:
+                bright_base = _first_float(
+                    performance, "bright_rate_hz", default=_stellar_rate_hz(record)
+                )
+                planet_base_hz = bright_base * dark_detected_fraction * jmag_flux_scale
+        else:
+            throughput_dark = 1.0
+            planet_base_hz = stellar_rate
         realized_null = _first_float(
             sensitivity,
             "realized_null_depth_kilo",
@@ -1730,14 +1946,36 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
                 sensitivity, "effective_null_with_disk", default=realized_null
             ),
         )
-        stellar_rate = _stellar_rate_hz(record) * jmag_flux_scale
-        planet_rate = stellar_rate * reflected_contrast * max(throughput_dark, 0.0)
-        leakage_rate = stellar_rate * max(effective_null, 0.0)
-        char = _find_component(record, "characterization.spectro")
+        planet_rate = planet_base_hz * reflected_contrast * max(throughput_dark, 0.0)
+        leakage_rate = _detected_leakage_rate_for_planet(
+            performance=performance,
+            sensitivity=sensitivity,
+            separation_mas=float(planet.separation_mas),
+            stellar_rate_hz=float(stellar_rate),
+            effective_null=float(effective_null),
+            jmag_flux_scale=float(jmag_flux_scale),
+            target_dark_detected_fraction=float(dark_detected_fraction),
+        )
+        snr_det = _detection_snr_for_planet(
+            record=record,
+            sensitivity=sensitivity,
+            reflected_contrast=reflected_contrast,
+            separation_mas=float(planet.separation_mas),
+            throughput_dark=float(throughput_dark),
+            effective_null=float(effective_null),
+            stellar_rate_hz=float(stellar_rate),
+            jmag_flux_scale=float(jmag_flux_scale),
+            contrast_limit=limit,
+            planet_rate_detected_hz=float(planet_rate),
+            leakage_rate_detected_hz=float(leakage_rate),
+        )
+        host_char = _find_component(record, "characterization.spectro")
+        char = host_char
         char_curve = _find_component(record, "characterization.detection_curve")
         char_record = record
         char_rate_scale = jmag_flux_scale
         char_floor_scaled_from_jmag = float("nan")
+        char_metadata_from_donor = False
         if char_curve is None and curve_expected:
             # The nearest J-mag cell skipped its characterization curve
             # (skip_jmags); borrow the nearest curve-bearing cell's chip
@@ -1762,14 +2000,26 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
                         - target_jmag
                     ),
                 )
+                donor_char = _find_component(char_record, "characterization.spectro")
                 char_curve = _char_curve_rescaled_to_cell(
                     _find_component(char_record, "characterization.detection_curve"),
-                    donor_spectro=_find_component(
-                        char_record, "characterization.spectro"
-                    ),
-                    cell_spectro=char,
+                    donor_spectro=donor_char,
+                    cell_spectro=host_char,
                 )
-                char = _find_component(char_record, "characterization.spectro")
+                if (
+                    char_curve.get("detected_stellar_rate_hz") is None
+                    and donor_char is not None
+                    and donor_char.get("detected_stellar_rate_hz") is not None
+                ):
+                    char_curve["detected_stellar_rate_hz"] = donor_char[
+                        "detected_stellar_rate_hz"
+                    ]
+                # Keep the host cell's own characterization.spectro metadata
+                # whenever it exists; fall back to the donor only when the host
+                # cell has no spectro component at all.
+                if host_char is None:
+                    char = donor_char
+                    char_metadata_from_donor = donor_char is not None
                 char_record_jmag = _record_jmag(char_record)
                 if char_record_jmag is not None:
                     char_floor_scaled_from_jmag = char_record_jmag
@@ -1778,6 +2028,7 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
                     if char_record_jmag is not None
                     else 1.0
                 )
+        char_meta_record = record if host_char is not None else char_record
         char_planet, char_leakage, char_snr, char_max_r = (
             _characterization_rates_for_planet(
             record=char_record,
@@ -1789,6 +2040,9 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
             fallback_leakage_rate_hz=leakage_rate,
             stellar_rate_scale=char_rate_scale,
             curve_expected=curve_expected,
+            host_record=record,
+            char_meta_record=char_meta_record,
+            host_stellar_rate_scale=jmag_flux_scale,
         ))
         char_source = char if char is not None else char_curve
         n_spectro_ports = 0 if char_source is None else _spectro_port_count(char_source)
@@ -1824,7 +2078,9 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
                 sensitivity, "null_instability", default=0.0
             ),
             "ft_servo_bandwidth_hz": _frame_rate_hz(record),
-            "sky_rate_per_dark_port": _sky_rate_per_dark_port(record),
+            "sky_rate_per_dark_port": _sky_rate_per_dark_port_at(
+                record, float(planet.separation_mas)
+            ),
             "dark_rate_per_dark_port": _first_float(
                 _find_component(record, "performance.standard"),
                 "dark_rate_hz_per_port",
@@ -1843,6 +2099,7 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
             "char_floor_from_host_scene": int(
                 bool(char_curve is not None and char_curve.get("floor_from_host_scene"))
             ),
+            "char_metadata_from_donor": int(char_metadata_from_donor),
             "char_spectro_throughput": _first_float(
                 char, "spectro_throughput", default=0.0
             ),
@@ -1879,7 +2136,7 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
             "char_dark_rate_per_spectro_port": (
                 _char_dark_rate_hz_per_port(
                     char,
-                    integration_time_s=_integration_time_s_for_record(char_record),
+                    integration_time_s=_integration_time_s_for_record(char_meta_record),
                     n_spectro_ports=n_spectro_ports,
                 )
                 if char is not None
@@ -1889,7 +2146,36 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
             # characterization rates (previously this column copied the
             # scene-level max_spectral_resolution, identical for every row).
             "char_max_R": float(char_max_r),
+            "lambert_phase_convention": str(phase_convention),
+            "lambert_phase_factor": float(phi),
+            # Retained under legacy column name for downstream paper scripts.
             "orbit_averaged_lambert_phase": float(phi),
+            "separation_valid": bool(
+                (np.isfinite(limit) and limit > 0.0)
+                if limit is not None
+                else (np.isfinite(throughput_dark) and throughput_dark >= 0.0)
+            ),
+            "char_separation_valid": bool(
+                (
+                    np.isfinite(char_planet)
+                    and np.isfinite(char_leakage)
+                    and char_curve is not None
+                    and _payload_vector(char_curve, "separations_mas") is not None
+                    and float(np.nanmin(_payload_vector(char_curve, "separations_mas")))
+                    <= float(planet.separation_mas)
+                    <= float(np.nanmax(_payload_vector(char_curve, "separations_mas")))
+                )
+                if char_curve is not None
+                else (
+                    (np.isfinite(limit) and limit > 0.0)
+                    if limit is not None
+                    else (np.isfinite(throughput_dark) and throughput_dark >= 0.0)
+                )
+            ),
+            "pdi_recover_both_qu": _pdi_recover_both_qu(record),
+            "pdi_hwp_rotation_rate_hz": _pdi_hwp_rotation_rate_hz(record),
+            "pdi_imperfection_budget": _pdi_imperfection_budget(record),
+            "pdi_n_dark_ports_per_arm": _n_dark_ports_per_arm(record),
         }
         rows.append(row)
     rows.sort(key=lambda item: float(item.get("snr_det_4h") or 0.0), reverse=True)
@@ -1897,6 +2183,22 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
 
 
 def _survey_config_summary(collection: RunCollection) -> dict[str, Any]:
+    from nullsim.outputs.plots.detection_space import (
+        _BUNDLED_PLANET_CATALOG,
+        _catalog_config,
+    )
+
+    catalog_cfg = _catalog_config(collection)
+    catalog_path = (
+        catalog_cfg.snapshot_path
+        if catalog_cfg is not None
+        else _BUNDLED_PLANET_CATALOG
+    )
+    phase_convention = (
+        catalog_cfg.phase_convention
+        if catalog_cfg is not None
+        else "orbit_averaged"
+    )
     return {
         "wavelength_m": float(collection.config.grid.wavelength_center_um) * 1.0e-6,
         "bandwidth_m": float(collection.config.grid.wavelength_bandwidth_um) * 1.0e-6,
@@ -1904,7 +2206,13 @@ def _survey_config_summary(collection: RunCollection) -> dict[str, Any]:
         "top_n": 10,
         "run_name": collection.config.run.name,
         "config_hash": collection.config.config_hash,
-        "snr_model": "SNR = 5 * planet_contrast / contrast_curve_limit",
+        "planet_catalog": catalog_path.name,
+        "lambert_phase_convention": phase_convention,
+        "snr_model": (
+            "host-flux-consistent performance.standard._compute_snr "
+            "(fallback when rate metadata absent: "
+            "target_snr * planet_contrast / contrast_curve_limit * sqrt(jmag_flux_scale))"
+        ),
     }
 
 
@@ -1921,6 +2229,7 @@ def _exoplanet_table_columns() -> list[str]:
         "radius_is_estimated",
         "sma_au",
         "ang_sep_mas",
+        "separation_valid",
         "reflected_contrast",
         "throughput_dark",
         "realized_null",
@@ -1936,6 +2245,7 @@ def _exoplanet_table_columns() -> list[str]:
         "host_jmag_outside_sweep",
         "char_floor_scaled_from_jmag",
         "char_floor_from_host_scene",
+        "char_metadata_from_donor",
         "char_spectro_throughput",
         "char_spectro_null_depth",
         "char_spectro_design_null_depth",
@@ -1965,7 +2275,12 @@ def _pdi_table_columns() -> list[str]:
         "radius_is_estimated",
         "sma_au",
         "ang_sep_mas",
+        "separation_valid",
+        "pol_fraction",
+        "pol_phase_convention",
         "pol_fraction_orbit_avg",
+        "pdi_recover_both_qu",
+        "pdi_hwp_rotation_rate_hz",
         "leakage_rate_dark",
         "planet_signal_rate_dark",
         "sky_rate_per_dark_port",
@@ -2126,12 +2441,22 @@ def _latex_characterization_table(
 
 
 def _latex_pdi_table(rows: list[dict[str, Any]]) -> str:
+    phase_conv = (
+        str(rows[0].get("pol_phase_convention") or "orbit_averaged")
+        if rows
+        else "orbit_averaged"
+    )
+    pol_desc = (
+        r"quadrature peak $|P|$"
+        if phase_conv == "quadrature"
+        else r"orbit averaged $|P|$"
+    )
     lines = [
         r"\begin{table*}",
         r"\centering",
-        r"\caption{Polarimetric differential imaging survey of catalogued "
-        r"cloudy giants ($R_p \geq 1.5\,R_\oplus$, orbit averaged "
-        r"$|P| \approx 0.08$). Columns give the angular separation, "
+        r"\caption{Polarimetric differential imaging survey: top catalogued "
+        rf"planets ranked by 4\,h detection PDI SNR ({pol_desc}). "
+        r"Columns give the angular separation, "
         r"polarization fraction, detection mode SNR, detection PDI SNR at "
         r"4\,h, and the integration time at which the PDI channel crosses "
         r"$5\sigma$.}",
@@ -2158,8 +2483,12 @@ def _pdi_row(row: dict[str, Any], collection: RunCollection) -> dict[str, Any] |
     radius = float(row.get("radius_rearth") or 0.0)
     if radius <= 0.0:
         return None
-    pol = _orbit_averaged_polarization_fraction(radius)
-    tint = _integration_time_s(collection)
+    phase_convention = str(row.get("lambert_phase_convention") or "orbit_averaged")
+    if phase_convention == "quadrature":
+        pol = float(_blended_peak_polarization(radius))
+    else:
+        pol = _orbit_averaged_polarization_fraction(radius)
+    tint = _FOUR_HOURS_S
     scale = _scalar_to_dual_pol_rate_scale(collection)
     planet_raw = float(row.get("planet_signal_rate_dark") or 0.0)
     leakage_raw = float(row.get("leakage_rate_dark") or 0.0)
@@ -2178,28 +2507,122 @@ def _pdi_row(row: dict[str, Any], collection: RunCollection) -> dict[str, Any] |
     )
     sky = float(row.get("sky_rate_per_dark_port") or 0.0)
     dark = float(row.get("dark_rate_per_dark_port") or 0.0)
-    n_dark = _n_dark_ports_per_arm(collection)
-    snr_pdi = _signal_to_noise_pdi_rates(
-        planet, leakage, tint, pol, n_dark, sky_rate_hz=sky, dark_rate_hz=dark
+    row_record = _record_for_pdi_row(collection, row)
+    n_dark = _pdi_n_dark_ports_for_row(row, row_record)
+    recover_both_qu = (
+        _coerce_bool(row["pdi_recover_both_qu"])
+        if "pdi_recover_both_qu" in row
+        else _pdi_recover_both_qu(row_record)
     )
-    # Characterization rates are spectro port rates: charge the spectro
-    # ports' background. The primitive sums per-arm rates over 2 arms, so the
-    # arm-total sky and the per-port dark are split evenly across the arms.
-    n_spectro = int(row.get("char_n_spectro_ports") or 0)
-    if n_spectro > 0:
-        snr_char = _signal_to_noise_pdi_rates(
-            char_planet,
-            char_leakage,
+    saved_hwp_rate = _row_pdi_hwp_rotation_rate_hz(row)
+    hwp_rate_hz = (
+        saved_hwp_rate
+        if saved_hwp_rate is not None
+        else _pdi_hwp_rotation_rate_hz(row_record)
+    )
+    mod_period_s = 1.0 / hwp_rate_hz if hwp_rate_hz > 0.0 else 0.0
+    pdi_budget = _pdi_imperfection_budget_for_row(row, row_record)
+    sep_valid = (
+        _coerce_bool(row["separation_valid"])
+        if "separation_valid" in row
+        else True
+    )
+    char_sep_valid = (
+        _coerce_bool(row["char_separation_valid"])
+        if "char_separation_valid" in row
+        else sep_valid
+    )
+    if not sep_valid:
+        snr_pdi = 0.0
+        t5_pdi_h = float("inf")
+    else:
+        snr_pdi = _signal_to_noise_pdi_rates(
+            planet,
+            leakage,
             tint,
             pol,
-            n_spectro,
-            sky_rate_hz=0.5 * float(row.get("char_sky_rate_per_spectro_port") or 0.0),
-            dark_rate_hz=0.5 * float(row.get("char_dark_rate_per_spectro_port") or 0.0),
+            n_dark,
+            sky_rate_hz=sky,
+            dark_rate_hz=dark,
+            recover_both_qu=recover_both_qu,
+            modulation_period_s=mod_period_s,
+            imperfection_budget=pdi_budget,
         )
+        t5_pdi_h = _time_to_snr5_pdi_h(
+            planet,
+            leakage,
+            pol,
+            n_dark,
+            snr_at_tint=snr_pdi,
+            integration_time_s=tint,
+            sky_rate_hz=sky,
+            dark_rate_hz=dark,
+            recover_both_qu=recover_both_qu,
+            modulation_period_s=mod_period_s,
+            imperfection_budget=pdi_budget,
+        )
+    if not char_sep_valid or not (np.isfinite(char_planet) and np.isfinite(char_leakage)):
+        snr_char = 0.0
+        t5_char_h = float("inf")
     else:
-        snr_char = _signal_to_noise_pdi_rates(
-            char_planet, char_leakage, tint, pol, n_dark, sky_rate_hz=sky, dark_rate_hz=dark
-        )
+        # Characterization rates are spectro port rates: charge the spectro
+        # ports' background. The primitive sums per-arm rates over 2 arms, so the
+        # arm-total sky and the per-port dark are split evenly across the arms.
+        n_spectro = int(row.get("char_n_spectro_ports") or 0)
+        if n_spectro > 0:
+            char_sky_arm = 0.5 * float(row.get("char_sky_rate_per_spectro_port") or 0.0)
+            char_dark_arm = 0.5 * float(row.get("char_dark_rate_per_spectro_port") or 0.0)
+            snr_char = _signal_to_noise_pdi_rates(
+                char_planet,
+                char_leakage,
+                tint,
+                pol,
+                n_spectro,
+                sky_rate_hz=char_sky_arm,
+                dark_rate_hz=char_dark_arm,
+                recover_both_qu=recover_both_qu,
+                modulation_period_s=mod_period_s,
+                imperfection_budget=pdi_budget,
+            )
+            t5_char_h = _time_to_snr5_pdi_h(
+                char_planet,
+                char_leakage,
+                pol,
+                n_spectro,
+                snr_at_tint=snr_char,
+                integration_time_s=tint,
+                sky_rate_hz=char_sky_arm,
+                dark_rate_hz=char_dark_arm,
+                recover_both_qu=recover_both_qu,
+                modulation_period_s=mod_period_s,
+                imperfection_budget=pdi_budget,
+            )
+        else:
+            snr_char = _signal_to_noise_pdi_rates(
+                char_planet,
+                char_leakage,
+                tint,
+                pol,
+                n_dark,
+                sky_rate_hz=sky,
+                dark_rate_hz=dark,
+                recover_both_qu=recover_both_qu,
+                modulation_period_s=mod_period_s,
+                imperfection_budget=pdi_budget,
+            )
+            t5_char_h = _time_to_snr5_pdi_h(
+                char_planet,
+                char_leakage,
+                pol,
+                n_dark,
+                snr_at_tint=snr_char,
+                integration_time_s=tint,
+                sky_rate_hz=sky,
+                dark_rate_hz=dark,
+                recover_both_qu=recover_both_qu,
+                modulation_period_s=mod_period_s,
+                imperfection_budget=pdi_budget,
+            )
     det = float(row.get("snr_det_4h") or 0.0)
     return {
         "name": row.get("name"),
@@ -2212,7 +2635,15 @@ def _pdi_row(row: dict[str, Any], collection: RunCollection) -> dict[str, Any] |
         "radius_is_estimated": row.get("radius_is_estimated"),
         "sma_au": row.get("sma_au"),
         "ang_sep_mas": row.get("ang_sep_mas"),
+        "separation_valid": bool(sep_valid),
+        "pol_fraction": float(pol),
+        "pol_phase_convention": phase_convention,
+        # Retained under legacy column name for downstream paper scripts.
         "pol_fraction_orbit_avg": float(pol),
+        "pdi_recover_both_qu": bool(recover_both_qu),
+        "pdi_hwp_rotation_rate_hz": float(hwp_rate_hz),
+        "pdi_imperfection_budget": dict(pdi_budget),
+        "pdi_n_dark_ports_per_arm": int(n_dark),
         "leakage_rate_dark": leakage_raw,
         "planet_signal_rate_dark": planet_raw,
         "sky_rate_per_dark_port": sky,
@@ -2222,9 +2653,13 @@ def _pdi_row(row: dict[str, Any], collection: RunCollection) -> dict[str, Any] |
         "snr_det_4h": float(det),
         "snr_pdi_continuous_4h": float(snr_pdi),
         "snr_char_pdi_continuous_4h": float(snr_char),
-        "pdi_advantage_4h": float(snr_pdi / det) if det > 0 else float("inf"),
-        "t5sigma_pdi_continuous_h": _time_to_snr5_h(snr_pdi, tint),
-        "t5sigma_char_pdi_continuous_h": _time_to_snr5_h(snr_char, tint),
+        "pdi_advantage_4h": (
+            float(snr_pdi / det)
+            if det > 0
+            else (float("inf") if snr_pdi > 0 else 0.0)
+        ),
+        "t5sigma_pdi_continuous_h": t5_pdi_h,
+        "t5sigma_char_pdi_continuous_h": t5_char_h,
     }
 
 
@@ -2259,6 +2694,219 @@ def _scalar_to_dual_pol_rate_scale(collection: RunCollection) -> float:
     return 1.0 if has_polarization_stages else _DUAL_POL_THROUGHPUT_VS_SCALAR
 
 
+def _coerce_bool(value: Any, *, default: bool = True) -> bool:
+    """Coerce booleans and TOML/YAML-style string literals safely."""
+
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"false", "0", "no", "off", ""}:
+            return False
+        if text in {"true", "1", "yes", "on"}:
+            return True
+    return bool(value)
+
+
+def _pdi_recover_both_qu(source: RunCollection | RunRecord | None) -> bool:
+    """Return ``recover_both_qu`` for a record or collection (default True).
+
+    Prefers the executed ``performance.pdi`` component payload on a record so
+    sweeps varying ``recover_both_qu`` across cells stay per-cell consistent;
+    falls back to the stage list with strict boolean coercion.
+    """
+
+    if source is None:
+        return True
+    if hasattr(source, "result"):
+        pdi_comp = _find_component(source, "performance.pdi")
+        if isinstance(pdi_comp, Mapping):
+            budget = pdi_comp.get("imperfection_budget")
+            if isinstance(budget, Mapping) and "recover_both_qu" in budget:
+                return _coerce_bool(budget["recover_both_qu"], default=True)
+        cfg = getattr(source, "config", None)
+    else:
+        first_rec = _first_record(source)
+        if first_rec is not None:
+            return _pdi_recover_both_qu(first_rec)
+        cfg = getattr(source, "config", None)
+    recover = True
+    pipeline = None if cfg is None else getattr(cfg, "pipeline", None)
+    for stage in getattr(pipeline, "stages", ()):
+        if getattr(stage, "type", None) != "performance.pdi":
+            continue
+        raw = getattr(stage, "recover_both_qu", None)
+        if raw is not None:
+            recover = _coerce_bool(raw, default=True)
+    return recover
+
+
+def _pdi_hwp_rotation_rate_hz(source: RunCollection | RunRecord | None) -> float:
+    """Return HWP modulation frequency (1 / modulation_period_s) for PDI tables.
+
+    Returns ``0.0`` when ``performance.pdi`` configures ``modulation_period_s = 0.0``
+    or omits ``modulation_period_s`` (matching ``PdiPerformance.Params``'s default
+    of ``0.0`` for unmodulated PDI). Falls back to ``_PDI_HWP_ROTATION_RATE_HZ``
+    only when no ``performance.pdi`` stage is present.
+    """
+
+    if source is None:
+        return float(_PDI_HWP_ROTATION_RATE_HZ)
+    if hasattr(source, "result"):
+        pdi_comp = _find_component(source, "performance.pdi")
+        if isinstance(pdi_comp, Mapping):
+            budget = pdi_comp.get("imperfection_budget")
+            raw_period = (
+                budget.get("modulation_period_s")
+                if isinstance(budget, Mapping) and "modulation_period_s" in budget
+                else pdi_comp.get("modulation_period_s")
+            )
+            if raw_period is not None:
+                period = float(raw_period)
+                if np.isfinite(period) and period >= 0.0:
+                    return 1.0 / period if period > 0.0 else 0.0
+        cfg = getattr(source, "config", None)
+    else:
+        first_rec = _first_record(source)
+        if first_rec is not None:
+            return _pdi_hwp_rotation_rate_hz(first_rec)
+        cfg = getattr(source, "config", None)
+    rate_hz = float(_PDI_HWP_ROTATION_RATE_HZ)
+    pipeline = None if cfg is None else getattr(cfg, "pipeline", None)
+    for stage in getattr(pipeline, "stages", ()):
+        if getattr(stage, "type", None) != "performance.pdi":
+            continue
+        raw = getattr(stage, "modulation_period_s", None)
+        if raw is None:
+            # Match PdiPerformance.Params default (modulation_period_s = 0.0).
+            rate_hz = 0.0
+        elif np.isfinite(float(raw)) and float(raw) >= 0.0:
+            rate_hz = 1.0 / float(raw) if float(raw) > 0.0 else 0.0
+    return rate_hz
+
+
+_DEFAULT_PDI_IMPERFECTION_BUDGET: dict[str, float] = {
+    "pbs_axis_offset_rad": 1.0e-3,
+    "hwp_retardance_error_rad": 0.02,
+    "hwp_rotation_jitter_rad": 1.0e-4,
+    "pbs_extinction_db": 30.0,
+    "cmrr_db": 30.0,
+}
+
+# Defaults of performance.pdi.PdiPerformance.Params when a stage is configured
+# in pipeline.stages with any optical imperfection fields omitted.
+_STAGE_PDI_IMPERFECTION_DEFAULTS: dict[str, float] = {
+    "pbs_axis_offset_rad": 0.0,
+    "hwp_retardance_error_rad": 0.0,
+    "hwp_rotation_jitter_rad": 0.0,
+    "pbs_extinction_db": 30.0,
+    "cmrr_db": 30.0,
+}
+
+
+def _row_pdi_hwp_rotation_rate_hz(row: Mapping[str, Any]) -> float | None:
+    """Return a saved non-negative finite HWP modulation rate from a row, if any."""
+
+    raw = row.get("pdi_hwp_rotation_rate_hz")
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(value) or value < 0.0:
+        return None
+    return value
+
+
+def _apply_pdi_budget_mapping(
+    budget: dict[str, float],
+    raw_map: Mapping[str, Any],
+) -> None:
+    for key in _DEFAULT_PDI_IMPERFECTION_BUDGET:
+        val = raw_map.get(key)
+        if val is None:
+            continue
+        try:
+            fval = float(val)
+        except (TypeError, ValueError):
+            continue
+        if math.isnan(fval) or fval < 0.0:
+            continue
+        if key not in ("pbs_extinction_db", "cmrr_db") and not math.isfinite(fval):
+            continue
+        budget[key] = fval
+
+
+def _row_saved_pdi_budget_overrides(row: Mapping[str, Any]) -> dict[str, float]:
+    """Extract explicit PDI imperfection budget fields saved on a row."""
+
+    overrides: dict[str, float] = {}
+    raw_budget = row.get("pdi_imperfection_budget")
+    if isinstance(raw_budget, Mapping):
+        _apply_pdi_budget_mapping(overrides, raw_budget)
+    scalar_map = {
+        key: row.get(f"pdi_{key}")
+        for key in _DEFAULT_PDI_IMPERFECTION_BUDGET
+        if f"pdi_{key}" in row
+    }
+    if scalar_map:
+        _apply_pdi_budget_mapping(overrides, scalar_map)
+    return overrides
+
+
+def _pdi_imperfection_budget_for_row(
+    row: Mapping[str, Any],
+    row_record: RunRecord | None,
+) -> dict[str, float]:
+    """Return PDI optical imperfection budget for a row, honoring saved overrides."""
+
+    budget = _pdi_imperfection_budget(row_record)
+    overrides = _row_saved_pdi_budget_overrides(row)
+    if overrides:
+        budget.update(overrides)
+    return budget
+
+
+def _pdi_imperfection_budget(
+    source: RunCollection | RunRecord | None,
+) -> dict[str, float]:
+    """Return configured PDI optical imperfection parameters from performance.pdi."""
+
+    budget = dict(_DEFAULT_PDI_IMPERFECTION_BUDGET)
+    if source is None:
+        return budget
+
+    if hasattr(source, "result"):
+        pdi_comp = _find_component(source, "performance.pdi")
+        if isinstance(pdi_comp, Mapping):
+            comp_budget = pdi_comp.get("imperfection_budget")
+            if isinstance(comp_budget, Mapping):
+                _apply_pdi_budget_mapping(budget, comp_budget)
+                return budget
+        cfg = getattr(source, "config", None)
+    else:
+        first_rec = _first_record(source)
+        if first_rec is not None:
+            return _pdi_imperfection_budget(first_rec)
+        cfg = getattr(source, "config", None)
+    pipeline = None if cfg is None else getattr(cfg, "pipeline", None)
+    for stage in getattr(pipeline, "stages", ()):
+        if getattr(stage, "type", None) != "performance.pdi":
+            continue
+        # Match PdiPerformance.Params defaults for any fields omitted from the
+        # configured StageSpec rather than substituting the legacy paper defaults.
+        budget = dict(_STAGE_PDI_IMPERFECTION_DEFAULTS)
+        stage_vals = {
+            key: getattr(stage, key, None)
+            for key in _DEFAULT_PDI_IMPERFECTION_BUDGET
+        }
+        _apply_pdi_budget_mapping(budget, stage_vals)
+    return budget
+
+
 def _signal_to_noise_pdi_rates(
     planet_rate_hz: float,
     leakage_rate_hz: float,
@@ -2268,9 +2916,22 @@ def _signal_to_noise_pdi_rates(
     *,
     sky_rate_hz: float = 0.0,
     dark_rate_hz: float = 0.0,
+    recover_both_qu: bool = True,
+    modulation_period_s: float | None = None,
+    imperfection_budget: Mapping[str, float] | None = None,
 ) -> float:
     from nullsim.physics.pdi import signal_to_noise_pdi
 
+    period_s = (
+        1.0 / _PDI_HWP_ROTATION_RATE_HZ
+        if modulation_period_s is None
+        else float(modulation_period_s)
+    )
+    budget = (
+        _DEFAULT_PDI_IMPERFECTION_BUDGET
+        if imperfection_budget is None
+        else {**_DEFAULT_PDI_IMPERFECTION_BUDGET, **imperfection_budget}
+    )
     return float(
         signal_to_noise_pdi(
             planet_rate_total_hz=planet_rate_hz,
@@ -2278,13 +2939,13 @@ def _signal_to_noise_pdi_rates(
             integration_time_s=integration_time_s,
             pol_fraction=pol_fraction,
             n_dark_ports_per_arm=n_dark_ports,
-            pbs_axis_offset_rad=1.0e-3,
-            hwp_retardance_error_rad=0.02,
-            hwp_rotation_jitter_rad=1.0e-4,
-            pbs_extinction_db=30.0,
-            modulation_period_s=1.0 / _PDI_HWP_ROTATION_RATE_HZ,
-            cmrr_db=30.0,
-            recover_both_qu=True,
+            pbs_axis_offset_rad=float(budget["pbs_axis_offset_rad"]),
+            hwp_retardance_error_rad=float(budget["hwp_retardance_error_rad"]),
+            hwp_rotation_jitter_rad=float(budget["hwp_rotation_jitter_rad"]),
+            pbs_extinction_db=float(budget["pbs_extinction_db"]),
+            modulation_period_s=period_s,
+            cmrr_db=float(budget["cmrr_db"]),
+            recover_both_qu=bool(recover_both_qu),
             dark_rate_hz_per_port_per_arm=dark_rate_hz,
             sky_rate_hz_per_dark_port_per_arm=sky_rate_hz,
         )
@@ -2299,9 +2960,16 @@ def _pdi_snr(
     n_dark_ports: int,
     rate_scale: float,
     ideal: bool = False,
+    recover_both_qu: bool = True,
+    imperfection_budget: Mapping[str, float] | None = None,
 ) -> float:
     from nullsim.physics.pdi import signal_to_noise_pdi
 
+    budget = (
+        _DEFAULT_PDI_IMPERFECTION_BUDGET
+        if imperfection_budget is None
+        else {**_DEFAULT_PDI_IMPERFECTION_BUDGET, **imperfection_budget}
+    )
     return float(
         signal_to_noise_pdi(
             planet_rate_total_hz=float(row["planet_signal_rate_dark"]) * rate_scale,
@@ -2313,13 +2981,19 @@ def _pdi_snr(
             integration_time_s=integration_time_s,
             pol_fraction=float(row["pol_fraction_orbit_avg"]),
             n_dark_ports_per_arm=n_dark_ports,
-            pbs_axis_offset_rad=0.0 if ideal else 1.0e-3,
-            hwp_retardance_error_rad=0.0 if ideal else 0.02,
-            hwp_rotation_jitter_rad=0.0 if ideal else 1.0e-4,
-            pbs_extinction_db=float("inf") if ideal else 30.0,
+            pbs_axis_offset_rad=0.0 if ideal else float(budget["pbs_axis_offset_rad"]),
+            hwp_retardance_error_rad=(
+                0.0 if ideal else float(budget["hwp_retardance_error_rad"])
+            ),
+            hwp_rotation_jitter_rad=(
+                0.0 if ideal else float(budget["hwp_rotation_jitter_rad"])
+            ),
+            pbs_extinction_db=(
+                float("inf") if ideal else float(budget["pbs_extinction_db"])
+            ),
             modulation_period_s=modulation_period_s,
-            cmrr_db=30.0,
-            recover_both_qu=True,
+            cmrr_db=float(budget["cmrr_db"]),
+            recover_both_qu=bool(recover_both_qu),
         )
     )
 
@@ -2348,16 +3022,72 @@ def _named_or_top_rows(
 def _scale_snr_time(
     snr_reference: float, integration_time_s: float, collection: RunCollection
 ) -> float:
-    reference = _integration_time_s(collection)
+    reference = _FOUR_HOURS_S
     if reference <= 0 or integration_time_s <= 0 or snr_reference <= 0:
         return 0.0
     return float(snr_reference) * float(np.sqrt(integration_time_s / reference))
 
 
-def _time_to_snr5_h(snr: float, integration_time_s: float) -> float:
-    if snr <= 0.0:
+def _time_to_snr5_pdi_h(
+    planet_rate_hz: float,
+    leakage_rate_hz: float,
+    pol_fraction: float,
+    n_dark_ports: int,
+    *,
+    snr_at_tint: float,
+    integration_time_s: float,
+    sky_rate_hz: float = 0.0,
+    dark_rate_hz: float = 0.0,
+    recover_both_qu: bool = True,
+    modulation_period_s: float | None = None,
+    imperfection_budget: Mapping[str, float] | None = None,
+    target_snr: float = 5.0,
+) -> float:
+    """Hours to reach ``target_snr`` in PDI, honoring the t^2 unmodulated ceiling."""
+
+    period_s = (
+        1.0 / _PDI_HWP_ROTATION_RATE_HZ
+        if modulation_period_s is None
+        else float(modulation_period_s)
+    )
+    if period_s > 0.0:
+        if snr_at_tint <= 0.0:
+            return float("inf")
+        return float((float(target_snr) / snr_at_tint) ** 2 * integration_time_s / 3600.0)
+    signal_rate = float(pol_fraction) * float(planet_rate_hz)
+    if signal_rate <= 0.0:
         return float("inf")
-    return float((5.0 / snr) ** 2 * integration_time_s / 3600.0)
+    white_var_rate = (
+        float(planet_rate_hz)
+        + float(leakage_rate_hz)
+        + 2.0 * int(n_dark_ports) * (float(dark_rate_hz) + float(sky_rate_hz))
+    )
+    if recover_both_qu:
+        white_var_rate *= 2.0
+    budget = (
+        _DEFAULT_PDI_IMPERFECTION_BUDGET
+        if imperfection_budget is None
+        else {**_DEFAULT_PDI_IMPERFECTION_BUDGET, **imperfection_budget}
+    )
+    pbs_ext_db = float(budget["pbs_extinction_db"])
+    pbs_leakage_power = (
+        0.0 if math.isinf(pbs_ext_db) else 10.0 ** (-pbs_ext_db / 10.0)
+    )
+    eps_pdi = math.sqrt(
+        (2.0 * float(budget["pbs_axis_offset_rad"])) ** 2
+        + (0.5 * float(budget["hwp_retardance_error_rad"])) ** 2
+        + (2.0 * float(budget["hwp_rotation_jitter_rad"])) ** 2
+        + pbs_leakage_power
+    )
+    cmrr_db = float(budget["cmrr_db"])
+    if cmrr_db > 0.0:
+        eps_pdi *= 0.0 if math.isinf(cmrr_db) else 10.0 ** (-cmrr_db / 20.0)
+    sys_quad_rate = eps_pdi * float(leakage_rate_hz)
+    denom = signal_rate ** 2 - (float(target_snr) * sys_quad_rate) ** 2
+    if denom <= 0.0:
+        return float("inf")
+    t_s = (float(target_snr) ** 2 * white_var_rate) / denom
+    return float(t_s / 3600.0)
 
 
 def _integration_time_s(collection: RunCollection) -> float:
@@ -2366,13 +3096,138 @@ def _integration_time_s(collection: RunCollection) -> float:
     )
 
 
-def _n_dark_ports_per_arm(collection: RunCollection) -> int:
-    record = _first_record(collection)
-    sensitivity = (
-        _find_component(record, "sensitivity.detection_curve") if record else None
-    )
+def _n_dark_ports_per_arm(source: RunCollection | RunRecord | None) -> int:
+    """Return dark-port count per PBS arm for a record or collection."""
+
+    if source is None:
+        return 18
+    record = source if hasattr(source, "result") else _first_record(source)
+    if record is None:
+        return 18
+    pdi_comp = _find_component(record, "performance.pdi")
+    n_dark = _int_from_payload(pdi_comp, "n_dark_ports_per_arm")
+    if n_dark is not None and n_dark > 0:
+        return int(n_dark)
+    sensitivity = _find_component(record, "sensitivity.detection_curve")
     n_dark = _int_from_payload(sensitivity, "n_dark_ports")
-    return int(n_dark or 18)
+    if n_dark is not None and n_dark > 0:
+        return int(n_dark)
+    perf = _find_component(record, "performance.standard")
+    n_dark = _int_from_payload(perf, "n_dark_ports")
+    if n_dark is not None and n_dark > 0:
+        from nullsim.stages._utils import detector_n_pol_arms
+
+        n_arms = max(detector_n_pol_arms(record.result.state), 1)
+        if n_arms > 1:
+            return max(1, int(n_dark) // n_arms)
+        return int(n_dark)
+    for stage in getattr(getattr(record.config, "pipeline", None), "stages", ()):
+        if getattr(stage, "type", "") == "performance.pdi":
+            raw = getattr(stage, "n_dark_ports_per_arm", None)
+            if raw is not None and int(raw) > 0:
+                return int(raw)
+        if getattr(stage, "type", "").startswith("chip_optimization."):
+            raw = getattr(stage, "n_dark_ports", None)
+            if raw is not None and int(raw) > 0:
+                return int(raw)
+    return 18
+
+
+def _row_pdi_n_dark_ports(row: Mapping[str, Any]) -> int | None:
+    raw = row.get("pdi_n_dark_ports_per_arm")
+    if raw is None:
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
+
+
+def _pdi_n_dark_ports_for_row(
+    row: Mapping[str, Any],
+    row_record: RunRecord | None,
+) -> int:
+    saved = _row_pdi_n_dark_ports(row)
+    if saved is not None:
+        return saved
+    return _n_dark_ports_per_arm(row_record)
+
+
+def _record_for_pdi_row(
+    collection: RunCollection,
+    row: Mapping[str, Any],
+) -> RunRecord | None:
+    """Return the record matching a PDI row, breaking J-mag ties by PDI metadata."""
+
+    if not collection.records:
+        return None
+    target_jmag = _float_value(row, "host_jmag")
+    if target_jmag is None:
+        candidates = list(collection.records)
+    else:
+        distances = [
+            abs(
+                (target_jmag if _record_jmag(rec) is None else _record_jmag(rec))
+                - target_jmag
+            )
+            for rec in collection.records
+        ]
+        min_dist = min(distances)
+        candidates = [
+            rec
+            for rec, dist in zip(collection.records, distances, strict=True)
+            if abs(dist - min_dist) <= 1.0e-12
+        ]
+    if len(candidates) > 1:
+        saved_rate = _row_pdi_hwp_rotation_rate_hz(row)
+        if saved_rate is not None:
+            matched = [
+                rec
+                for rec in candidates
+                if math.isclose(
+                    _pdi_hwp_rotation_rate_hz(rec),
+                    saved_rate,
+                    rel_tol=1.0e-9,
+                    abs_tol=1.0e-12,
+                )
+            ]
+            if matched:
+                candidates = matched
+    if len(candidates) > 1 and "pdi_recover_both_qu" in row:
+        saved_qu = _coerce_bool(row["pdi_recover_both_qu"])
+        matched = [
+            rec for rec in candidates if _pdi_recover_both_qu(rec) is saved_qu
+        ]
+        if matched:
+            candidates = matched
+    if len(candidates) > 1:
+        saved_budget = _row_saved_pdi_budget_overrides(row)
+        if saved_budget:
+            matched = []
+            for rec in candidates:
+                rec_budget = _pdi_imperfection_budget(rec)
+                if all(
+                    (math.isinf(val) and math.isinf(rec_budget[key]))
+                    or math.isclose(
+                        rec_budget[key], val, rel_tol=1.0e-9, abs_tol=1.0e-12
+                    )
+                    for key, val in saved_budget.items()
+                ):
+                    matched.append(rec)
+            if matched:
+                candidates = matched
+    if len(candidates) > 1:
+        saved_n_dark = _row_pdi_n_dark_ports(row)
+        if saved_n_dark is not None:
+            matched = [
+                rec
+                for rec in candidates
+                if _n_dark_ports_per_arm(rec) == saved_n_dark
+            ]
+            if matched:
+                candidates = matched
+    return candidates[0]
 
 
 def _record_for_jmag(
@@ -2410,6 +3265,409 @@ def _record_jmag(record: RunRecord) -> float | None:
         return None
 
 
+def _sky_rate_per_dark_port_at(
+    record: RunRecord | None, separation_mas: float
+) -> float:
+    """Separation-resolved dark-port sky rate matching detection SNR when present."""
+
+    performance = _find_component(record, "performance.standard")
+    if performance is not None:
+        contrast_seps = _payload_vector(performance, "contrast_curve_mas")
+        sky_curve = _payload_vector(performance, "contrast_curve_sky_rate_hz_per_port")
+        if (
+            contrast_seps is not None
+            and sky_curve is not None
+            and contrast_seps.shape == sky_curve.shape
+        ):
+            val = _interp_gapped(
+                contrast_seps, sky_curve, np.isfinite(sky_curve), separation_mas
+            )
+            if np.isfinite(val):
+                return float(val)
+    return _sky_rate_per_dark_port(record)
+
+
+def _target_dark_detected_fraction(
+    record: RunRecord | None,
+    performance: Mapping[str, Any] | None,
+    *,
+    jmag_flux_scale: float,
+) -> float:
+    """Re-apply dark-port detector saturation cap at the target host's flux."""
+
+    donor_frac = _first_float(performance, "dark_detected_fraction", default=1.0)
+    if (
+        record is None
+        or jmag_flux_scale <= 0.0
+        or (performance is not None and np.isclose(jmag_flux_scale, 1.0))
+    ):
+        return donor_frac
+    det_payload: Mapping[str, Any] | None = None
+    det_type = ""
+    for name, payload in reversed(tuple(record.result.state.results.components.items())):
+        if name.startswith("detector.") and isinstance(payload, Mapping):
+            det_payload = payload
+            det_type = name
+            break
+    if det_payload is None:
+        return donor_frac
+    labels = det_payload.get("port_labels")
+    uncapped = det_payload.get("uncapped_port_rates")
+    if labels is None or uncapped is None:
+        return donor_frac
+    cap_per_port: float | None = None
+    if det_type.startswith("detector.mkid"):
+        cap_pix = det_payload.get("mkid_max_count_rate_hz")
+        n_pix = det_payload.get("n_pixels_dark")
+        if cap_pix is not None and n_pix is not None:
+            cap_per_port = float(cap_pix) * float(n_pix)
+    elif det_type.startswith("detector.snspd"):
+        cap_raw = det_payload.get("snspd_max_count_rate_hz")
+        if cap_raw is not None:
+            cap_per_port = float(cap_raw)
+    if cap_per_port is None or not np.isfinite(cap_per_port) or cap_per_port <= 0.0:
+        return donor_frac
+    unc_arr = np.asarray(uncapped, dtype=np.float64).reshape(-1)
+    if unc_arr.size != len(labels):
+        return donor_frac
+    dark_mask = np.asarray([str(lbl).startswith("dark") for lbl in labels], dtype=bool)
+    if not np.any(dark_mask):
+        return donor_frac
+    scaled_unc = np.maximum(unc_arr[dark_mask], 0.0) * float(jmag_flux_scale)
+    tot_unc = float(np.sum(scaled_unc))
+    if tot_unc <= 0.0:
+        return 1.0
+    tot_cap = float(np.sum(np.minimum(scaled_unc, cap_per_port)))
+    return float(np.clip(tot_cap / tot_unc, 0.0, 1.0))
+
+
+def _detected_leakage_rate_for_planet(
+    *,
+    performance: Mapping[str, Any] | None,
+    sensitivity: Mapping[str, Any] | None,
+    separation_mas: float,
+    stellar_rate_hz: float,
+    effective_null: float,
+    jmag_flux_scale: float,
+    target_dark_detected_fraction: float | None = None,
+) -> float:
+    """Detected dark-port stellar leakage rate consistent with performance.standard."""
+
+    donor_dark_detected_fraction = _first_float(
+        performance, "dark_detected_fraction", default=1.0
+    )
+    dark_detected_fraction = (
+        donor_dark_detected_fraction
+        if target_dark_detected_fraction is None
+        else float(target_dark_detected_fraction)
+    )
+    if performance is None:
+        return stellar_rate_hz * dark_detected_fraction * max(effective_null, 0.0)
+    contrast_seps = _payload_vector(performance, "contrast_curve_mas")
+    leak_curve = _payload_vector(performance, "contrast_curve_leakage_rate_hz")
+    perf_leak_scalar = _first_float(
+        performance, "leakage_rate_hz", default=float("nan")
+    )
+    sat_ratio = (
+        dark_detected_fraction / donor_dark_detected_fraction
+        if donor_dark_detected_fraction > 0.0
+        else 1.0
+    )
+    res_floor_frac = _first_float(
+        performance, "null_depth_residual_effective_fraction", default=float("nan")
+    )
+    cal_floor_frac = _first_float(
+        performance, "calibration_floor_effective_fraction", default=float("nan")
+    )
+    eff_null_bounded = max(effective_null, 0.0)
+    for floor_val in (res_floor_frac, cal_floor_frac):
+        if np.isfinite(floor_val) and floor_val > eff_null_bounded:
+            eff_null_bounded = float(floor_val)
+    raw_sep_leak = stellar_rate_hz * dark_detected_fraction * eff_null_bounded
+    sep_null_vec = (
+        None
+        if sensitivity is None
+        else _payload_vector(sensitivity, "effective_null_with_disk_by_separation")
+    )
+    # When sensitivity supplies the raw per-separation null curve and
+    # performance publishes its floor fractions, apply the floor AFTER
+    # interpolating effective_null to the planet's separation so enabling
+    # compute_contrast_curve does not overestimate leakage between anchors
+    # where a floor crosses the null curve.
+    has_sep_null_source = (
+        sep_null_vec is not None
+        and sep_null_vec.size > 0
+        and bool(np.any(np.isfinite(sep_null_vec)))
+        and np.isfinite(effective_null)
+        and (
+            "null_depth_residual_effective_fraction" in performance
+            or "calibration_floor_effective_fraction" in performance
+        )
+    )
+    if has_sep_null_source:
+        return raw_sep_leak
+    if (
+        contrast_seps is not None
+        and leak_curve is not None
+        and contrast_seps.shape == leak_curve.shape
+    ):
+        cell_leak = _interp_gapped(
+            contrast_seps, leak_curve, np.isfinite(leak_curve), separation_mas
+        )
+        if np.isfinite(cell_leak):
+            return float(cell_leak) * jmag_flux_scale * sat_ratio
+    has_varying_sep_null = (
+        sep_null_vec is not None
+        and sep_null_vec.size > 1
+        and bool(np.any(np.isfinite(sep_null_vec)))
+        and float(np.nanmax(sep_null_vec) - np.nanmin(sep_null_vec)) > 0.0
+    )
+    if (
+        not has_varying_sep_null
+        and np.isfinite(perf_leak_scalar)
+        and perf_leak_scalar >= 0.0
+    ):
+        return float(perf_leak_scalar) * jmag_flux_scale * sat_ratio
+    return raw_sep_leak
+
+
+def _detection_snr_for_planet(
+    *,
+    record: RunRecord | None,
+    sensitivity: Mapping[str, Any] | None,
+    reflected_contrast: float,
+    separation_mas: float,
+    throughput_dark: float,
+    effective_null: float,
+    stellar_rate_hz: float,
+    jmag_flux_scale: float,
+    contrast_limit: float | None,
+    planet_rate_detected_hz: float | None = None,
+    leakage_rate_detected_hz: float | None = None,
+    integration_time_s: float = _FOUR_HOURS_S,
+) -> float:
+    """Four-hour detection SNR for one catalog planet at its host magnitude.
+
+    Uses ``performance.standard._compute_snr`` at ``_FOUR_HOURS_S`` (14,400 s)
+    with host-scaled detected stellar signal and leakage rates while keeping
+    sky and detector dark counts at their unscaled per-port values. Falls back
+    to the contrast-limit scaling
+    ``target_snr * (contrast / limit) * sqrt(jmag_flux_scale * 4h / t_curve_ref)``
+    when full rate metadata are unavailable (e.g. minimal test fixtures).
+    """
+
+    # If a contrast curve IS present and explicitly marks this separation
+    # invalid/out-of-range (NaN or <= 0), return 0.0. When the optional
+    # contrast curve is simply absent (contrast_limit is None), still compute
+    # direct SNR whenever full rate metadata are available.
+    if contrast_limit is not None and (
+        not np.isfinite(contrast_limit) or contrast_limit <= 0.0
+    ):
+        return 0.0
+
+    performance = _find_component(record, "performance.standard")
+    target_snr = _first_float(performance, "target_snr", default=5.0)
+    if (
+        performance is not None
+        and performance.get("n_dark_ports") is not None
+        and performance.get("eps_systematic_used") is not None
+        and performance.get("servo_bw_hz") is not None
+        and np.isfinite(throughput_dark)
+        and np.isfinite(effective_null)
+    ):
+        from nullsim.stages.performance.standard import _compute_snr
+
+        dark_detected_fraction = _target_dark_detected_fraction(
+            record,
+            performance,
+            jmag_flux_scale=jmag_flux_scale,
+        )
+        planet_rate_detected = (
+            float(planet_rate_detected_hz)
+            if planet_rate_detected_hz is not None
+            else (
+                stellar_rate_hz
+                * dark_detected_fraction
+                * reflected_contrast
+                * max(throughput_dark, 0.0)
+            )
+        )
+        leakage_rate_detected = (
+            float(leakage_rate_detected_hz)
+            if leakage_rate_detected_hz is not None
+            else _detected_leakage_rate_for_planet(
+                performance=performance,
+                sensitivity=sensitivity,
+                separation_mas=separation_mas,
+                stellar_rate_hz=stellar_rate_hz,
+                effective_null=effective_null,
+                jmag_flux_scale=jmag_flux_scale,
+                target_dark_detected_fraction=dark_detected_fraction,
+            )
+        )
+        contrast_seps = _payload_vector(performance, "contrast_curve_mas")
+        leak_curve = _payload_vector(performance, "contrast_curve_leakage_rate_hz")
+        eps_curve = _payload_vector(performance, "contrast_curve_eps_systematic")
+        eps_default = _first_float(performance, "eps_systematic_used", default=0.0)
+        # Whenever performance publishes null_fluctuation_rms, compute the
+        # fractional systematic eps directly from the target's absolute
+        # fluctuation rate and leakage rate so enabling compute_contrast_curve
+        # does not distort eps between separation grid anchors by interpolating
+        # fractional eps independently of leakage.
+        fluct_rms = _first_float(
+            performance, "null_fluctuation_rms", default=float("nan")
+        )
+        if (
+            np.isfinite(fluct_rms)
+            and fluct_rms >= 0.0
+            and leakage_rate_detected > 0.0
+        ):
+            nsc_red = max(
+                _first_float(performance, "nsc_systematic_reduction", default=1.0),
+                1.0,
+            )
+            res_stab = _first_float(
+                performance, "residual_speckle_stability_factor", default=0.0
+            )
+            fluct_rate_hz = (
+                float(fluct_rms)
+                * float(stellar_rate_hz)
+                * float(dark_detected_fraction)
+                / nsc_red
+            )
+            eps = math.hypot(fluct_rate_hz / leakage_rate_detected, res_stab)
+        elif (
+            contrast_seps is not None
+            and eps_curve is not None
+            and contrast_seps.shape == eps_curve.shape
+        ):
+            eps_val = _interp_gapped(
+                contrast_seps, eps_curve, np.isfinite(eps_curve), separation_mas
+            )
+            eps = float(eps_val) if np.isfinite(eps_val) else eps_default
+        else:
+            eps = eps_default
+        sky_curve = _payload_vector(performance, "contrast_curve_sky_rate_hz_per_port")
+        sky_default = _first_float(performance, "sky_rate_hz_per_port", default=0.0)
+        if (
+            contrast_seps is not None
+            and sky_curve is not None
+            and contrast_seps.shape == sky_curve.shape
+        ):
+            sky_val = _interp_gapped(
+                contrast_seps, sky_curve, np.isfinite(sky_curve), separation_mas
+            )
+            sky_per_port = float(sky_val) if np.isfinite(sky_val) else sky_default
+        else:
+            sky_per_port = sky_default
+        dark_per_port = _first_float(performance, "dark_rate_hz_per_port", default=0.0)
+        n_dark_ports = int(performance["n_dark_ports"])
+        servo_bw = _first_float(performance, "servo_bw_hz", default=2000.0)
+        raw_fast_bw = performance.get("systematic_fast_bandwidth_hz")
+        fast_bw = (
+            float(raw_fast_bw)
+            if raw_fast_bw is not None and np.isfinite(float(raw_fast_bw))
+            else None
+        )
+        raw_static_frac = _first_float(
+            performance, "systematic_static_variance_fraction", default=0.0
+        )
+        if (
+            raw_static_frac > 0.0
+            and eps > 0.0
+            and np.isfinite(fluct_rms)
+            and fluct_rms >= 0.0
+            and leakage_rate_detected > 0.0
+        ):
+            nsc_red_s = max(
+                _first_float(performance, "nsc_systematic_reduction", default=1.0),
+                1.0e-12,
+            )
+            eps_instab_s = (
+                float(fluct_rms)
+                * float(stellar_rate_hz)
+                * float(dark_detected_fraction)
+                / (nsc_red_s * leakage_rate_detected)
+            )
+            static_var_frac = min(max(raw_static_frac, 0.0), 1.0) * min(
+                1.0, (eps_instab_s / eps) ** 2
+            )
+        else:
+            static_var_frac = min(max(raw_static_frac, 0.0), 1.0)
+        with_ft = bool(
+            performance.get(
+                "with_fringe_tracking",
+                servo_bw > 0.0
+                or (
+                    0.0 <= static_var_frac < 1.0
+                    and fast_bw is not None
+                    and fast_bw > 0.0
+                ),
+            )
+        )
+        drift_fraction = _first_float(
+            performance, "leakage_drift_fraction", default=0.0
+        )
+        drift_tau_s = _first_float(
+            performance, "leakage_drift_correlation_time_s", default=600.0
+        )
+        if leak_curve is not None:
+            drift_eps = drift_fraction
+        else:
+            sys_leak = _first_float(
+                performance, "systematic_leakage_rate_hz", default=0.0
+            )
+            cell_leak_scalar = _first_float(
+                performance, "leakage_rate_hz", default=0.0
+            )
+            drift_eps = (
+                drift_fraction * sys_leak / cell_leak_scalar
+                if cell_leak_scalar > 0.0
+                else drift_fraction
+            )
+        return float(
+            _compute_snr(
+                planet_rate_hz=planet_rate_detected,
+                leakage_rate_hz=leakage_rate_detected,
+                dark_rate_hz_per_port=dark_per_port,
+                sky_rate_hz_per_port=sky_per_port,
+                n_dark_ports=n_dark_ports,
+                integration_time_s=float(integration_time_s),
+                eps=eps,
+                with_fringe_tracking=with_ft,
+                servo_bw_hz=servo_bw if servo_bw > 0.0 else 0.0,
+                static_variance_fraction=static_var_frac,
+                fast_servo_bw_hz=fast_bw,
+                drift_eps=drift_eps,
+                drift_correlation_time_s=drift_tau_s,
+            )["snr"]
+        )
+
+    if (
+        contrast_limit is None
+        or not np.isfinite(contrast_limit)
+        or contrast_limit <= 0.0
+    ):
+        return 0.0
+    t_curve_ref = _first_float(
+        performance, "contrast_curve_reference_time_s", default=float("nan")
+    )
+    if not np.isfinite(t_curve_ref) or t_curve_ref <= 0.0:
+        t_curve_ref = _integration_time_s_for_record(record)
+    time_scale = (
+        math.sqrt(float(integration_time_s) / t_curve_ref)
+        if t_curve_ref > 0.0
+        else 1.0
+    )
+    return float(
+        target_snr
+        * reflected_contrast
+        / contrast_limit
+        * math.sqrt(max(jmag_flux_scale, 0.0))
+        * time_scale
+    )
+
+
 def _contrast_limit_at(record: RunRecord | None, separation_mas: float) -> float | None:
     if record is None:
         return None
@@ -2420,7 +3678,7 @@ def _contrast_limit_at(record: RunRecord | None, separation_mas: float) -> float
     contrast = np.asarray(curve["contrast"], dtype=np.float64)
     mask = np.isfinite(sep) & np.isfinite(contrast) & (sep > 0) & (contrast > 0)
     if not mask.any():
-        return None
+        return float("nan")
     return _interp_gapped(sep, contrast, mask, separation_mas)
 
 
@@ -2495,12 +3753,15 @@ def _stellar_rate_hz(record: RunRecord | None) -> float:
     rate = _first_float(performance, "stellar_rate_hz_total", default=float("nan"))
     if np.isfinite(rate) and rate > 0.0:
         return float(rate)
-    for payload in record.result.state.results.components.values():
+    for payload in reversed(tuple(record.result.state.results.components.values())):
         if not isinstance(payload, Mapping):
             continue
-        if payload.get("port_rates") is None or payload.get("port_labels") is None:
+        raw_rates = payload.get("uncapped_port_rates")
+        if raw_rates is None:
+            raw_rates = payload.get("port_rates")
+        if raw_rates is None or payload.get("port_labels") is None:
             continue
-        rates = np.asarray(payload["port_rates"], dtype=np.float64)
+        rates = np.asarray(raw_rates, dtype=np.float64)
         labels = tuple(str(label) for label in payload["port_labels"])
         if rates.shape != (len(labels),):
             continue
@@ -2635,9 +3896,21 @@ def _characterization_rates_for_planet(
     fallback_leakage_rate_hz: float,
     stellar_rate_scale: float = 1.0,
     curve_expected: bool = False,
+    host_record: RunRecord | None = None,
+    char_meta_record: RunRecord | None = None,
+    host_stellar_rate_scale: float | None = None,
 ) -> tuple[float, float, float, float]:
     """Return (planet_rate_hz, leakage_rate_hz, char_snr, char_max_R)."""
 
+    effective_host = record if host_record is None else host_record
+    effective_char_meta = (
+        effective_host if char_meta_record is None else char_meta_record
+    )
+    effective_host_scale = (
+        float(stellar_rate_scale)
+        if host_stellar_rate_scale is None
+        else float(host_stellar_rate_scale)
+    )
     curve_estimate = _characterization_curve_estimate_for_planet(
         record=record,
         char=char,
@@ -2645,6 +3918,9 @@ def _characterization_rates_for_planet(
         planet_contrast=planet_contrast,
         planet_separation_mas=planet_separation_mas,
         stellar_rate_scale=stellar_rate_scale,
+        host_record=effective_host,
+        char_meta_record=effective_char_meta,
+        host_stellar_rate_scale=effective_host_scale,
     )
     if curve_estimate is not None:
         return curve_estimate
@@ -2672,10 +3948,15 @@ def _characterization_rates_for_planet(
     if not _characterization_component_converged(char):
         return float("nan"), float("nan"), float("nan"), float("nan")
 
-    stellar_rate_hz = float(stellar_rate_scale) * _first_float(
+    char_scale = (
+        effective_host_scale
+        if effective_char_meta is effective_host
+        else float(stellar_rate_scale)
+    )
+    stellar_rate_hz = char_scale * _first_float(
         char,
         "detected_stellar_rate_hz",
-        default=_stellar_rate_hz(record),
+        default=_stellar_rate_hz(effective_char_meta),
     )
     throughput = _first_float(char, "spectro_throughput", default=0.0)
     planet_to_star_ratio = _spectro_design_planet_to_star_ratio(char)
@@ -2699,11 +3980,12 @@ def _characterization_rates_for_planet(
     )
     leakage_rate_hz = stellar_rate_hz * max(float(leak_fraction), 0.0)
 
-    integration_time_s = _integration_time_s_for_record(record)
+    integration_time_s = _FOUR_HOURS_S
+    char_meta_time_s = _integration_time_s_for_record(effective_char_meta)
     n_spectro_ports = _spectro_port_count(char)
     dark_rate_hz_per_port = _char_dark_rate_hz_per_port(
         char,
-        integration_time_s=integration_time_s,
+        integration_time_s=char_meta_time_s,
         n_spectro_ports=n_spectro_ports,
     )
     sky_rate_hz_per_port = _first_float(
@@ -2713,10 +3995,31 @@ def _characterization_rates_for_planet(
     )
     null_instability = _first_float(char, "null_instability", default=0.0)
     eps_systematic = _first_float(char, "eps_systematic", default=null_instability)
-    servo_bw_hz = _first_float(char, "servo_bw_hz", default=_frame_rate_hz(record))
-    with_fringe_tracking = servo_bw_hz > 0.0
+    servo_bw_hz = _first_float(
+        char, "servo_bw_hz", default=_frame_rate_hz(effective_host)
+    )
+    raw_fast_bw = char.get("systematic_fast_bandwidth_hz")
+    fast_bw_hz = (
+        float(raw_fast_bw)
+        if raw_fast_bw is not None and np.isfinite(float(raw_fast_bw))
+        else None
+    )
+    static_var_frac = min(
+        max(_first_float(char, "systematic_static_variance_fraction", default=0.0), 0.0),
+        1.0,
+    )
+    with_fringe_tracking = bool(
+        char.get(
+            "with_fringe_tracking",
+            servo_bw_hz > 0.0
+            or (0.0 <= static_var_frac < 1.0 and fast_bw_hz is not None and fast_bw_hz > 0.0),
+        )
+    )
 
     drift_fraction, drift_tau_s = _char_drift(None, char)
+    from nullsim.physics.systematic_bandwidth import (
+        equivalent_bandwidth_at_exposure_hz,
+    )
     from nullsim.stages.performance.standard import _compute_snr
 
     snr = _compute_snr(
@@ -2728,12 +4031,21 @@ def _characterization_rates_for_planet(
         integration_time_s=integration_time_s,
         eps=eps_systematic,
         with_fringe_tracking=with_fringe_tracking,
-        servo_bw_hz=servo_bw_hz if servo_bw_hz > 0.0 else 1.0,
+        servo_bw_hz=servo_bw_hz if servo_bw_hz > 0.0 else 0.0,
+        static_variance_fraction=static_var_frac,
+        fast_servo_bw_hz=fast_bw_hz,
         drift_eps=drift_fraction,
         drift_correlation_time_s=drift_tau_s,
     )["snr"]
+    bw_for_r_hz = equivalent_bandwidth_at_exposure_hz(
+        servo_bw_hz=servo_bw_hz,
+        static_variance_fraction=static_var_frac,
+        fast_bandwidth_hz=fast_bw_hz,
+        integration_time_s=integration_time_s,
+        with_fringe_tracking=with_fringe_tracking,
+    )
     max_resolving_power = _char_max_resolving_power(
-        record,
+        effective_host,
         planet_rate_hz=planet_rate_hz,
         leakage_rate_hz=leakage_rate_hz,
         dark_rate_hz_per_port=dark_rate_hz_per_port,
@@ -2741,7 +4053,7 @@ def _characterization_rates_for_planet(
         n_spectro_ports=n_spectro_ports,
         integration_time_s=integration_time_s,
         eps_systematic=eps_systematic,
-        servo_bw_hz=servo_bw_hz,
+        servo_bw_hz=bw_for_r_hz,
         char=char,
     )
     return (
@@ -2760,6 +4072,9 @@ def _characterization_curve_estimate_for_planet(
     planet_contrast: float,
     planet_separation_mas: float | None,
     stellar_rate_scale: float = 1.0,
+    host_record: RunRecord | None = None,
+    char_meta_record: RunRecord | None = None,
+    host_stellar_rate_scale: float | None = None,
 ) -> tuple[float, float, float, float] | None:
     if char_curve is None or planet_separation_mas is None:
         return None
@@ -2773,22 +4088,47 @@ def _characterization_curve_estimate_for_planet(
     if not is_feasible:
         return float("nan"), float("nan"), float("nan"), float("nan")
 
-    stellar_rate_hz = float(stellar_rate_scale) * _first_float(
-        char_curve,
-        "detected_stellar_rate_hz",
-        default=_first_float(char, "detected_stellar_rate_hz", default=_stellar_rate_hz(record)),
+    effective_host = record if host_record is None else host_record
+    effective_char_meta = (
+        effective_host if char_meta_record is None else char_meta_record
     )
+    effective_host_scale = (
+        float(stellar_rate_scale)
+        if host_stellar_rate_scale is None
+        else float(host_stellar_rate_scale)
+    )
+    # Match each stellar-rate source to its own cell's flux scale so a host
+    # cell's rate is never multiplied by a donor cell's scale factor.
+    curve_stellar = _first_float(
+        char_curve, "detected_stellar_rate_hz", default=float("nan"),
+    )
+    char_stellar = _first_float(
+        char, "detected_stellar_rate_hz", default=float("nan"),
+    )
+    if np.isfinite(curve_stellar) and curve_stellar > 0.0:
+        stellar_rate_hz = float(stellar_rate_scale) * float(curve_stellar)
+    elif np.isfinite(char_stellar) and char_stellar > 0.0:
+        char_scale = (
+            effective_host_scale
+            if effective_char_meta is effective_host
+            else float(stellar_rate_scale)
+        )
+        stellar_rate_hz = char_scale * float(char_stellar)
+    else:
+        stellar_rate_hz = effective_host_scale * _stellar_rate_hz(effective_host)
+
     planet_rate_hz = (
         stellar_rate_hz * float(planet_contrast) * max(float(throughput), 0.0)
     )
     leakage_rate_hz = stellar_rate_hz * max(float(leak_fraction), 0.0)
 
-    integration_time_s = _integration_time_s_for_record(record)
+    integration_time_s = _FOUR_HOURS_S
+    char_meta_time_s = _integration_time_s_for_record(effective_char_meta)
     n_spectro_ports = _spectro_port_count(char or char_curve)
     dark_rate_hz_per_port = (
         _char_dark_rate_hz_per_port(
             char,
-            integration_time_s=integration_time_s,
+            integration_time_s=char_meta_time_s,
             n_spectro_ports=n_spectro_ports,
         )
         if char is not None
@@ -2813,15 +4153,63 @@ def _characterization_curve_estimate_for_planet(
         planet_separation_mas,
         default=_first_float(char, "eps_systematic", default=null_instability),
     )
-    servo_bw_hz = _first_float(
+    servo_bw_hz = _curve_value_at_separation(
         char_curve,
         "servo_bw_hz",
-        "effective_systematic_bandwidth_hz",
-        default=_first_float(char, "servo_bw_hz", default=_frame_rate_hz(record)),
+        planet_separation_mas,
+        default=_first_float(
+            char_curve,
+            "effective_systematic_bandwidth_hz",
+            default=_first_float(
+                char, "servo_bw_hz", default=_frame_rate_hz(effective_host),
+            ),
+        ),
     )
-    with_fringe_tracking = servo_bw_hz > 0.0
+    fast_bw_default = _first_float(
+        char_curve,
+        "systematic_fast_bandwidth_hz",
+        default=_first_float(char, "systematic_fast_bandwidth_hz", default=float("nan")),
+    )
+    fast_bw_val = _curve_value_at_separation(
+        char_curve,
+        "systematic_fast_bandwidth_hz",
+        planet_separation_mas,
+        default=fast_bw_default,
+    )
+    fast_bw_hz = float(fast_bw_val) if np.isfinite(fast_bw_val) else None
+    static_var_frac = min(
+        max(
+            _curve_value_at_separation(
+                char_curve,
+                "systematic_static_variance_fraction",
+                planet_separation_mas,
+                default=_first_float(
+                    char_curve,
+                    "systematic_static_variance_fraction",
+                    default=_first_float(
+                        char, "systematic_static_variance_fraction", default=0.0
+                    ),
+                ),
+            ),
+            0.0,
+        ),
+        1.0,
+    )
+    with_ft_default = (
+        servo_bw_hz > 0.0
+        or (0.0 <= static_var_frac < 1.0 and fast_bw_hz is not None and fast_bw_hz > 0.0)
+    )
+    if "with_fringe_tracking" in char_curve:
+        with_fringe_tracking = bool(char_curve["with_fringe_tracking"])
+    elif char is not None and "with_fringe_tracking" in char:
+        with_fringe_tracking = bool(char["with_fringe_tracking"])
+    else:
+        with_fringe_tracking = with_ft_default
 
     drift_fraction, drift_tau_s = _char_drift(char_curve, char)
+    from nullsim.physics.systematic_bandwidth import (
+        equivalent_bandwidth_at_exposure_hz,
+    )
     from nullsim.stages.performance.standard import _compute_snr
 
     snr = _compute_snr(
@@ -2833,12 +4221,21 @@ def _characterization_curve_estimate_for_planet(
         integration_time_s=integration_time_s,
         eps=eps_systematic,
         with_fringe_tracking=with_fringe_tracking,
-        servo_bw_hz=servo_bw_hz if servo_bw_hz > 0.0 else 1.0,
+        servo_bw_hz=servo_bw_hz if servo_bw_hz > 0.0 else 0.0,
+        static_variance_fraction=static_var_frac,
+        fast_servo_bw_hz=fast_bw_hz,
         drift_eps=drift_fraction,
         drift_correlation_time_s=drift_tau_s,
     )["snr"]
+    bw_for_r_hz = equivalent_bandwidth_at_exposure_hz(
+        servo_bw_hz=servo_bw_hz,
+        static_variance_fraction=static_var_frac,
+        fast_bandwidth_hz=fast_bw_hz,
+        integration_time_s=integration_time_s,
+        with_fringe_tracking=with_fringe_tracking,
+    )
     max_resolving_power = _char_max_resolving_power(
-        record,
+        effective_host,
         planet_rate_hz=planet_rate_hz,
         leakage_rate_hz=leakage_rate_hz,
         dark_rate_hz_per_port=dark_rate_hz_per_port,
@@ -2846,7 +4243,7 @@ def _characterization_curve_estimate_for_planet(
         n_spectro_ports=n_spectro_ports,
         integration_time_s=integration_time_s,
         eps_systematic=eps_systematic,
-        servo_bw_hz=servo_bw_hz,
+        servo_bw_hz=bw_for_r_hz,
         char=char,
         char_curve=char_curve,
     )
@@ -2915,9 +4312,54 @@ def _char_curve_rescaled_to_cell(
     curve = dict(donor_curve)
     if donor_spectro is None or cell_spectro is None:
         return curve
-    for key in ("servo_bw_hz", "with_fringe_tracking"):
+    for key in (
+        "servo_bw_hz",
+        "with_fringe_tracking",
+        "systematic_fast_bandwidth_hz",
+        "systematic_static_variance_fraction",
+    ):
         if cell_spectro.get(key) is not None:
             curve[key] = cell_spectro[key]
+        elif key in ("systematic_fast_bandwidth_hz", "systematic_static_variance_fraction"):
+            curve.pop(key, None)
+            curve.pop(f"{key}_per_anchor", None)
+    bw_per_anchor = _payload_vector(curve, "servo_bw_hz_per_anchor")
+    if bw_per_anchor is not None and cell_spectro.get("servo_bw_hz") is not None:
+        cell_bw = float(cell_spectro["servo_bw_hz"])
+        donor_bw = _first_float(donor_spectro, "servo_bw_hz", default=0.0)
+        if cell_bw <= 0.0:
+            if donor_bw > 0.0:
+                curve["servo_bw_hz_per_anchor"] = np.zeros_like(bw_per_anchor)
+        elif donor_bw > 0.0:
+            curve["servo_bw_hz_per_anchor"] = bw_per_anchor * (cell_bw / donor_bw)
+        else:
+            curve.pop("servo_bw_hz_per_anchor", None)
+    fast_bw_per_anchor = _payload_vector(curve, "systematic_fast_bandwidth_hz_per_anchor")
+    if (
+        fast_bw_per_anchor is not None
+        and cell_spectro.get("systematic_fast_bandwidth_hz") is not None
+    ):
+        cell_fast_bw = float(cell_spectro["systematic_fast_bandwidth_hz"])
+        donor_fast_bw = _first_float(
+            donor_spectro,
+            "systematic_fast_bandwidth_hz",
+            default=_first_float(donor_spectro, "servo_bw_hz", default=0.0),
+        )
+        if not bool(cell_spectro.get("with_fringe_tracking", True)):
+            curve["systematic_fast_bandwidth_hz_per_anchor"] = np.zeros_like(
+                fast_bw_per_anchor
+            )
+        elif cell_fast_bw <= 0.0:
+            if donor_fast_bw > 0.0:
+                curve["systematic_fast_bandwidth_hz_per_anchor"] = np.zeros_like(
+                    fast_bw_per_anchor
+                )
+        elif donor_fast_bw > 0.0:
+            curve["systematic_fast_bandwidth_hz_per_anchor"] = fast_bw_per_anchor * (
+                cell_fast_bw / donor_fast_bw
+            )
+        else:
+            curve.pop("systematic_fast_bandwidth_hz_per_anchor", None)
 
     old_leak = _payload_vector(curve, "spectro_leak_fraction_per_anchor")
     new_leak = old_leak
@@ -2963,11 +4405,106 @@ def _char_curve_rescaled_to_cell(
         curve["null_instability_per_anchor"] = new_ni
         curve["eps_systematic_per_anchor"] = new_eps
         curve["eps_systematic"] = float(np.nanmedian(new_eps))
+        if cell_spectro.get("systematic_static_variance_fraction") is not None:
+            cell_static = min(
+                max(float(cell_spectro["systematic_static_variance_fraction"]), 0.0),
+                1.0,
+            )
+            donor_static_arr = _payload_vector(
+                curve, "systematic_static_variance_fraction_per_anchor"
+            )
+            donor_static_val = _first_float(
+                donor_spectro, "systematic_static_variance_fraction", default=float("nan")
+            )
+            if cell_static <= 0.0:
+                if (
+                    donor_static_arr is not None
+                    and donor_static_arr.shape == new_eps.shape
+                    and np.isfinite(donor_static_val)
+                    and donor_static_val <= 0.0
+                ):
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        donor_instab_share = np.where(
+                            eps > 0.0,
+                            np.minimum(1.0, ((ni / nsc) / eps) ** 2),
+                            0.0,
+                        )
+                        new_instab_share = np.where(
+                            new_eps > 0.0,
+                            np.minimum(1.0, ((new_ni / nsc) / new_eps) ** 2),
+                            0.0,
+                        )
+                        donor_anchor_raw = np.where(
+                            donor_instab_share > 0.0,
+                            np.clip(donor_static_arr / donor_instab_share, 0.0, 1.0),
+                            donor_static_arr,
+                        )
+                    curve["systematic_static_variance_fraction_per_anchor"] = np.clip(
+                        donor_anchor_raw * new_instab_share, 0.0, 1.0
+                    )
+                else:
+                    curve["systematic_static_variance_fraction_per_anchor"] = np.zeros_like(
+                        new_eps
+                    )
+            else:
+                def _raw_static_share(spec: Mapping[str, Any], total_s: float) -> float:
+                    s_eps = _first_float(spec, "eps_systematic", default=0.0)
+                    s_ni = _first_float(spec, "null_instability", default=0.0)
+                    s_nsc = max(
+                        _first_float(spec, "nsc_systematic_reduction", default=nsc),
+                        1.0e-12,
+                    )
+                    if s_eps > 0.0 and s_ni > 0.0:
+                        share = min(1.0, ((s_ni / s_nsc) / s_eps) ** 2)
+                        return min(1.0, total_s / share) if share > 0.0 else total_s
+                    return total_s
+
+                cell_raw_static = _raw_static_share(cell_spectro, cell_static)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    anchor_instab_share = np.where(
+                        new_eps > 0.0,
+                        np.minimum(1.0, ((new_ni / nsc) / new_eps) ** 2),
+                        0.0,
+                    )
+                if (
+                    donor_static_arr is not None
+                    and donor_static_arr.shape == new_eps.shape
+                    and np.isfinite(donor_static_val)
+                    and donor_static_val > 0.0
+                ):
+                    donor_raw_static = _raw_static_share(
+                        donor_spectro, min(max(donor_static_val, 0.0), 1.0)
+                    )
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        donor_instab_share = np.where(
+                            eps > 0.0,
+                            np.minimum(1.0, ((ni / nsc) / eps) ** 2),
+                            0.0,
+                        )
+                        donor_anchor_raw = np.where(
+                            donor_instab_share > 0.0,
+                            np.clip(donor_static_arr / donor_instab_share, 0.0, 1.0),
+                            np.clip(donor_static_arr, 0.0, 1.0),
+                        )
+                    scale_s = (
+                        cell_raw_static / donor_raw_static
+                        if donor_raw_static > 0.0
+                        else 1.0
+                    )
+                    anchor_raw_static = np.clip(donor_anchor_raw * scale_s, 0.0, 1.0)
+                else:
+                    anchor_raw_static = np.full_like(new_eps, cell_raw_static)
+                curve["systematic_static_variance_fraction_per_anchor"] = np.clip(
+                    anchor_raw_static * anchor_instab_share,
+                    0.0,
+                    1.0,
+                )
         return curve
 
     if cell_spectro.get("eps_systematic") is not None:
         curve["eps_systematic"] = cell_spectro["eps_systematic"]
     curve.pop("eps_systematic_per_anchor", None)
+    curve.pop("systematic_static_variance_fraction_per_anchor", None)
     return curve
 
 
@@ -3013,7 +4550,7 @@ def _characterization_curve_feasible_mask(
             mask &= success_mask
 
     if bool(payload.get("enforce_null_constraint", False)):
-        tolerance = _characterization_feasibility_tolerance(payload)
+        tolerance = _characterization_feasibility_tolerance_per_anchor(payload, shape)
         for key in (
             "optimization_constraint_margin_per_anchor",
             "full_band_constraint_margin_per_anchor",
@@ -3022,6 +4559,26 @@ def _characterization_curve_feasible_mask(
             if margins is not None and margins.shape == shape:
                 mask &= margins >= -tolerance
     return mask
+
+
+def _characterization_feasibility_tolerance_per_anchor(
+    payload: Mapping[str, Any],
+    shape: tuple[int, ...],
+) -> np.ndarray:
+    """Per-anchor feasibility tolerance gated on each anchor's realized floor."""
+
+    null_floor = _first_float(payload, "null_floor", default=0.0)
+    base_tol = 0.01 * null_floor if null_floor > 0.0 else 0.0
+    per_anchor_floor = _payload_vector(payload, "realized_spectro_floor_per_anchor")
+    if per_anchor_floor is not None and per_anchor_floor.shape == shape:
+        tol = np.full(shape, base_tol, dtype=np.float64)
+        if null_floor > 0.0:
+            valid = np.isfinite(per_anchor_floor) & (per_anchor_floor > null_floor)
+            tol = np.where(valid, np.maximum(tol, per_anchor_floor - null_floor), tol)
+        return tol
+    return np.full(
+        shape, _characterization_feasibility_tolerance(payload), dtype=np.float64
+    )
 
 
 def _characterization_component_converged(payload: Mapping[str, Any]) -> bool:

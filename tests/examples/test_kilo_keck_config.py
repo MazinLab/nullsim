@@ -225,3 +225,20 @@ def test_kilo_keck_requests_applicable_baseline_plots() -> None:
     assert (
         config["output"]["null_transmission_map"]["include_angular_coupling"] is True
     )
+
+
+def test_kilo_keck_6_upgraded_loads_and_builds_pipeline() -> None:
+    """The upgraded KILO N=6 config validates and builds all stages cleanly."""
+
+    from nullsim.config.loader import load_config
+    from nullsim.pipeline.runner import build_stage_instances
+
+    upgraded_path = CONFIG_PATH.parent / "kilo_keck_6_upgraded.toml"
+    cfg = load_config(upgraded_path)
+    stages = build_stage_instances(cfg)
+    stage_ids = [s.context.instance_id for s in stages]
+    assert "ao" in stage_ids
+    assert "chip_opt" in stage_ids
+    assert "fringe_tracking" in stage_ids
+    assert "sensitivity" in stage_ids
+    assert "pdi" in stage_ids
