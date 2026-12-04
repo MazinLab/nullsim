@@ -388,11 +388,13 @@ and the CLI resolves names against the shared registry.
   emitted set is recorded in `paper_manifest.json`. The exoplanet survey
   tables price each host's own stellar disk on the cells bracketing it
   (`_bracketing_cells`): the two J cells around the host, each scaled to its
-  flux, with log SNR and the rate columns interpolated linearly in J
-  (`_combine_cell_rows`); at each J the chips tuned just below and just above
-  the host's diameter, each mode keeping the better SNR. A host on a cell, or
-  beyond the grid in J or diameter, takes the single nearest cell
-  (`_nearest_record`). Each priced chip interpolates the stages' published
+  flux, and at each J the chips tuned just below and just above the host's
+  diameter. A host on a cell or beyond the grid takes one cell on that axis;
+  the other axis can still bracket. `_combine_cell_rows` lets each mode pick
+  its chip per J level (valid before invalid, disk correction applied before
+  not, then higher SNR) and builds every column of the mode from its valid
+  levels only, log-linear in J for positive values and linear for signed ones.
+  Each priced chip interpolates the stages' published
   disk-vs-diameter arrays to the host diameter as a local power law in the
   excess over the point-source entry (`_interp_disk_vs_diameter`). Detection
   composes chip plus disk, then `effective_null_override`, the
@@ -401,8 +403,10 @@ and the CLI resolves names against the shared registry.
   the stage's own rule (`_host_null_verdict`). Columns `star_disk_source`,
   `host_disk_mas`, `assumed_star_disk_mas` (diameter evaluated, clamped to
   the grid), `host_archive_radii_rsun`, `disk_null_floor`, `cell_disk_mas`,
-  `char_cell_disk_mas`, `cell_jmag_lo`/`_hi`, `cell_jmag_weight_hi`,
-  `det_chip_choice`, and `char_chip_choice` record the inputs. Between
+  `char_cell_disk_mas`, `char_chip_disk_mas`, `cell_jmag`, `char_cell_jmag`,
+  `cell_jmag_lo`/`_hi`, `det_jmag_weight_hi`, `char_jmag_weight_hi`,
+  `det_chip_choice`, `char_chip_choice`, and `char_star_disk_source` record
+  the inputs; PDI rows carry each mode's chip and look it up again by it. Between
   characterization anchors the curve is interpolated linearly (a chord, about
   15% below an exact retune mid-interval on the upgraded design). The catalog's
   `phase_convention` selects the Lambert phase factor.

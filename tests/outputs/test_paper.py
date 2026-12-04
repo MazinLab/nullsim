@@ -936,8 +936,12 @@ def test_survey_rows_rescale_borrowed_char_floor_and_flag_rows(
 
     rows = _survey_rows(collection)
     borrowed = [r for r in rows if 6.0 <= float(r["host_jmag"] or 0.0) < 7.0]
-    native = [r for r in rows if 3.0 < float(r["host_jmag"] or 99.0) < 5.0]
-    assert borrowed and native
+    native = [r for r in rows if 3.0 < float(r["host_jmag"] or 99.0) < 4.0]
+    # Between 4 and 6 the J = 6 level contributes a curve borrowed from J = 4,
+    # and the row records that donor although the J = 4 level is nearer.
+    blended = [r for r in rows if 4.0 < float(r["host_jmag"] or 0.0) < 5.0
+               and 0.0 < r["char_jmag_weight_hi"] < 1.0]
+    assert borrowed and native and blended
     for row in borrowed:
         stellar = 1.0e6 * 10.0 ** (-0.4 * (row["host_jmag"] - 4.0))
         # static 1e-7 + floor 2e-6 x (3e-5 / 1e-5)
@@ -946,6 +950,9 @@ def test_survey_rows_rescale_borrowed_char_floor_and_flag_rows(
         assert row["host_jmag_outside_sweep"] == int(row["host_jmag"] > 6.0)
     for row in native:
         assert np.isnan(row["char_floor_scaled_from_jmag"])
+    for row in blended:
+        assert row["char_floor_scaled_from_jmag"] == 4.0
+        assert "curve from J 4" in row["char_chip_choice"]
 
     caption = _latex_characterization_table({"Rocky": borrowed[:1]})
     assert "retuned spectro floors" in caption
@@ -1238,10 +1245,12 @@ def test_survey_rows_scale_snr_det_to_host_jmag_and_preserve_host_char(
     peg = by_name["51 Peg b"]
     unscaled_snr = 5.0 * peg["reflected_contrast"] / 1.0e-7
     assert peg["snr_det_4h"] < unscaled_snr
-    # Host near J=6 borrows J=4 curve but keeps J=6's own char_spectro_throughput (0.25, not 0.40).
+    # Hosts near J=6 borrow the J=4 curve: the throughput column is the curve
+    # anchors' at the planet (0.5), the one that priced the SNR, not either
+    # cell's scalar retune (0.25, 0.40); the metadata stays the host cell's.
     borrowed = [r for r in rows if 5.2 < float(r["host_jmag"] or 0.0) < 6.8]
     assert borrowed
-    assert borrowed[0]["char_spectro_throughput"] == pytest.approx(0.25)
+    assert borrowed[0]["char_spectro_throughput"] == pytest.approx(0.5)
     assert borrowed[0]["char_metadata_from_donor"] == 0
 
 
@@ -1825,15 +1834,17 @@ def test_survey_characterization_reads_host_disk_from_stage_arrays(tmp_path: Pat
     leak_at_sep = np.interp(row["ang_sep_mas"], anchor_seps, host_static + floor)
     scale = 10.0 ** (-0.4 * (row["host_jmag"] - 4.0))
     # A payload without candidate validity: the legacy verdict is labeled.
-    assert row["star_disk_source"].startswith("archive_st_rad; characterization curve legacy")
+    assert row["char_star_disk_source"].startswith(
+        "archive_st_rad; characterization curve legacy"
+    )
+    assert row["star_disk_source"] == "archive_st_rad"
     assert row["char_leakage_rate"] == pytest.approx(scale * rates.sum() * leak_at_sep, rel=1e-9)
     assert row["char_disk_leak"] == pytest.approx(spectro_vs_d[i_host].mean(), rel=1e-12)
     assert row["char_design_disk_leak"] == pytest.approx(
         spectro_vs_d[i_host, [1, 2]].mean(), rel=1e-12
     )
-    assert row["char_spectro_leak_fraction"] == pytest.approx(
-        spectro_vs_d[i_host] @ weights + 2.0e-6, rel=1e-12
-    )
+    # The curve priced the SNR, so the leak fraction is its anchors' at the planet.
+    assert row["char_spectro_leak_fraction"] == pytest.approx(leak_at_sep, rel=1e-12)
 
     # Feasibility is judged at the host: an anchor whose host static leak
     # exceeds the null floor drops out although it passed for the scene star.
@@ -2116,57 +2127,143 @@ def _cell(tmp_path: Path, config, jmag: float, disk_mas: float, results: Results
     )
 
 
-def _graded_results(disk_mas: float, *, throughput: float = 1.0, null: float = 1.0) -> Results:
-    """Survey cell payloads with the planet throughput and the null scaled."""
+def _graded_results(
+    disk_mas: float,
+    *,
+    throughput: float = 1.0,
+    null: float = 1.0,
+    disk: float = 1.0,
+    char_throughput: float | None = None,
+    disk_arrays: bool = True,
+    max_sep_mas: float = 400.0,
+) -> Results:
+    """Survey cell payloads: planet throughput, null, and disk response scaled.
+
+    ``disk`` scales the chip's disk response, so each chip has its own;
+    ``char_throughput`` adds a characterization curve with that anchor
+    throughput and its own disk response; ``max_sep_mas`` truncates the
+    sensitivity grid so planets beyond it are out of range.
+    """
 
     sens = _sensitivity_with_disk_arrays()
-    sens["stellar_diameter_mas"] = disk_mas
-    sens["planet_throughputs"] = throughput * np.asarray(sens["planet_throughputs"])
-    for key in (
-        "effective_null_before_residual_starlight",
-        "effective_null_with_disk_by_separation",
-        "realized_null_depth_kilo",
-    ):
-        sens[key] = null * np.asarray(sens[key])
-    return (
+    keep = np.asarray(sens["separations_mas"]) <= max_sep_mas
+    floors = disk * np.asarray(sens["disk_null_floor_vs_diameter"])
+    floor = disk * sens["disk_null_floor"]
+    sens.update(
+        stellar_diameter_mas=disk_mas,
+        separations_mas=np.asarray(sens["separations_mas"])[keep],
+        planet_throughputs=throughput * np.asarray(sens["planet_throughputs"])[keep],
+        disk_null_floor=floor,
+        disk_null_floor_vs_diameter=floors,
+        effective_null_before_residual_starlight=null * 2.0e-5 + floor,
+        effective_null_with_disk_by_separation=np.full(int(keep.sum()), null * 2.0e-5 + floor),
+        realized_null_depth_kilo=null * 2.0e-5,
+    )
+    if not disk_arrays:
+        for key in ("disk_floor_diameters_mas", "disk_null_floor_vs_diameter"):
+            sens.pop(key)
+    results = (
         Results()
         .add_component("performance.standard", dict(_PERFORMANCE_PAYLOAD))
         .add_component("sensitivity.detection_curve", sens)
     )
+    if char_throughput is None:
+        return results
+    diameters = np.array([0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 50.0])
+    anchors = np.array([10.0, 30.0, 60.0, 100.0])
+    rates = np.array([1.0, 2.0]) * 1.0e8
+    leak_vs_d = disk * np.einsum("a,d,l->adl", np.ones(4), diameters**2, [1.0, 2.0]) * 1.0e-7
+    static = np.interp(disk_mas, diameters, leak_vs_d[0] @ (rates / rates.sum())) * np.ones(4)
+    curve = {
+        "separations_mas": anchors,
+        "spectro_throughput_per_anchor": np.full(4, char_throughput),
+        "spectro_static_leak_fraction_per_anchor": static,
+        "realized_spectro_floor_per_anchor": np.full(4, 2.0e-6),
+        "spectro_leak_fraction_per_anchor": static + 2.0e-6,
+        "optimization_success_per_anchor": np.ones(4, dtype=bool),
+        "enforce_null_constraint": False,
+        "eps_systematic": 0.0,
+        "detected_stellar_rate_hz": float(rates.sum()),
+        "detected_stellar_rate_by_wavelength_hz": rates,
+        "disk_leak_diameters_mas": diameters,
+        "anchor_disk_leak_per_wl_vs_diameter": leak_vs_d,
+        "spectro_indices": np.array([1], dtype=np.intp),
+    }
+    return results.add_component("characterization.detection_curve", curve)
 
 
-def _survey_by_name(tmp_path: Path, cells: list[tuple[float, float, Results]]) -> dict:
+def _survey_by_name(
+    tmp_path: Path, cells: list[tuple[float, float, Results]], config=None
+) -> dict:
     import nullsim.outputs.paper as paper
 
-    _, collection = _survey_record(tmp_path, Results())
-    config = collection.config
+    if config is None:
+        _, collection = _survey_record(tmp_path, Results())
+        config = collection.config
     records = tuple(_cell(tmp_path, config, j, d, res) for j, d, res in cells)
     two = RunCollection(config=config, records=records, output_dir=tmp_path)
     return {r["name"]: r for r in paper._survey_rows(two)}
 
 
-@pytest.mark.parametrize("better", [2.0, 4.0])
-def test_survey_prices_hosts_on_the_better_bracketing_diameter_chip(
-    tmp_path: Path, better: float
+@pytest.mark.parametrize("det_better, char_better", [(2.0, 4.0), (4.0, 2.0)])
+def test_survey_modes_choose_their_bracketing_chips_independently(
+    tmp_path: Path, det_better: float, char_better: float
 ) -> None:
-    """tau Cet (2.14 mas) between chips tuned for 2 and 4 mas takes whichever
-    chip gives the higher SNR; GJ 581 (0.45 mas, below the grid) and alf Tau
-    (20.5 mas, above it) keep the single edge cell, alf Tau labeled beyond."""
+    """tau Cet (2.14 mas) between chips tuned for 2 and 4 mas, each with its
+    own disk response: detection and characterization each take the chip with
+    the higher SNR, and each mode's price equals that chip priced alone (so
+    the chosen chip's own response was used). GJ 581 (0.45 mas, below the
+    grid) and alf Tau (20.5 mas, above it) keep the edge chip; only alf Tau is
+    labeled beyond the grid."""
 
-    rows = _survey_by_name(tmp_path, [
-        (4.0, d, _graded_results(d, throughput=2.0 if d == better else 1.0))
-        for d in (0.5, 2.0, 4.0)
-    ])
+    def cell(d: float) -> tuple[float, float, Results]:
+        return (4.0, d, _graded_results(
+            d, throughput=2.0 if d == det_better else 1.0, disk=1.0 + d,
+            char_throughput=0.6 if d == char_better else 0.3,
+        ))
+
+    rows = _survey_by_name(tmp_path, [cell(d) for d in (0.5, 2.0, 4.0)])
     tau = rows["tau Cet g"]
-    assert tau["cell_disk_mas"] == better
-    assert tau["det_chip_choice"] == f"J 4: {better:g} mas chip of 4/2"
-    assert rows["GJ 581 b"]["cell_disk_mas"] == 0.5
+    det_alone = _survey_by_name(tmp_path, [cell(det_better)])["tau Cet g"]
+    char_alone = _survey_by_name(tmp_path, [cell(char_better)])["tau Cet g"]
+    assert tau["cell_disk_mas"] == det_better
+    assert tau["char_chip_disk_mas"] == char_better
+    assert tau["det_chip_choice"] == f"J 4: {det_better:g} mas chip of 4/2"
+    assert tau["char_chip_choice"] == f"J 4: {char_better:g} mas chip of 4/2"
+    for key in ("snr_det_4h", "leakage_rate_dark", "disk_null_floor"):
+        assert tau[key] == det_alone[key]
+    for key in ("char_snr_4h", "char_leakage_rate", "char_spectro_throughput"):
+        assert tau[key] == char_alone[key]
+    assert "beyond" not in tau["star_disk_source"] + tau["char_star_disk_source"]
     assert rows["GJ 581 b"]["det_chip_choice"] == "J 4: 0.5 mas chip of 0.5"
     assert rows["alf Tau b"]["cell_disk_mas"] == 4.0
     assert "beyond the retuned grid" in rows["alf Tau b"]["star_disk_source"]
-    assert "just below and just above its diameter" in _latex_exoplanet_table(
+    assert "just below and just above it" in _latex_exoplanet_table(
         {"Rocky": [tau], "Neptune-like": [rows["GJ 581 b"]]}
     )
+
+
+def test_survey_chip_choice_respects_correction_and_validity(tmp_path: Path) -> None:
+    """A chip whose disk response is missing (no correction to the host) loses
+    to a corrected one despite twice the throughput; with no characterization
+    stage, characterization follows detection's chip; a host whose separation
+    neither chip covers names no chip."""
+
+    rows = _survey_by_name(tmp_path, [
+        (4.0, 2.0, _graded_results(2.0, throughput=2.0, disk_arrays=False)),
+        (4.0, 4.0, _graded_results(4.0)),
+    ])
+    tau = rows["tau Cet g"]
+    assert tau["det_chip_choice"] == "J 4: 4 mas chip of 4/2"
+    assert tau["char_chip_disk_mas"] == tau["cell_disk_mas"] == 4.0
+
+    narrow = _survey_by_name(tmp_path, [
+        (4.0, d, _graded_results(d, max_sep_mas=10.0)) for d in (2.0, 4.0)
+    ])
+    tau = narrow["tau Cet g"]
+    assert tau["ang_sep_mas"] > 10.0
+    assert tau["snr_det_4h"] == 0.0
+    assert tau["det_chip_choice"].startswith("none valid: ")
 
 
 def test_survey_host_on_a_cell_reproduces_that_cell_alone(tmp_path: Path) -> None:
@@ -2174,59 +2271,95 @@ def test_survey_host_on_a_cell_reproduces_that_cell_alone(tmp_path: Path) -> Non
     is priced on that one chip exactly as a survey of that cell alone."""
 
     tau_disk = _host_diameter_mas("tau Cet")
-    on_cell = _graded_results(tau_disk)
+    on_cell = _graded_results(tau_disk, char_throughput=0.4)
     rows = _survey_by_name(tmp_path, [
-        (4.0, 0.5, _graded_results(0.5, throughput=3.0)),
+        (4.0, 0.5, _graded_results(0.5, throughput=3.0, char_throughput=0.9)),
         (4.0, tau_disk, on_cell),
-        (4.0, 4.0, _graded_results(4.0, throughput=3.0)),
+        (4.0, 4.0, _graded_results(4.0, throughput=3.0, char_throughput=0.9)),
     ])
     alone = _survey_by_name(tmp_path, [(4.0, tau_disk, on_cell)])["tau Cet g"]
     tau = rows["tau Cet g"]
     assert tau["host_jmag"] < 4.0
-    assert tau["cell_jmag_weight_hi"] == 0.0
+    assert tau["det_jmag_weight_hi"] == tau["char_jmag_weight_hi"] == 0.0
     assert tau["det_chip_choice"] == f"J 4: {tau_disk:g} mas chip of {tau_disk:g}"
-    for key in ("snr_det_4h", "leakage_rate_dark", "planet_signal_rate_dark"):
+    for key in ("snr_det_4h", "leakage_rate_dark", "char_snr_4h", "char_leakage_rate"):
         assert tau[key] == alone[key]
 
 
 def test_survey_interpolates_log_snr_linearly_in_host_jmag(tmp_path: Path) -> None:
-    """Between cells at J = 4 and 6, a host's SNR is exp((1 - w) ln s4 +
-    w ln s6) with w = (J - 4) / 2, where s4 and s6 price it on each cell alone
-    (each scaled to the host's flux); beyond J = 6 the edge cell stands."""
+    """Between cells at J = 4 and 6, every column of a mode is built from both
+    cells with w = (J - 4) / 2 on the upper: log-linear for positive values
+    (SNR, leakage), linear for the signed disk floor; s4 and s6 price the host
+    on each cell alone. Beyond J = 6 the edge cell stands."""
 
-    j4 = (4.0, 1.0, _graded_results(1.0))
-    j6 = (6.0, 1.0, _graded_results(1.0, null=4.0))
+    j4 = (4.0, 1.0, _graded_results(1.0, char_throughput=0.4))
+    j6 = (6.0, 1.0, _graded_results(1.0, null=4.0, disk=-0.5, char_throughput=0.4))
     both = _survey_by_name(tmp_path, [j4, j6])
     only4 = _survey_by_name(tmp_path, [j4])
     only6 = _survey_by_name(tmp_path, [j6])
-    inside = [n for n, r in both.items() if 4.0 < r["host_jmag"] < 6.0 and r["snr_det_4h"] > 0.0]
+    inside = [n for n, r in both.items() if 4.0 < r["host_jmag"] < 6.0
+              and only4[n]["snr_det_4h"] > 0.0 and only6[n]["snr_det_4h"] > 0.0]
     assert inside
     for name in inside:
         row = both[name]
         w = (row["host_jmag"] - 4.0) / 2.0
         assert row["cell_jmag_lo"] == 4.0 and row["cell_jmag_hi"] == 6.0
-        assert row["cell_jmag_weight_hi"] == pytest.approx(w)
-        for key in ("snr_det_4h", "leakage_rate_dark"):
+        assert row["det_jmag_weight_hi"] == pytest.approx(w)
+        for key in ("snr_det_4h", "leakage_rate_dark", "photon_rate_at_chip"):
             s4, s6 = only4[name][key], only6[name][key]
-            assert s4 != pytest.approx(s6)
             assert row[key] == pytest.approx(math.exp((1 - w) * math.log(s4) + w * math.log(s6)))
+        f4, f6 = only4[name]["disk_null_floor"], only6[name]["disk_null_floor"]
+        assert f4 * f6 < 0.0
+        assert row["disk_null_floor"] == pytest.approx((1 - w) * f4 + w * f6)
     beyond = next(n for n, r in both.items() if r["host_jmag"] > 6.5 and r["snr_det_4h"] > 0.0)
     assert both[beyond]["snr_det_4h"] == only6[beyond]["snr_det_4h"]
-    assert both[beyond]["cell_jmag_weight_hi"] == 0.0
+    assert both[beyond]["det_jmag_weight_hi"] == 0.0
 
 
-def test_radius_free_hosts_aim_at_the_configured_star_not_cell_zero() -> None:
-    """A diameter sweep's first cell carries its own scene star (0.25 mas);
-    hosts without a radius still aim at the configured 1 mas star."""
+def test_survey_mode_built_only_from_its_valid_cells(tmp_path: Path) -> None:
+    """When the upper J cell cannot price a planet (its grid ends at 10 mas),
+    every detection column comes from the lower cell alone, the weight on the
+    upper is 0, and the choice marks the upper level invalid."""
 
+    j4 = (4.0, 1.0, _graded_results(1.0))
+    j6 = (6.0, 1.0, _graded_results(1.0, null=16.0, max_sep_mas=10.0))
+    both = _survey_by_name(tmp_path, [j4, j6])
+    only4 = _survey_by_name(tmp_path, [j4])
+    picked = [n for n, r in both.items() if 4.0 < r["host_jmag"] < 6.0
+              and r["ang_sep_mas"] > 10.0 and only4[n]["snr_det_4h"] > 0.0]
+    assert picked
+    for name in picked:
+        row = both[name]
+        assert row["det_jmag_weight_hi"] == 0.0
+        assert row["det_chip_choice"].endswith("(invalid)")
+        for key in ("snr_det_4h", "leakage_rate_dark", "effective_null", "disk_null_floor"):
+            assert row[key] == only4[name][key]
+
+
+def test_radius_free_hosts_are_priced_at_the_configured_star(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A diameter sweep's first cell carries its own scene star (0.5 mas). A
+    host without a radius aims at the configured 1 mas star and both
+    bracketing chips are corrected to that diameter."""
+
+    import nullsim.catalogs.exoplanets as catalog
     from nullsim.config.sweeps import expand_sweeps
     from nullsim.outputs.paper import _scene_star_disk_config_mas
 
-    raw = _config().raw_config
+    _, collection = _survey_record(tmp_path, Results())
+    raw = collection.config.raw_config
     raw["sweep"] = [
-        {"param": "scene.star.angular_diameter_mas", "values": [0.25, 4.0], "mode": "grid"}
+        {"param": "scene.star.angular_diameter_mas", "values": [0.5, 2.0], "mode": "grid"}
     ]
     first = expand_sweeps(resolve_config(raw))[0].config
-    assert first.scene.star.angular_diameter_mas == 0.25
-    collection = RunCollection(config=first, records=(), output_dir=Path("."))
-    assert _scene_star_disk_config_mas(collection) == 1.0
+    assert first.scene.star.angular_diameter_mas == 0.5
+    assert _scene_star_disk_config_mas(RunCollection(first, (), tmp_path)) == 1.0
+    monkeypatch.setattr(catalog, "host_angular_diameter_mas", lambda host: None)
+    rows = _survey_by_name(
+        tmp_path, [(4.0, d, _graded_results(d, disk=1.0 + d)) for d in (0.5, 2.0)], config=first
+    )
+    tau = rows["tau Cet g"]
+    assert tau["star_disk_source"].startswith("scene_star: host radius unknown")
+    assert tau["assumed_star_disk_mas"] == pytest.approx(1.0)
+    assert tau["det_chip_choice"] in ("J 4: 2 mas chip of 2/0.5", "J 4: 0.5 mas chip of 2/0.5")

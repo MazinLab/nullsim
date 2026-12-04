@@ -1,7 +1,9 @@
 # KILO survey grid: the upgraded design with the chip retuned for each host's
 # stellar diameter. Seven diameters by five J magnitudes, 35 cells. The paper's
-# survey table takes each host from the cell nearest in J and the smallest
-# cell diameter at or above its own (outputs/paper.py).
+# survey table (outputs/paper.py) prices each host on the J cells around it,
+# interpolating log SNR in J, and at each J on the chips tuned just below and
+# just above its diameter, keeping the better valid chip per mode. A host on a
+# cell or beyond the grid uses the single nearest cell.
 #
 # The four chip objective weights ride with the diameter on zip axes: the
 # kilo_keck_6 values for 0.25 to 2 mas, and those values times 8 at 4 mas,

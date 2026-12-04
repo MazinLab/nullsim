@@ -6,10 +6,11 @@
 # sets [scene.star] (J, distance, the host's angular diameter from the
 # corrected catalog's radius and distance, spectral type) and [scene.planet]
 # (quadrature contrast, separation a/d, position angle 0, radial velocity),
-# and the four chip objective weights by the survey's diameter rule
-# (kilo_keck_6_upgraded_survey.toml: the inherited values up to 2 mas, eight
-# times those above). The chip and the spectro retune are therefore tuned for
-# each target's own star, as the paper describes. The drift comparison is read
+# and the four chip objective weights of the survey's cell at or above the
+# host's diameter (kilo_keck_6_upgraded_survey.toml: the inherited values up to
+# 2 mas, eight times those above; a direct-retune convention, since the survey
+# itself prices a host between cells on both chips). The chip and the spectro
+# retune are therefore tuned for each target's own star, as the paper describes. The drift comparison is read
 # off the finished state, so this file carries no sweep.
 #
 # Changes against kilo_keck_6_upgraded.toml:

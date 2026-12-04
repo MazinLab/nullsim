@@ -6,7 +6,8 @@ pipeline once, in characterization mode with the AWG at R = 1e4 and
 (``examples/test/kilo_keck_6_upgraded_hdc_targets.toml``). Each run is tuned
 for its own target: host J, distance, and spectral type, the host's angular
 diameter (corrected catalog radius and distance, as the paper survey prices
-it), the survey's chip objective weights for that diameter, and the planet at
+it), the chip objective weights of the survey's cell at or above that diameter
+(``survey_weights``), and the planet at
 its separation a/d and quadrature contrast. It then evaluates the 4 h spectro
 port SNR three ways as a function of the leakage drift fraction eps_d:
 
@@ -118,12 +119,15 @@ TARGETS = (
 
 
 def survey_weights(diameter_mas: float) -> dict[str, float]:
-    """Chip objective weights of the survey cell that would price this star.
+    """Chip objective weights for retuning on this star: those of the survey's
+    smallest cell diameter at or above it (the largest cell's beyond the grid).
 
-    The survey zips four ``chip_opt`` weights with the stellar diameter and
-    prices each host on the smallest cell diameter at or above its own
-    (``outputs/paper.py``). The same cell's weights apply here; a star beyond
-    the grid takes the largest cell's.
+    The survey zips four ``chip_opt`` weights with the stellar diameter. It
+    prices a host between two cell diameters on both chips and keeps the
+    better (``outputs/paper.py``), so for such a host detection may use the
+    smaller chip while this retune uses the upper diameter's weights: a
+    direct-retune convention, not the survey's choice. Every current target is
+    below 2 mas, where the weights are the same on every cell.
     """
 
     axes = {
@@ -526,6 +530,10 @@ def main() -> None:
     out_dir = args.out or REPO / "results" / "paper_v2" / "hdc" / datetime.now().strftime("%Y%m%d-%H%M%S")
     out_dir.mkdir(parents=True, exist_ok=True)
     write_gray_template(out_dir)
+    known = {t.name for t in TARGETS}
+    unknown = sorted(set(args.targets) - known)
+    if unknown:
+        parser.error(f"unknown targets {unknown}; known: {sorted(known)}")
     chosen = [t for t in TARGETS if t.name in args.targets]
     results = [analyze_target(t, out_dir, args.quick) for t in chosen]
     payload = {
