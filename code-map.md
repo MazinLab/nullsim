@@ -386,9 +386,13 @@ and the CLI resolves names against the shared registry.
   Creates `paper/` beside `plots/` and `tables/`; reuses registered writers
   and adds paper-only schematic PDFs and LaTeX result tables. The full
   emitted set is recorded in `paper_manifest.json`. The exoplanet survey
-  tables price each host's own stellar disk: each row takes the sweep cell
-  nearest its host in J, then the smallest cell diameter at or above the
-  host's (`_nearest_record`), and interpolates the stages' published
+  tables price each host's own stellar disk on the cells bracketing it
+  (`_bracketing_cells`): the two J cells around the host, each scaled to its
+  flux, with log SNR and the rate columns interpolated linearly in J
+  (`_combine_cell_rows`); at each J the chips tuned just below and just above
+  the host's diameter, each mode keeping the better SNR. A host on a cell, or
+  beyond the grid in J or diameter, takes the single nearest cell
+  (`_nearest_record`). Each priced chip interpolates the stages' published
   disk-vs-diameter arrays to the host diameter as a local power law in the
   excess over the point-source entry (`_interp_disk_vs_diameter`). Detection
   composes chip plus disk, then `effective_null_override`, the
@@ -397,7 +401,10 @@ and the CLI resolves names against the shared registry.
   the stage's own rule (`_host_null_verdict`). Columns `star_disk_source`,
   `host_disk_mas`, `assumed_star_disk_mas` (diameter evaluated, clamped to
   the grid), `host_archive_radii_rsun`, `disk_null_floor`, `cell_disk_mas`,
-  and `char_cell_disk_mas` record the inputs. The catalog's
+  `char_cell_disk_mas`, `cell_jmag_lo`/`_hi`, `cell_jmag_weight_hi`,
+  `det_chip_choice`, and `char_chip_choice` record the inputs. Between
+  characterization anchors the curve is interpolated linearly (a chord, about
+  15% below an exact retune mid-interval on the upgraded design). The catalog's
   `phase_convention` selects the Lambert phase factor.
 
 Registered plots:
@@ -531,12 +538,18 @@ Regression and smoke-test configs under `examples/test/`:
   separation anchors, and the `detection_space` overlay. `ccf_contrast_gain`
   is 1.835 with the knobs (2026-12-03). The header's 5.007 with and 0.163
   without predate commits 7cf833c and a3cd1bd.
-- `kilo_keck_6_hdc_targets.toml` — base config for
-  `scripts/kilo_hdc_drift.py`: kilo_keck_6 without the J sweep or the
-  characterization curve, AWG spectro port at R = 1e4, and
-  `characterization.hdc_ccf` over 4 h. The script writes one child config per
-  headline target and compares broadband and cross correlation SNR under
-  leakage drift.
+- `kilo_keck_6_upgraded_hdc_targets.toml` — base config for
+  `scripts/kilo_hdc_drift.py` (the KILO paper's known-planets table):
+  kilo_keck_6_upgraded without the J sweep or the characterization curve, AWG
+  spectro port at R = 1e4, `characterization.hdc_ccf` over 4 h, catalog at
+  quadrature. The script writes one child config per target with the host's
+  J, distance, spectral type, and catalog angular diameter, the survey's chip
+  objective weights for that diameter, and the planet at a/d and quadrature
+  contrast, then compares broadband and cross correlation SNR under leakage
+  drift and records the detection and PDI payloads.
+- `kilo_keck_6_hdc_targets.toml` — the November base config on kilo_keck_6
+  (four targets, orbit-averaged contrast); the current script no longer reads
+  it.
 - `kilo_vs_hwo_study.toml` — cross-config comparison study.
 - `kilo_keck_quadrature_mesh.toml` — KILO Keck with a 48-mode
   duplicated-input Clements mesh and cophasing diagnostics.

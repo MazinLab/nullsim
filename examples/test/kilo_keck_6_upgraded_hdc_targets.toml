@@ -1,0 +1,59 @@
+# Upgraded KILO design, one known planet at a time, in characterization mode
+# with matched-filter cross correlation: the base config for
+# scripts/kilo_hdc_drift.py (the paper's known-planets table).
+#
+# The script writes one child config per target that extends this file. It
+# sets [scene.star] (J, distance, the host's angular diameter from the
+# corrected catalog's radius and distance, spectral type) and [scene.planet]
+# (quadrature contrast, separation a/d, position angle 0, radial velocity),
+# and the four chip objective weights by the survey's diameter rule
+# (kilo_keck_6_upgraded_survey.toml: the inherited values up to 2 mas, eight
+# times those above). The chip and the spectro retune are therefore tuned for
+# each target's own star, as the paper describes. The drift comparison is read
+# off the finished state, so this file carries no sweep.
+#
+# Changes against kilo_keck_6_upgraded.toml:
+#   - no J sweep (sweep = []);
+#   - the spectro port is dispersed by the AWG the instrument specifies,
+#     R = 1e4, instead of MKID-native, because characterization.hdc_ccf
+#     refuses MKID payloads. The retune objective does not read the
+#     spectrograph choice, so the broadband spectro SNR is the survey's
+#     quantity;
+#   - characterization_curve removed: one known target needs no contrast
+#     curve, and it is the expensive stage;
+#   - characterization.hdc_ccf appended, integrated over the same 4 h.
+
+extends = "../kilo_keck_6_upgraded.toml"
+
+sweep = []
+
+[run]
+name = "kilo_keck_6_upgraded_hdc_targets"
+description = "Upgraded KILO characterization mode and cross correlation, one known planet per run."
+
+# The script takes each planet's contrast from this catalog at quadrature, as
+# the survey does.
+[catalog.exoplanets]
+phase_convention = "quadrature"
+
+[[pipeline.stages]]
+id = "characterization"
+spectrograph = "awg"
+awg_resolving_power = 10000.0
+
+[[pipeline.stages]]
+id = "characterization_curve"
+remove = true
+
+[[pipeline.stages]]
+id = "hdc"
+type = "characterization.hdc_ccf"
+planet_template = "earth"
+telluric_template = "maunakea"
+integration_time_s = 14400.0
+
+[output]
+dir = "results/{run.name}/{timestamp}"
+paper = false
+plots = []
+tables = []

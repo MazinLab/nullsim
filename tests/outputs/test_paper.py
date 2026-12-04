@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -876,8 +877,9 @@ def test_char_pdi_charges_spectro_port_background(
 def test_survey_rows_rescale_borrowed_char_floor_and_flag_rows(
     tmp_path: Path,
 ) -> None:
-    """End to end through ``_survey_rows``: hosts nearest a curveless J=6 cell
-    borrow the J=4 chip with the J=6 spectro floor, and are flagged."""
+    """End to end through ``_survey_rows``: hosts priced on the curveless J=6
+    cell alone (at or beyond it) borrow the J=4 chip with the J=6 spectro
+    floor, and are flagged."""
 
     from nullsim.outputs.paper import _survey_rows
 
@@ -933,7 +935,7 @@ def test_survey_rows_rescale_borrowed_char_floor_and_flag_rows(
     )
 
     rows = _survey_rows(collection)
-    borrowed = [r for r in rows if 5.0 < float(r["host_jmag"] or 0.0) < 7.0]
+    borrowed = [r for r in rows if 6.0 <= float(r["host_jmag"] or 0.0) < 7.0]
     native = [r for r in rows if 3.0 < float(r["host_jmag"] or 99.0) < 5.0]
     assert borrowed and native
     for row in borrowed:
@@ -2114,61 +2116,117 @@ def _cell(tmp_path: Path, config, jmag: float, disk_mas: float, results: Results
     )
 
 
-def test_survey_picks_the_retuned_cell_nearest_the_host_diameter(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """With cells retuned for 0.5, 2, and 4 mas stars, tau Cet (2.14 mas) takes
-    the 4 mas cell and GJ 581 (0.45 mas) the 0.5 mas cell (the smallest at or
-    above the host); alf Tau (20.5 mas) takes the largest and is labeled beyond
-    the grid; with one diameter the rows are exactly those of J-only selection."""
+def _graded_results(disk_mas: float, *, throughput: float = 1.0, null: float = 1.0) -> Results:
+    """Survey cell payloads with the planet throughput and the null scaled."""
 
-    import pandas as pd
-
-    import nullsim.outputs.paper as paper
-
-    record, collection = _survey_record(
-        tmp_path,
+    sens = _sensitivity_with_disk_arrays()
+    sens["stellar_diameter_mas"] = disk_mas
+    sens["planet_throughputs"] = throughput * np.asarray(sens["planet_throughputs"])
+    for key in (
+        "effective_null_before_residual_starlight",
+        "effective_null_with_disk_by_separation",
+        "realized_null_depth_kilo",
+    ):
+        sens[key] = null * np.asarray(sens[key])
+    return (
         Results()
         .add_component("performance.standard", dict(_PERFORMANCE_PAYLOAD))
-        .add_component("sensitivity.detection_curve", _sensitivity_with_disk_arrays()),
+        .add_component("sensitivity.detection_curve", sens)
     )
+
+
+def _survey_by_name(tmp_path: Path, cells: list[tuple[float, float, Results]]) -> dict:
+    import nullsim.outputs.paper as paper
+
+    _, collection = _survey_record(tmp_path, Results())
     config = collection.config
+    records = tuple(_cell(tmp_path, config, j, d, res) for j, d, res in cells)
+    two = RunCollection(config=config, records=records, output_dir=tmp_path)
+    return {r["name"]: r for r in paper._survey_rows(two)}
 
-    def results_for(disk_mas: float) -> Results:
-        sens = _sensitivity_with_disk_arrays()
-        sens["stellar_diameter_mas"] = disk_mas
-        return (
-            Results()
-            .add_component("performance.standard", dict(_PERFORMANCE_PAYLOAD))
-            .add_component("sensitivity.detection_curve", sens)
-        )
 
-    two = RunCollection(
-        config=config,
-        records=tuple(
-            _cell(tmp_path, config, 4.0, d, results_for(d)) for d in (0.5, 2.0, 4.0)
-        ),
-        output_dir=tmp_path,
-    )
-    rows = {r["name"]: r for r in paper._survey_rows(two)}
-    assert rows["tau Cet g"]["cell_disk_mas"] == 4.0
+@pytest.mark.parametrize("better", [2.0, 4.0])
+def test_survey_prices_hosts_on_the_better_bracketing_diameter_chip(
+    tmp_path: Path, better: float
+) -> None:
+    """tau Cet (2.14 mas) between chips tuned for 2 and 4 mas takes whichever
+    chip gives the higher SNR; GJ 581 (0.45 mas, below the grid) and alf Tau
+    (20.5 mas, above it) keep the single edge cell, alf Tau labeled beyond."""
+
+    rows = _survey_by_name(tmp_path, [
+        (4.0, d, _graded_results(d, throughput=2.0 if d == better else 1.0))
+        for d in (0.5, 2.0, 4.0)
+    ])
+    tau = rows["tau Cet g"]
+    assert tau["cell_disk_mas"] == better
+    assert tau["det_chip_choice"] == f"J 4: {better:g} mas chip of 4/2"
     assert rows["GJ 581 b"]["cell_disk_mas"] == 0.5
-    assert "retuned cell 4 mas" in rows["tau Cet g"]["star_disk_source"]
+    assert rows["GJ 581 b"]["det_chip_choice"] == "J 4: 0.5 mas chip of 0.5"
     assert rows["alf Tau b"]["cell_disk_mas"] == 4.0
     assert "beyond the retuned grid" in rows["alf Tau b"]["star_disk_source"]
-    assert "at or above the host's diameter" in _latex_exoplanet_table(
-        {"Rocky": [rows["tau Cet g"]], "Neptune-like": [rows["GJ 581 b"]]}
+    assert "just below and just above its diameter" in _latex_exoplanet_table(
+        {"Rocky": [tau], "Neptune-like": [rows["GJ 581 b"]]}
     )
 
-    one = RunCollection(
-        config=config,
-        records=tuple(_cell(tmp_path, config, j, 1.0, results_for(1.0)) for j in (4.0, 6.0)),
-        output_dir=tmp_path,
-    )
-    rows_now = pd.DataFrame(paper._survey_rows(one))
 
-    def jmag_only(collection, target_jmag, *, target_disk_mas=None):
-        return min(collection.records, key=lambda r: abs(paper._record_jmag(r) - target_jmag))
+def test_survey_host_on_a_cell_reproduces_that_cell_alone(tmp_path: Path) -> None:
+    """A host whose diameter is a cell's own diameter, at a J outside the grid,
+    is priced on that one chip exactly as a survey of that cell alone."""
 
-    monkeypatch.setattr(paper, "_record_for_jmag", jmag_only)
-    pd.testing.assert_frame_equal(rows_now, pd.DataFrame(paper._survey_rows(one)))
+    tau_disk = _host_diameter_mas("tau Cet")
+    on_cell = _graded_results(tau_disk)
+    rows = _survey_by_name(tmp_path, [
+        (4.0, 0.5, _graded_results(0.5, throughput=3.0)),
+        (4.0, tau_disk, on_cell),
+        (4.0, 4.0, _graded_results(4.0, throughput=3.0)),
+    ])
+    alone = _survey_by_name(tmp_path, [(4.0, tau_disk, on_cell)])["tau Cet g"]
+    tau = rows["tau Cet g"]
+    assert tau["host_jmag"] < 4.0
+    assert tau["cell_jmag_weight_hi"] == 0.0
+    assert tau["det_chip_choice"] == f"J 4: {tau_disk:g} mas chip of {tau_disk:g}"
+    for key in ("snr_det_4h", "leakage_rate_dark", "planet_signal_rate_dark"):
+        assert tau[key] == alone[key]
+
+
+def test_survey_interpolates_log_snr_linearly_in_host_jmag(tmp_path: Path) -> None:
+    """Between cells at J = 4 and 6, a host's SNR is exp((1 - w) ln s4 +
+    w ln s6) with w = (J - 4) / 2, where s4 and s6 price it on each cell alone
+    (each scaled to the host's flux); beyond J = 6 the edge cell stands."""
+
+    j4 = (4.0, 1.0, _graded_results(1.0))
+    j6 = (6.0, 1.0, _graded_results(1.0, null=4.0))
+    both = _survey_by_name(tmp_path, [j4, j6])
+    only4 = _survey_by_name(tmp_path, [j4])
+    only6 = _survey_by_name(tmp_path, [j6])
+    inside = [n for n, r in both.items() if 4.0 < r["host_jmag"] < 6.0 and r["snr_det_4h"] > 0.0]
+    assert inside
+    for name in inside:
+        row = both[name]
+        w = (row["host_jmag"] - 4.0) / 2.0
+        assert row["cell_jmag_lo"] == 4.0 and row["cell_jmag_hi"] == 6.0
+        assert row["cell_jmag_weight_hi"] == pytest.approx(w)
+        for key in ("snr_det_4h", "leakage_rate_dark"):
+            s4, s6 = only4[name][key], only6[name][key]
+            assert s4 != pytest.approx(s6)
+            assert row[key] == pytest.approx(math.exp((1 - w) * math.log(s4) + w * math.log(s6)))
+    beyond = next(n for n, r in both.items() if r["host_jmag"] > 6.5 and r["snr_det_4h"] > 0.0)
+    assert both[beyond]["snr_det_4h"] == only6[beyond]["snr_det_4h"]
+    assert both[beyond]["cell_jmag_weight_hi"] == 0.0
+
+
+def test_radius_free_hosts_aim_at_the_configured_star_not_cell_zero() -> None:
+    """A diameter sweep's first cell carries its own scene star (0.25 mas);
+    hosts without a radius still aim at the configured 1 mas star."""
+
+    from nullsim.config.sweeps import expand_sweeps
+    from nullsim.outputs.paper import _scene_star_disk_config_mas
+
+    raw = _config().raw_config
+    raw["sweep"] = [
+        {"param": "scene.star.angular_diameter_mas", "values": [0.25, 4.0], "mode": "grid"}
+    ]
+    first = expand_sweeps(resolve_config(raw))[0].config
+    assert first.scene.star.angular_diameter_mas == 0.25
+    collection = RunCollection(config=first, records=(), output_dir=Path("."))
+    assert _scene_star_disk_config_mas(collection) == 1.0

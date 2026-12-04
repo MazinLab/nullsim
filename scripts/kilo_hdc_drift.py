@@ -1,10 +1,14 @@
 """KILO characterization mode under slow leakage drift: broadband versus HDC.
 
-For each headline target (HD 219134 b and c, GJ 338 B b, Wolf 1061 c) this
-runs the kilo_keck_6 pipeline once, in characterization mode with the AWG at
-R = 1e4 and ``characterization.hdc_ccf`` appended
-(``examples/test/kilo_keck_6_hdc_targets.toml``), and then evaluates the 4 h
-spectro port SNR three ways as a function of the leakage drift fraction eps_d:
+For each known planet of the paper's target table this runs the upgraded KILO
+pipeline once, in characterization mode with the AWG at R = 1e4 and
+``characterization.hdc_ccf`` appended
+(``examples/test/kilo_keck_6_upgraded_hdc_targets.toml``). Each run is tuned
+for its own target: host J, distance, and spectral type, the host's angular
+diameter (corrected catalog radius and distance, as the paper survey prices
+it), the survey's chip objective weights for that diameter, and the planet at
+its separation a/d and quadrature contrast. It then evaluates the 4 h spectro
+port SNR three ways as a function of the leakage drift fraction eps_d:
 
 - broadband, no drift: the integrated spectro port SNR of the submitted paper;
 - broadband with drift: ``performance.standard._compute_snr`` with eps_d;
@@ -19,23 +23,28 @@ stages would report with those params set. The gray template, the telluric
 and velocity variants, and the RV dependence come from reapplying the
 ``characterization.hdc_ccf`` stage to the finished state with changed params.
 
-Target parameters follow the paper survey table (``outputs/paper.py``):
-separation a/d and the orbit-averaged Lambert contrast at geometric albedo 0.3
-from the packaged catalog via ``load_planets``. The catalog has no periods,
-inclinations, or stellar diameters, so those are the literature values in
-``TARGETS``. The planet is placed at quadrature (projected separation a, phase
-angle 90 deg, Lambert phase 1/pi, equal to the orbit average used for the
-contrast to 1e-4), where its radial velocity relative to the star is the full
-v_orb sin i.
+Target parameters follow the paper survey table (``outputs/paper.py``,
+``examples/kilo_keck_6_upgraded_survey.toml``): the corrected catalog of
+``kilo_keck_6_upgraded.toml``, separation a/d, and the Lambert contrast at
+geometric albedo 0.3 with the planet at quadrature (phase angle 90 deg, phase
+factor 1/pi), where its radial velocity relative to the star is the full
+v_orb sin i. v_orb = sqrt(G M_star / a) with the catalog's st_mass. The
+catalog has no inclinations, so ``TARGETS`` carries the measured ones of
+transiting planets; the rest take sin i = pi/4, the isotropic mean. The
+planet sits at position angle 0, as the survey's characterization curve does.
+
+The detection mode chain runs in the same pipeline, so each target's result
+also records ``performance.standard`` (detection SNR at the planet's
+separation, throughput averaged over position angle) and ``performance.pdi``.
 
 Usage::
 
-    uv run python scripts/kilo_hdc_drift.py            # all four targets
+    uv run python scripts/kilo_hdc_drift.py            # all targets
     uv run python scripts/kilo_hdc_drift.py --targets "HD 219134 b"
-    uv run python scripts/kilo_hdc_drift.py --replot results/kilo_hdc_drift/<ts>/kilo_hdc_drift.json
+    uv run python scripts/kilo_hdc_drift.py --replot results/paper_v2/hdc/<ts>/kilo_hdc_drift.json
 
 Writes ``kilo_hdc_drift.json`` and ``kilo_hdc_drift.pdf`` under
-``results/kilo_hdc_drift/<timestamp>/`` (or ``--out``), with the generated
+``results/paper_v2/hdc/<timestamp>/`` (or ``--out``), with the generated
 per-target configs beside them. Each target is one pipeline run; the detection
 chip and spectro retune optimizations dominate it, and they rerun per target
 because the scene enters every cache key. ``--quick`` cuts both to one
@@ -49,6 +58,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import tomllib
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -57,9 +67,11 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from nullsim.catalogs import load_catalog
+from nullsim.catalogs.exoplanets import host_angular_diameter_mas, host_stars
 from nullsim.config import load_config
-from nullsim.outputs.plots._kilo_planet_overlay import load_planets
-from nullsim.outputs.plots.detection_space import _BUNDLED_PLANET_CATALOG
+from nullsim.config.catalog import parse_catalog_block
+from nullsim.outputs.plots._kilo_planet_overlay import planets_from_catalog
 from nullsim.physics.hdc import continuum_filter
 from nullsim.physics.spectra import constant_r_grid
 from nullsim.physics.systematic_bandwidth import leakage_drift_variance
@@ -67,13 +79,12 @@ from nullsim.pipeline.runner import build_stage_instances, run
 from nullsim.stages.characterization.hdc_ccf import HdcCcfStage
 
 REPO = Path(__file__).resolve().parent.parent
-BASE_CONFIG = REPO / "examples" / "test" / "kilo_keck_6_hdc_targets.toml"
+BASE_CONFIG = REPO / "examples" / "test" / "kilo_keck_6_upgraded_hdc_targets.toml"
+# Source of the diameter-dependent chip objective weights (its zip axes).
+SURVEY_CONFIG = REPO / "examples" / "kilo_keck_6_upgraded_survey.toml"
 
-AU_KM = 1.495978707e8
-DAY_S = 86400.0
-R_SUN_M = 6.957e8
-PC_M = 3.0856775814913673e16
-RAD_TO_MAS = 180.0 / math.pi * 3600.0e3
+AU_M = 1.495978707e11
+GM_SUN_M3_S2 = 1.32712440018e20
 
 DRIFT_FRACTIONS = (0.0, 1e-4, 1e-3, 1e-2, 1e-1)
 DRIFT_TAUS_S = (600.0, 3600.0)
@@ -85,54 +96,69 @@ REFERENCE_DRIFT = 1e-1
 
 @dataclass(frozen=True)
 class Target:
-    """Literature parameters the packaged catalog does not carry."""
+    """A table planet, and its inclination when one is measured."""
 
     name: str
-    star_template: str
-    spectral_type: str
-    period_d: float
     # None: inclination unknown (RV only); sin i = pi/4, the isotropic mean.
-    inclination_deg: float | None
-    # Limb-darkened angular diameter, measured or 2 R_star / d.
-    angular_diameter_mas: float
-    reference: str
-
-
-def _diameter_mas(radius_rsun: float, distance_pc: float) -> float:
-    return 2.0 * radius_rsun * R_SUN_M / (distance_pc * PC_M) * RAD_TO_MAS
+    inclination_deg: float | None = None
+    reference: str = "sin i = pi/4 (inclination unknown)"
 
 
 TARGETS = (
-    Target(
-        "HD 219134 b", "K", "K3V", 3.092926, 85.05, 1.106,
-        "P, i: Gillon et al. 2017 (NatAs 1, 0056); theta_LD: Boyajian et al. "
-        "2012 (ApJ 757, 112)",
-    ),
-    Target(
-        "HD 219134 c", "K", "K3V", 6.76458, 87.28, 1.106,
-        "P, i: Gillon et al. 2017; theta_LD: Boyajian et al. 2012",
-    ),
-    Target(
-        "GJ 338 B b", "M", "M0V", 24.45, None, _diameter_mas(0.58, 6.33256),
-        "P: Gonzalez-Alvarez et al. 2020 (A&A 637, A93); theta from R = 0.58 "
-        "R_sun",
-    ),
-    Target(
-        "Wolf 1061 c", "M", "M3V", 17.867, None, _diameter_mas(0.307, 4.30592),
-        "P: Wright et al. 2016 (ApJL 817, L20); theta from R = 0.307 R_sun",
-    ),
+    Target("GJ 411 b"),
+    Target("Barnard d"),
+    Target("Barnard b"),
+    Target("Barnard c"),
+    Target("Gl 725 A b"),
+    Target("GJ 15 A b"),
+    Target("HD 219134 b", 85.05, "i: Gillon et al. 2017 (NatAs 1, 0056)"),
+    Target("HD 219134 c", 87.28, "i: Gillon et al. 2017"),
+    Target("GJ 338 B b"),
 )
 
 
-def target_scene(target: Target) -> dict[str, Any]:
-    """Host and planet parameters, catalog-consistent with the paper tables."""
+def survey_weights(diameter_mas: float) -> dict[str, float]:
+    """Chip objective weights of the survey cell that would price this star.
 
-    planets = {p.name: p for p in load_planets(_BUNDLED_PLANET_CATALOG)}
+    The survey zips four ``chip_opt`` weights with the stellar diameter and
+    prices each host on the smallest cell diameter at or above its own
+    (``outputs/paper.py``). The same cell's weights apply here; a star beyond
+    the grid takes the largest cell's.
+    """
+
+    axes = {
+        a["param"]: a["values"]
+        for a in tomllib.loads(SURVEY_CONFIG.read_text())["sweep"]
+        if a.get("mode") == "zip"
+    }
+    diameters = axes.pop("scene.star.angular_diameter_mas")
+    above = [i for i, d in enumerate(diameters) if d >= diameter_mas]
+    i = min(above, key=lambda k: diameters[k]) if above else int(np.argmax(diameters))
+    prefix = "pipeline.stages.chip_opt."
+    return {p.removeprefix(prefix): v[i] for p, v in axes.items() if p.startswith(prefix)}
+
+
+def target_scene(target: Target) -> dict[str, Any]:
+    """Host and planet parameters as the paper survey derives them."""
+
+    catalog_cfg = parse_catalog_block(load_config(BASE_CONFIG).catalog.exoplanets)
+    planets = {
+        p.name: p
+        for p in planets_from_catalog(
+            load_catalog(catalog_cfg),
+            rule_version=catalog_cfg.classification_rule_version,
+            min_altitude_deg=None,
+            max_distance_pc=None,
+            phase_convention="quadrature",
+        )
+    }
     planet = planets[target.name]
-    catalog = pd.read_csv(_BUNDLED_PLANET_CATALOG, comment="#")
+    catalog = pd.read_csv(catalog_cfg.snapshot_path, comment="#")
     row = catalog.loc[catalog["pl_name"] == target.name].iloc[0]
+    host = host_stars(catalog.to_dict("records"))[row["hostname"]]
+    diameter_mas, diameter_source = host_angular_diameter_mas(host)
     sma_au = float(row["pl_orbsmax"])
-    v_orb_kms = 2.0 * math.pi * sma_au * AU_KM / (target.period_d * DAY_S)
+    v_orb_kms = math.sqrt(GM_SUN_M3_S2 * host.mass_msun / (sma_au * AU_M)) / 1e3
     sin_i = (
         math.pi / 4.0
         if target.inclination_deg is None
@@ -140,20 +166,24 @@ def target_scene(target: Target) -> dict[str, Any]:
     )
     return {
         "name": target.name,
+        "hostname": str(row["hostname"]),
         "host_jmag": float(row["sy_jmag"]),
         "distance_pc": float(row["sy_dist"]),
-        "angular_diameter_mas": target.angular_diameter_mas,
-        "spectral_type": target.spectral_type,
-        "star_template": target.star_template,
+        "angular_diameter_mas": float(diameter_mas),
+        "angular_diameter_source": diameter_source,
+        "host_radius_rsun": host.radius_rsun,
+        "host_mass_msun": host.mass_msun,
+        "spectral_type": str(row["st_spectype"]),
         "sma_au": sma_au,
-        "period_d": target.period_d,
         "inclination_deg": target.inclination_deg,
         "sin_i": sin_i,
         "radius_rearth": float(planet.radius_rearth),
         "separation_mas": float(planet.separation_mas),
         "contrast": float(planet.contrast),
+        "lambert_phase_convention": "quadrature",
         "orbital_velocity_kms": v_orb_kms,
         "radial_velocity_kms": v_orb_kms * sin_i,
+        "chip_opt_weights": survey_weights(float(diameter_mas)),
         "reference": target.reference,
     }
 
@@ -166,26 +196,26 @@ def write_config(scene: dict[str, Any], out_dir: Path, quick: bool) -> Path:
     # and for the spectro retune (three), so each step fits a loaded machine.
     # Numbers from it are a first pass; the leak of a one-restart retune can
     # only be worse than the paper config's best of three.
+    chip_opt = {**scene["chip_opt_weights"], **({"n_restarts": 1} if quick else {})}
     quick_block = (
-        '\n[[pipeline.stages]]\nid = "chip_opt"\nn_restarts = 1\n'
-        '\n[[pipeline.stages]]\nid = "characterization"\nn_restarts = 1\n'
-        if quick
-        else ""
+        '\n[[pipeline.stages]]\nid = "characterization"\nn_restarts = 1\n' if quick else ""
     )
     path.write_text(
         f'extends = "{BASE_CONFIG}"\n\n'
-        f'[run]\nname = "kilo_keck_6_hdc_{slug}"\n\n'
+        f'[run]\nname = "kilo_keck_6_upgraded_hdc_{slug}"\n\n'
         "[scene.star]\n"
         f"jmag = {scene['host_jmag']!r}\n"
         f"distance_pc = {scene['distance_pc']!r}\n"
         f"angular_diameter_mas = {scene['angular_diameter_mas']!r}\n"
         f'spectral_type = "{scene["spectral_type"]}"\n'
-        f'target = "{scene["name"][:-2]}"\n\n'
+        f'target = "{scene["hostname"]}"\n\n'
         "[scene.planet]\n"
         f"contrast = {scene['contrast']!r}\n"
         f"separation_mas = {scene['separation_mas']!r}\n"
         "position_angle_deg = 0.0\n"
         f"radial_velocity_kms = {scene['radial_velocity_kms']!r}\n"
+        '\n[[pipeline.stages]]\nid = "chip_opt"\n'
+        + "".join(f"{k} = {v!r}\n" for k, v in chip_opt.items())
         + quick_block
     )
     return path
@@ -370,10 +400,30 @@ def analyze_target(target: Target, out_dir: Path, quick: bool) -> dict[str, Any]
         )
 
     b_w = abs(gray["systematic_ccf_leakage"])
+    perf = _component(target_run.state, "performance.standard")
+    sens = _component(target_run.state, "sensitivity.detection_curve")
+    pdi = _component(target_run.state, "performance.pdi")
     return {
         "target": scene,
         "config": str(config_path),
         "integration_time_s": t_bb,
+        # Detection mode on the same chip, planet at the scene separation with
+        # the dark-port throughput averaged over position angle.
+        "detection": {
+            key: perf[key]
+            for key in (
+                "snr", "S", "B", "D", "Sky", "systematic_var", "planet_rate_hz",
+                "leakage_rate_hz", "planet_dark_throughput_used", "null_depth_effective",
+                "n_dark_ports", "integration_time_s",
+            )
+            if key in perf
+        }
+        | {
+            "ideal_chip_null_depth": sens.get("ideal_chip_null_depth"),
+            "realized_null_depth": sens.get("realized_null_depth"),
+            "disk_null_floor": sens.get("disk_null_floor"),
+        },
+        "pdi_stage": {k: v for k, v in pdi.items() if k != "source_model"},
         "broadband": {
             "snr_no_drift": spectro["snr"],
             "planet_signal_rate_hz": spectro["planet_signal_rate_hz"],
@@ -383,6 +433,14 @@ def analyze_target(target: Target, out_dir: Path, quick: bool) -> dict[str, Any]
             "spectro_throughput": spectro["spectro_throughput"],
             "eps_systematic": spectro["eps_systematic"],
             "awg_total_planet_rate_hz": spectro["awg_total_planet_rate_hz"],
+            "S": spectro["S"],
+            "B": spectro["B"],
+            "D": spectro["D"],
+            "Sky": spectro["Sky"],
+            "systematic_var": spectro["systematic_var"],
+            "spectro_disk_leak": spectro.get("spectro_disk_leak"),
+            "optimization_success": spectro.get("optimization_success"),
+            "candidate_valid": spectro.get("spectro_candidate_valid"),
         },
         "ccf_earth": _ccf_summary(earth, spectro),
         "ccf_gray": _ccf_summary(gray, spectro),
@@ -414,7 +472,7 @@ def plot(results: list[dict[str, Any]], path: Path, tau_s: float = DRIFT_TAUS_S[
             "legend.fontsize": 7,
         }
     )
-    colors = ("#2b6cb0", "#6aa5e0", "#b02060", "#2f9e44")
+    colors = plt.get_cmap("tab10").colors
     fig, ax = plt.subplots(figsize=(3.4, 3.2), constrained_layout=True)
     floor = 1e-5  # where eps_d = 0 is drawn on the log axis
     for result, color in zip(results, colors, strict=False):
@@ -465,7 +523,7 @@ def main() -> None:
         plot(results, args.replot.with_suffix(".pdf"))
         return
 
-    out_dir = args.out or REPO / "results" / "kilo_hdc_drift" / datetime.now().strftime("%Y%m%d-%H%M%S")
+    out_dir = args.out or REPO / "results" / "paper_v2" / "hdc" / datetime.now().strftime("%Y%m%d-%H%M%S")
     out_dir.mkdir(parents=True, exist_ok=True)
     write_gray_template(out_dir)
     chosen = [t for t in TARGETS if t.name in args.targets]
@@ -478,8 +536,10 @@ def main() -> None:
         "reference_drift_fraction": REFERENCE_DRIFT,
         "assumptions": (
             "Planet at quadrature: projected separation a, phase angle 90 deg, "
-            "RV = 2 pi a / P x sin i (sin i = pi/4 when unknown). Contrast is "
-            "the paper-table orbit-averaged Lambert value at A_g = 0.3."
+            "position angle 0, RV = sqrt(G M_star / a) x sin i (sin i = pi/4 "
+            "when unknown). Contrast is the survey's Lambert value at A_g = 0.3 "
+            "and phase factor 1/pi. Star at its catalog angular diameter, chip "
+            "objective weights by the survey's diameter rule."
         ),
         "targets": results,
     }
