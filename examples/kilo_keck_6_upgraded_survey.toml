@@ -1,0 +1,54 @@
+# KILO survey grid: the upgraded design with the chip retuned for each host's
+# stellar diameter. Seven diameters by five J magnitudes, 35 cells. The paper's
+# survey table takes each host from the cell nearest in J and the smallest
+# cell diameter at or above its own (outputs/paper.py).
+#
+# The four chip objective weights ride with the diameter on zip axes: the
+# kilo_keck_6 values for 0.25 to 2 mas, and those values times 8 at 4 mas,
+# where the lighter weights widen the null over a 10 mas planet.
+#
+# Sweep coordinates are (axis, value) pairs, so a one-cell config with the same
+# six axes reproduces that cell's draws and reuses its cached stages.
+#
+# About 45 minutes with a cold cache:
+#   NULLSIM_TORCH_COMPILE=1 uv run nullsim run examples/kilo_keck_6_upgraded_survey.toml --workers 5
+extends = "kilo_keck_6_upgraded.toml"
+
+[run]
+name = "kilo_keck_6_upgraded_survey"
+description = "Upgraded KILO: chip retuned per stellar diameter (0.25 to 4 mas) across J = 4 to 12."
+
+# Planets are placed at quadrature, consistent with pricing each at its
+# maximum elongation (separation = a / d).
+[catalog.exoplanets]
+phase_convention = "quadrature"
+
+[[sweep]]
+param = "scene.star.jmag"
+values = [4.0, 6.0, 8.0, 10.0, 12.0]
+mode = "grid"
+
+[[sweep]]
+param = "scene.star.angular_diameter_mas"
+values = [0.25, 0.5, 0.7, 1.0, 1.4, 2.0, 4.0]
+mode = "zip"
+
+[[sweep]]
+param = "pipeline.stages.chip_opt.throughput_penalty_alpha"
+values = [1.25e-3, 1.25e-3, 1.25e-3, 1.25e-3, 1.25e-3, 1.25e-3, 1.0e-2]
+mode = "zip"
+
+[[sweep]]
+param = "pipeline.stages.chip_opt.tracker_observability_weight"
+values = [2.5e-3, 2.5e-3, 2.5e-3, 2.5e-3, 2.5e-3, 2.5e-3, 2.0e-2]
+mode = "zip"
+
+[[sweep]]
+param = "pipeline.stages.chip_opt.tracker_observability_crlb_weight"
+values = [2.5e-4, 2.5e-4, 2.5e-4, 2.5e-4, 2.5e-4, 2.5e-4, 2.0e-3]
+mode = "zip"
+
+[[sweep]]
+param = "pipeline.stages.chip_opt.joint_observability_crlb_weight"
+values = [2.5e-4, 2.5e-4, 2.5e-4, 2.5e-4, 2.5e-4, 2.5e-4, 2.0e-3]
+mode = "zip"

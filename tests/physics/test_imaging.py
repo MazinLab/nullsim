@@ -207,6 +207,7 @@ def test_phase_chopped_null_instability_is_common_mode(
         unitaries_by_wavelength=wavelengths if wavelength_resolved else (),
         wavelength_resolved=wavelength_resolved,
         poisson=False,
+        seed=0,
     )
 
     assert observation.baseline_counts is not None
