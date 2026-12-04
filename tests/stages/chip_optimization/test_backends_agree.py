@@ -824,6 +824,7 @@ def test_torch_stage_applies_tracker_observability_regularizer(
         return SimpleNamespace(fun=float(value), x=np.asarray(x0), nit=0)
 
     monkeypatch.setattr(torch_backend, "minimize", fake_minimize)
+    monkeypatch.setattr(torch_backend, "minimize_bfgs", fake_minimize)
 
     stage = ChipOptimizationTorch(
         {
@@ -958,6 +959,7 @@ def test_torch_stage_applies_amplitude_mismatch_regularizer(
         return SimpleNamespace(fun=float(value), x=np.asarray(x0), nit=0)
 
     monkeypatch.setattr(torch_backend, "minimize", fake_minimize)
+    monkeypatch.setattr(torch_backend, "minimize_bfgs", fake_minimize)
 
     stage = ChipOptimizationTorch(
         {
@@ -1011,6 +1013,7 @@ def test_torch_stage_applies_amplitude_observability_regularizer(
         return SimpleNamespace(fun=float(value), x=np.asarray(x0), nit=0)
 
     monkeypatch.setattr(torch_backend, "minimize", fake_minimize)
+    monkeypatch.setattr(torch_backend, "minimize_bfgs", fake_minimize)
 
     stage = ChipOptimizationTorch(
         {
@@ -1068,6 +1071,7 @@ def test_torch_stage_applies_joint_observability_regularizer(
         return SimpleNamespace(fun=float(value), x=np.asarray(x0), nit=0)
 
     monkeypatch.setattr(torch_backend, "minimize", fake_minimize)
+    monkeypatch.setattr(torch_backend, "minimize_bfgs", fake_minimize)
 
     stage = ChipOptimizationTorch(
         {
@@ -1223,6 +1227,7 @@ def test_torch_throughput_penalty_sums_dark_ports_like_kilo(
         return SimpleNamespace(fun=float(value), x=np.asarray(x0), nit=0)
 
     monkeypatch.setattr(torch_backend, "minimize", fake_minimize)
+    monkeypatch.setattr(torch_backend, "minimize_bfgs", fake_minimize)
 
     n_modes = 4
     n_dark_ports = 2
@@ -1478,6 +1483,7 @@ def test_torch_stage_with_disk_samples_runs(
         return SimpleNamespace(fun=float(value), x=np.asarray(x0), nit=0)
 
     monkeypatch.setattr(torch_backend, "minimize", fake_minimize)
+    monkeypatch.setattr(torch_backend, "minimize_bfgs", fake_minimize)
 
     n_modes = 4
     wavelength_grid_um = (1.20, 1.30)
@@ -1543,6 +1549,7 @@ def test_torch_stage_with_delay_states_runs(
         return SimpleNamespace(fun=float(value), x=np.asarray(x0), nit=0)
 
     monkeypatch.setattr(torch_backend, "minimize", fake_minimize)
+    monkeypatch.setattr(torch_backend, "minimize_bfgs", fake_minimize)
 
     wavelength_grid_um = (1.50, 1.55, 1.60)
     delay_diag = {
@@ -1871,6 +1878,7 @@ def test_torch_warm_start_fits_upstream_ustack(
         )
 
     monkeypatch.setattr(torch_backend, "minimize", fake_minimize)
+    monkeypatch.setattr(torch_backend, "minimize_bfgs", fake_minimize)
 
     n_modes = 4
     wavelength_grid_um = (1.20, 1.25, 1.30)
@@ -1935,6 +1943,7 @@ def test_torch_external_warm_start_can_skip_broadband_refine(
         )
 
     monkeypatch.setattr(torch_backend, "minimize", fake_minimize)
+    monkeypatch.setattr(torch_backend, "minimize_bfgs", fake_minimize)
 
     n_modes = 4
     wavelength_grid_um = (1.20, 1.25, 1.30)
@@ -2013,6 +2022,7 @@ def test_torch_parametric_chromaticity_changes_deployed_ustack(
         )
 
     monkeypatch.setattr(torch_backend, "minimize", fake_minimize)
+    monkeypatch.setattr(torch_backend, "minimize_bfgs", fake_minimize)
 
     n_modes = 2
     wavelength_grid_um = (0.8, 1.0, 1.2)
@@ -2208,3 +2218,622 @@ def test_torch_joint_observability_aligns_dual_pol_rows(tmp_path: Path) -> None:
     assert np.isfinite(payload["optimization_joint_observability_loss_final"])
     assert np.isfinite(payload["optimization_joint_observability_crlb_loss_final"])
     assert np.all(np.isfinite(payload["optimal_u_stack"]))
+
+
+def test_torch_joint_crlb_is_smooth_through_a_single_arm_dark_null() -> None:
+    """The per-arm joint CRLB term must stay differentiable when one PBS arm's
+    output is exactly dark. Whitening by sqrt(P) alone gives that row a
+    direction-dependent finite limit as P -> 0, which stopped the kilo_keck_6
+    BFGS on precision loss after ~1100 iterations (2026-12-03); the
+    background floor b in sqrt(P + b) removes the discontinuity."""
+
+    if not _torch_available():
+        pytest.skip("torch unavailable")
+
+    import torch
+
+    from nullsim.physics.fringe_observability import differential_piston_basis
+    from nullsim.stages.chip_optimization import ChipOptimizationParams
+    from nullsim.stages.chip_optimization.torch import (
+        _joint_phase_amplitude_observability_crlb_loss_torch,
+    )
+
+    rng = np.random.default_rng(11)
+    n_modes = 4
+    field_a = rng.normal(size=n_modes) + 1j * rng.normal(size=n_modes)
+    field_b = field_a * (1.0 + 0.1 * rng.normal(size=n_modes))
+    # Unitary whose output 3 nulls arm A exactly while arm B leaks there.
+    raw = rng.normal(size=(n_modes, n_modes)) + 1j * rng.normal(size=(n_modes, n_modes))
+    raw[:, 0] = field_a
+    q, _r = np.linalg.qr(raw)
+    mix, _r = np.linalg.qr(rng.normal(size=(3, 3)) + 1j * rng.normal(size=(3, 3)))
+    block = np.eye(n_modes, dtype=np.complex128)
+    block[:3, :3] = mix
+    u0 = block @ q.conj().T
+    assert abs(u0[3] @ field_a) < 1.0e-12 and abs(u0[3] @ field_b) > 1.0e-2
+    generator = rng.normal(size=(n_modes, n_modes)) + 1j * rng.normal(size=(n_modes, n_modes))
+    generator = generator - generator.conj().T
+    fields = np.stack([np.stack([field_a, field_b], axis=1)] * 2)  # (W, M, P)
+    basis = torch.from_numpy(differential_piston_basis(n_modes))
+    floor = ChipOptimizationParams(
+        n_modes=n_modes, n_bright_ports=2, n_dark_ports=2, wl_design_um=1.25
+    ).joint_observability_power_floor_fraction
+
+    def loss_and_slope(t: float) -> tuple[float, float]:
+        t_t = torch.tensor(t, dtype=torch.float64, requires_grad=True)
+        u = torch.from_numpy(u0) @ torch.linalg.matrix_exp(t_t * torch.from_numpy(generator))
+        value = _joint_phase_amplitude_observability_crlb_loss_torch(
+            u_r=torch.stack([u.real, u.real.flip(0)]),
+            u_i=torch.stack([u.imag, u.imag.flip(0)]),
+            field_r_by_wl=torch.from_numpy(fields.real.copy()),
+            field_i_by_wl=torch.from_numpy(fields.imag.copy()),
+            wavelengths_m=torch.tensor([1.20e-6, 1.30e-6], dtype=torch.float64),
+            port_indices=torch.arange(n_modes),
+            piston_basis=basis,
+            amplitude_basis=basis,
+            amplitude_scale=0.02,
+            target_per_scaled_mode=100.0,
+            eps=1.0e-12,
+            power_floor_fraction=floor,
+            torch_mod=torch,
+        )
+        (slope,) = torch.autograd.grad(value, t_t)
+        return float(value.detach()), float(slope)
+
+    h = 1.0e-8  # well inside the floor scale t ~ sqrt(b)
+    value0, slope0 = loss_and_slope(0.0)
+    value_p, _ = loss_and_slope(h)
+    value_m, _ = loss_and_slope(-h)
+    # Without the floor the central difference stays ~12x off the autograd
+    # slope at every h and the second difference jumps by ~1.6 * value0.
+    assert (value_p - value_m) / (2.0 * h) == pytest.approx(slope0, rel=1.0e-3)
+    assert abs(value_p + value_m - 2.0 * value0) < 1.0e-3 * value0
+
+
+def _independent_joint_crlb_loss(
+    u: np.ndarray,
+    fields: np.ndarray,
+    wavelength_m: float,
+    ports: np.ndarray,
+    basis: np.ndarray,
+    *,
+    amplitude_scale: float,
+    target: float,
+    floor_fraction: float,
+) -> float:
+    """Numpy joint CRLB loss: per-arm rows whitened by sqrt(P + b).
+
+    ``u`` is one wavelength's unitary, ``fields`` is ``(M, P)``. Each arm a
+    gives one row per port with piston response 2 Re(E* dE) per nm and
+    fractional-intensity response, both over sqrt(|E|^2 + b_a) with
+    b_a = floor_fraction * sum_m |f_{m,a}|^2.
+    """
+
+    rows = []
+    for arm in range(fields.shape[1]):
+        f = fields[:, arm]
+        b = floor_fraction * float(np.sum(np.abs(f) ** 2))
+        for port in ports:
+            e = u[port] @ f
+            d_phase = u[port] @ (1j * (2.0 * np.pi / wavelength_m) * f[:, None] * basis)
+            d_amp = u[port] @ (0.5 * f[:, None] * basis)
+            norm = np.sqrt(abs(e) ** 2 + b)
+            rows.append(
+                np.concatenate((
+                    2.0 * np.real(np.conj(e) * d_phase) / norm * 1.0e-9,
+                    2.0 * np.real(np.conj(e) * d_amp) / norm * amplitude_scale,
+                ))
+            )
+    singular = np.linalg.svd(np.asarray(rows), compute_uv=False)
+    return float(np.mean((1.0 / singular / target) ** 2))
+
+
+def test_torch_stage_joint_crlb_loss_matches_independent_floored_whitening(
+    tmp_path: Path,
+) -> None:
+    """Pins the stage's own joint CRLB objective term, not just the private
+    helper: a large background floor changes the term by order unity, so a
+    call site that stops forwarding the floor fails here."""
+
+    if not _torch_available():
+        pytest.skip("torch unavailable")
+
+    from nullsim.stages.chip_optimization import _require_field
+    from nullsim.stages.chip_optimization.torch import (
+        ChipOptimizationTorch,
+        _tracker_piston_basis_from_state,
+    )
+
+    base = _broadband_kernel_state()
+    amp = np.asarray(base.field.amplitudes, dtype=np.complex128)
+    arm_b = amp * np.array([1.0, 0.7, 1.2, 0.9])[:, None, None]
+    state = replace(
+        base, field=replace(base.field, amplitudes=np.concatenate([amp, arm_b], axis=2))
+    )
+    floor, scale, target = 0.3, 0.02, 100.0
+    stage = ChipOptimizationTorch(
+        {
+            "n_modes": 4,
+            "n_bright_ports": 2,
+            "n_dark_ports": 2,
+            "wl_design_um": 1.25,
+            "max_iter": 3,
+            "n_restarts": 1,
+            "single_lambda_bootstrap": False,
+            "joint_observability_crlb_weight": 0.01,
+            "joint_observability_port_set": "bright_dark",
+            "joint_observability_n_spectral_channels": 1,
+            "joint_observability_amplitude_scale": scale,
+            "joint_observability_crlb_target_per_scaled_mode": target,
+            "joint_observability_power_floor_fraction": floor,
+        },
+        _context(tmp_path, instance_id="chip_opt_joint_floor_pin"),
+    )
+    payload = next(
+        p
+        for k, p in stage.apply(state).results.components.items()
+        if k.startswith("chip_optimization")
+    )
+    w = int(payload["joint_observability_wavelength_indices"][0])
+    u = np.asarray(payload["optimal_u_stack"])[:, :, w]
+    fields = _require_field(state, 4, wl_design_um=1.25)[:, w, :]
+    basis = _tracker_piston_basis_from_state(state, 4).chip_basis
+    kwargs = dict(amplitude_scale=scale, target=target)
+    expected = _independent_joint_crlb_loss(
+        u, fields, 1.25e-6, np.arange(4), basis, floor_fraction=floor, **kwargs
+    )
+    unfloored = _independent_joint_crlb_loss(
+        u, fields, 1.25e-6, np.arange(4), basis, floor_fraction=0.0, **kwargs
+    )
+    actual = payload["optimization_joint_observability_crlb_loss_final"]
+    assert abs(expected / unfloored - 1.0) > 0.1
+    assert actual == pytest.approx(expected, rel=1.0e-8)
+
+
+def test_whitening_uses_p_plus_b_for_a_dim_arm_and_unit_for_a_dark_arm() -> None:
+    if not _torch_available():
+        pytest.skip("torch unavailable")
+
+    import torch
+
+    from nullsim.stages.chip_optimization.torch import _whitening_norm_torch
+
+    # Arm 0 carries input power 1e-8 (b = 1e-14 below the old 1e-12 clamp),
+    # arm 1 none; both outputs are dark.
+    field_r = torch.tensor([[[1.0e-4, 0.0]]], dtype=torch.float64)  # (W, M, P)
+    field_i = torch.zeros_like(field_r)
+    reference = torch.zeros((1, 1, 2), dtype=torch.float64)
+    norm = _whitening_norm_torch(
+        reference,
+        field_r_by_wl=field_r,
+        field_i_by_wl=field_i,
+        power_floor_fraction=1.0e-6,
+        eps=1.0e-12,
+        torch_mod=torch,
+    )
+    assert float(norm[0, 0, 0, 0]) == pytest.approx(1.0e-7, rel=1.0e-12)
+    assert float(norm[0, 0, 1, 0]) == 1.0
+
+
+@pytest.mark.parametrize("arm_b_scale", [0.0, 0.6])
+def test_torch_joint_rank_check_counts_independent_arms(
+    tmp_path: Path, arm_b_scale: float
+) -> None:
+    """A dark or proportional second arm adds physical rows but no rank:
+    3 modes, 2 selected ports, 1 channel give 4 rows for 4 joint columns,
+    yet only 2 independent rows."""
+
+    if not _torch_available():
+        pytest.skip("torch unavailable")
+
+    from nullsim.stages.chip_optimization.torch import ChipOptimizationTorch
+
+    wl = (1.25,)
+    amp = np.full((3, 1, 1), 1.0 / np.sqrt(3.0), dtype=np.complex128)
+    state = replace(
+        SimulationState.empty({"wavelength_grid_um": wl}),
+        field=Field(
+            amplitudes=np.concatenate([amp, arm_b_scale * np.exp(0.3j) * amp], axis=2),
+            wavelength_grid_um=wl,
+        ),
+        throughput=Throughput(wavelength_grid_um=wl, transmission_fraction=(1.0,)),
+        geometry=Geometry(
+            aperture_positions_pupil_m=np.array(
+                [[-1.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float64
+            ),
+        ),
+    )
+    stage = ChipOptimizationTorch(
+        {
+            "n_modes": 3,
+            "n_bright_ports": 1,
+            "n_dark_ports": 1,
+            "n_spectro_ports": 1,
+            "wl_design_um": 1.25,
+            "max_iter": 1,
+            "n_restarts": 1,
+            "single_lambda_bootstrap": False,
+            "joint_observability_crlb_weight": 0.01,
+            "joint_observability_port_set": "bright_dark",
+            "joint_observability_n_spectral_channels": 1,
+        },
+        _context(tmp_path, instance_id="chip_opt_joint_rank"),
+    )
+    with pytest.raises(ValueError, match="rank-deficient by construction"):
+        stage.apply(state)
+
+
+def test_torch_disk_coherence_reports_the_physical_null(tmp_path: Path) -> None:
+    """With kernel_basis='disk_coherence' the objective null is a physical
+    null (one star per state, not a row average): for a point source on a flat
+    spectrum, no spectro port, and one arm, it equals the deployed on-axis and
+    disk-integrated nulls, and the selection null is the disk-integrated one."""
+
+    if not _torch_available():
+        pytest.skip("torch unavailable")
+
+    from nullsim.stages.chip_optimization.torch import ChipOptimizationTorch
+
+    state = _broadband_kernel_state()
+    stage = ChipOptimizationTorch(
+        {
+            "n_modes": 4,
+            "n_bright_ports": 2,
+            "n_dark_ports": 2,
+            "wl_design_um": 1.25,
+            "max_iter": 5,
+            "n_restarts": 1,
+            "single_lambda_bootstrap": False,
+            "kernel_basis": "disk_coherence",
+        },
+        _context(tmp_path, instance_id="chip_opt_disk_coherence_point"),
+    )
+    payload = next(
+        p for k, p in stage.apply(state).results.components.items()
+        if k.startswith("chip_optimization")
+    )
+    on_axis = payload["optimization_on_axis_null_depth_final"]
+    assert payload["optimization_disk_integrated_null_depth_final"] == pytest.approx(on_axis, rel=1e-12)
+    assert payload["optimization_objective_null_depth_final"] == pytest.approx(on_axis, rel=1e-9)
+    assert payload["optimization_disk_integrated_null_star_diameter_mas"] == 0.0
+    assert payload["optimization_selection_null_metric"] == "disk_integrated"
+    assert payload["optimization_selection_null_depth_final"] == on_axis
+
+
+def test_torch_scores_and_publishes_the_dac_quantized_chip(tmp_path: Path) -> None:
+    """At 4 DAC bits the published deployed null is the null of the published
+    (quantized) u_stack, not of the continuous optimum, and the target flag
+    follows that same selection null."""
+
+    if not _torch_available():
+        pytest.skip("torch unavailable")
+
+    from nullsim.stages.chip_optimization.torch import ChipOptimizationTorch
+
+    state = _broadband_kernel_state()
+    stage = ChipOptimizationTorch(
+        {
+            "n_modes": 4,
+            "n_bright_ports": 2,
+            "n_dark_ports": 2,
+            "wl_design_um": 1.25,
+            "max_iter": 40,
+            "n_restarts": 2,
+            "single_lambda_bootstrap": False,
+            "dac_bits": 4,
+            "target_null_depth": 1.0e-30,
+        },
+        _context(tmp_path, instance_id="chip_opt_dac_score"),
+    )
+    with pytest.warns(RuntimeWarning, match="disk_integrated null"):
+        payload = next(
+            p for k, p in stage.apply(state).results.components.items()
+            if k.startswith("chip_optimization")
+        )
+    u = np.asarray(payload["optimal_u_stack"])
+    out = np.abs(np.einsum("ijw,j->iw", u, np.ones(4))) ** 2
+    expected = out[2:].sum(axis=0) / out.sum(axis=0)
+    np.testing.assert_allclose(
+        payload["optimization_on_axis_null_depth_per_wavelength"], expected, rtol=1.0e-10
+    )
+    assert payload["optimization_selection_null_depth_final"] == pytest.approx(
+        expected.mean(), rel=1.0e-10
+    )
+    assert payload["optimization_null_target_met_final"] is False
+
+
+def test_torch_resolved_star_without_pupil_geometry_selects_on_axis_by_name(
+    tmp_path: Path,
+) -> None:
+    """A resolved star with no pupil positions: the disk score is unavailable
+    (None), selection uses the on-axis null under its own name, and the
+    published diameter is the scene's, not zero."""
+
+    if not _torch_available():
+        pytest.skip("torch unavailable")
+
+    from nullsim.stages.chip_optimization.torch import ChipOptimizationTorch
+
+    state = _broadband_kernel_state()
+    state = replace(
+        state,
+        geometry=Geometry(effective_collecting_area_m2=4.0),
+        scene=Scene(star_angular_diameter_mas=1.5),
+    )
+    stage = ChipOptimizationTorch(
+        {
+            "n_modes": 4,
+            "n_bright_ports": 2,
+            "n_dark_ports": 2,
+            "wl_design_um": 1.25,
+            "max_iter": 5,
+            "n_restarts": 1,
+            "single_lambda_bootstrap": False,
+        },
+        _context(tmp_path, instance_id="chip_opt_no_geometry"),
+    )
+    payload = next(
+        p for k, p in stage.apply(state).results.components.items()
+        if k.startswith("chip_optimization")
+    )
+    assert payload["optimization_selection_null_metric"] == "on_axis_fallback"
+    assert payload["optimization_disk_integrated_null_depth_final"] is None
+    assert payload["optimization_disk_null_floor_final"] is None
+    assert payload["optimization_disk_integrated_null_star_diameter_mas"] == pytest.approx(1.5)
+    assert payload["optimization_selection_null_depth_final"] == pytest.approx(
+        payload["optimization_on_axis_null_depth_final"], rel=1.0e-12
+    )
+
+
+def test_tracker_rank_priority_selection_puts_the_null_target_first() -> None:
+    """A candidate meeting the deployed null target outranks one that misses
+    it, whatever their tracker rank; among equal flags the deeper null wins
+    before the objective."""
+
+    from nullsim.stages.chip_optimization.torch import (
+        _tracker_rank_priority_selection_key,
+    )
+
+    common = dict(n_dof=3, min_singular_per_nm=1.0e-3, crlb_target_nm=100.0,
+                  target_null_depth=1.0e-6, eps=1.0e-12)
+    full_rank = np.array([0.02, 0.02, 0.02])
+    meets_rank_deficient = _tracker_rank_priority_selection_key(
+        singular_values_per_nm=np.array([0.02, 0.02, 0.0]), objective_loss=1.0,
+        normalized_null=9.0e-7, **common,
+    )
+    misses_full_rank = _tracker_rank_priority_selection_key(
+        singular_values_per_nm=full_rank, objective_loss=-1.0,
+        normalized_null=2.0e-6, **common,
+    )
+    deeper_worse_objective = _tracker_rank_priority_selection_key(
+        singular_values_per_nm=full_rank, objective_loss=1.0,
+        normalized_null=5.0e-7, **common,
+    )
+    shallower_better_objective = _tracker_rank_priority_selection_key(
+        singular_values_per_nm=full_rank, objective_loss=-1.0,
+        normalized_null=8.0e-7, **common,
+    )
+    assert meets_rank_deficient < misses_full_rank
+    assert deeper_worse_objective < shallower_better_objective
+
+
+def test_torch_deploys_a_bootstrap_chip_that_meets_the_target(tmp_path: Path) -> None:
+    """A bootstrap winner that already meets the exit rule is deployed with
+    the broadband restarts skipped, and its published status and iteration
+    count are the bootstrap solver's own."""
+
+    if not _torch_available():
+        pytest.skip("torch unavailable")
+
+    from nullsim.stages.chip_optimization.torch import ChipOptimizationTorch
+
+    stage = ChipOptimizationTorch(
+        {
+            "n_modes": 4,
+            "n_bright_ports": 2,
+            "n_dark_ports": 2,
+            "wl_design_um": 1.25,
+            "max_iter": 30,
+            "n_restarts": 2,
+            "single_lambda_bootstrap": True,
+            "bootstrap_n_restarts": 1,
+            "bootstrap_max_iter": 100,
+            "target_null_depth": 0.5,
+            "capture_convergence_history": True,
+        },
+        _context(tmp_path, instance_id="chip_opt_bootstrap_exit"),
+    )
+    payload = next(
+        p for k, p in stage.apply(_broadband_kernel_state()).results.components.items()
+        if k.startswith("chip_optimization")
+    )
+    assert payload["optimization_null_target_met_final"] is True
+    assert payload["n_restarts_completed"] == 0
+    assert payload["optimization_best_result_success"] is True
+    assert 0 < payload["optimization_iterations"] < 100
+    assert payload["optimization_delivered_phase"] == "bootstrap"
+    # The requested history is the delivered bootstrap solve's.
+    history = payload["convergence_history"]
+    assert len(history) == payload["optimization_iterations"] + 1
+    assert len(payload["convergence_history_normalized_null"]) == len(history)
+
+
+def test_torch_bootstrap_only_delivery_reports_the_solver_status(tmp_path: Path) -> None:
+    """broadband_refine = false publishes the bootstrap BFGS result's own
+    success flag and iteration count, not a fixed True and the cap."""
+
+    if not _torch_available():
+        pytest.skip("torch unavailable")
+
+    from nullsim.stages.chip_optimization.torch import ChipOptimizationTorch
+
+    stage = ChipOptimizationTorch(
+        {
+            "n_modes": 4,
+            "n_bright_ports": 2,
+            "n_dark_ports": 2,
+            "wl_design_um": 1.25,
+            "single_lambda_bootstrap": True,
+            "bootstrap_n_restarts": 1,
+            "bootstrap_max_iter": 1,
+            "broadband_refine": False,
+            "target_null_depth": 1.0e-30,
+        },
+        _context(tmp_path, instance_id="chip_opt_bootstrap_status"),
+    )
+    with pytest.warns(RuntimeWarning, match="exceeds target_null_depth"):
+        payload = next(
+            p for k, p in stage.apply(_broadband_kernel_state()).results.components.items()
+            if k.startswith("chip_optimization")
+        )
+    assert payload["optimization_best_result_success"] is False
+    assert payload["optimization_iterations"] == 1
+    assert "Maximum number of iterations" in payload["optimization_best_result_message"]
+    assert payload["optimization_delivered_phase"] == "bootstrap"
+    assert payload["optimization_selection_key_fields"][-1] == "solver_objective"
+
+
+def test_restart_patience_ignores_a_microscopic_crlb_change() -> None:
+    """With rank priority the flags are the three discrete entries: a 1e-9
+    move of the continuous CRLB excess with a worse null does not reset
+    patience, a real improvement at the first differing continuous entry
+    does, and a better flag always does."""
+
+    from nullsim.stages.chip_optimization.torch import _selection_key_resets_patience
+
+    best = (1.0, 0.0, 1.0, 1.0, 2.0e-5, -0.5, 120.0)
+
+    def resets(key: tuple[float, ...]) -> bool:
+        return _selection_key_resets_patience(key, best, n_flags=3, reltol=0.01)
+
+    assert not resets((1.0, 0.0, 1.0, 0.999999999, 3.0e-5, -0.5, 120.0))
+    assert resets((1.0, 0.0, 1.0, 0.9, 3.0e-5, -0.5, 120.0))
+    assert resets((0.0, 0.0, 1.0, 5.0, 3.0e-5, -0.5, 120.0))
+    # A rank-deficient chip can have an infinite CRLB excess; any finite
+    # excess with the same flags is an improvement.
+    assert resets((1.0, 0.0, 1.0, 9.0, 3.0e-5, -0.5, 120.0)) is False  # finite best
+    assert _selection_key_resets_patience(
+        (1.0, 1.0, 1.0, 9.0, 3.0e-5, -0.5, 120.0),
+        (1.0, 1.0, 1.0, float("inf"), 2.0e-5, -0.5, float("inf")),
+        n_flags=3, reltol=0.01,
+    )
+    met = (1.0, 0.0, 0.0, 0.0, 2.0e-5, -0.5, 90.0)
+    assert _selection_key_resets_patience(
+        (1.0, 0.0, 0.0, 0.0, 1.9e-5, 0.0, 90.0), met, n_flags=3, reltol=0.01
+    )
+    assert not _selection_key_resets_patience(
+        (1.0, 0.0, 0.0, 0.0, 1.99e-5, -9.0, 90.0), met, n_flags=3, reltol=0.01
+    )
+
+
+def test_torch_disk_coherence_runs_a_point_source_without_pupil_positions(
+    tmp_path: Path,
+) -> None:
+    """A zero-diameter star under disk_coherence is its on-axis row and
+    needs no geometry."""
+
+    if not _torch_available():
+        pytest.skip("torch unavailable")
+
+    from nullsim.stages.chip_optimization.torch import ChipOptimizationTorch
+
+    state = replace(_broadband_kernel_state(), geometry=Geometry(effective_collecting_area_m2=4.0))
+    stage = ChipOptimizationTorch(
+        {
+            "n_modes": 4,
+            "n_bright_ports": 2,
+            "n_dark_ports": 2,
+            "wl_design_um": 1.25,
+            "max_iter": 5,
+            "n_restarts": 1,
+            "single_lambda_bootstrap": False,
+            "kernel_basis": "disk_coherence",
+            "target_null_depth": 1.0,
+        },
+        _context(tmp_path, instance_id="chip_opt_point_no_geometry"),
+    )
+    payload = next(
+        p for k, p in stage.apply(state).results.components.items()
+        if k.startswith("chip_optimization")
+    )
+    assert payload["optimization_selection_null_metric"] == "disk_integrated"
+    assert payload["optimization_disk_integrated_null_depth_final"] == (
+        payload["optimization_on_axis_null_depth_final"]
+    )
+
+
+def test_torch_bootstrap_exit_waits_for_a_multichannel_regularizer(tmp_path: Path) -> None:
+    """A bootstrap chip that meets the null target is not delivered while a
+    regularizer spans several wavelengths: only the broadband phase optimizes
+    that term, so the broadband restarts run."""
+
+    if not _torch_available():
+        pytest.skip("torch unavailable")
+
+    from nullsim.stages.chip_optimization.torch import ChipOptimizationTorch
+
+    stage = ChipOptimizationTorch(
+        {
+            "n_modes": 4,
+            "n_bright_ports": 3,
+            "n_dark_ports": 1,
+            "wl_design_um": 1.25,
+            "max_iter": 5,
+            "n_restarts": 1,
+            "single_lambda_bootstrap": True,
+            "bootstrap_n_restarts": 1,
+            "bootstrap_max_iter": 20,
+            "target_null_depth": 1.0,
+            "tracker_observability_weight": 1.0e-3,
+            "tracker_observability_n_spectral_channels": 2,
+        },
+        _context(tmp_path, instance_id="chip_opt_bootstrap_multichannel"),
+    )
+    payload = next(
+        p for k, p in stage.apply(_broadband_kernel_state()).results.components.items()
+        if k.startswith("chip_optimization")
+    )
+    assert payload["optimization_null_target_met_final"] is True
+    assert payload["n_restarts_completed"] == 1
+    assert payload["optimization_delivered_phase"] == "broadband"
+
+
+def test_torch_patience_waits_for_a_finite_incumbent(tmp_path: Path) -> None:
+    """With restart_patience = 1, a rejected (nonfinite) first restart must
+    not end the loop before any candidate exists: the next start runs."""
+
+    if not _torch_available():
+        pytest.skip("torch unavailable")
+
+    from nullsim.stages.chip_optimization.torch import ChipOptimizationTorch
+
+    stage = ChipOptimizationTorch(
+        {
+            "n_modes": 4,
+            "n_bright_ports": 2,
+            "n_dark_ports": 2,
+            "wl_design_um": 1.25,
+            "max_iter": 5,
+            "n_restarts": 2,
+            "restart_patience": 1,
+            "single_lambda_bootstrap": False,
+            "target_null_depth": 1.0e-30,
+        },
+        _context(tmp_path, instance_id="chip_opt_patience_incumbent"),
+    )
+    real_results = stage._restart_results
+
+    def first_rejected(phase, x0s, run_one, state):
+        x = np.full_like(np.asarray(x0s[0], dtype=np.float64), np.nan)
+        yield {"x": x, "fun": float("nan"), "nit": 0, "success": False,
+               "message": "", "history": None, "null_history": None}
+        yield from real_results(phase, x0s[1:], run_one, state)
+
+    stage._restart_results = first_rejected
+    with pytest.warns(RuntimeWarning, match="exceeds target_null_depth"):
+        payload = next(
+            p for k, p in stage.apply(_broadband_kernel_state()).results.components.items()
+            if k.startswith("chip_optimization")
+        )
+    assert payload["n_restarts_completed"] == 2
+    assert np.all(np.isfinite(payload["optimal_chip_params"]))

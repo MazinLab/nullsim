@@ -1511,3 +1511,650 @@ def test_retuned_servo_bw_tracks_spectro_port_fiber_eigenmode_coupling() -> None
     assert split_slow.static_variance_fraction == 0.0
     assert bw_fast == pytest.approx(200.0, rel=1.0e-6)
     assert bw_slow == pytest.approx(2.0, rel=1.0e-6)
+
+
+def _dual_arm_disk_state(diameter_mas: float) -> SimulationState:
+    """Two PBS arms with unequal chromatic fiber factors and a resolved star."""
+
+    factors = np.ones((2, 3, 2), dtype=np.complex128)
+    factors[0, :, 1] = 0.9 * np.exp(1j * np.array([-0.2, 0.0, 0.3]))
+    factors[1, :, 0] = 0.8 * np.exp(1j * np.array([0.1, 0.0, -0.4]))
+    state = _with_sensitivity(
+        _state(), static_field_factors=factors, unitary_arm_weights=np.array([0.6, 0.4]),
+    )
+    return replace(
+        state, scene=replace(state.scene, star_angular_diameter_mas=diameter_mas),
+    )
+
+
+def test_spectro_disk_leak_vs_diameter_reproduces_published_reductions(
+    tmp_path: Path,
+) -> None:
+    """At the scene diameter the published array gives back the stage's band
+    mean, optimizer-grid mean, and photon-weighted static leak; at zero it is
+    the on-axis null, the limit of a vanishing disk."""
+
+    scene_mas = 3.0
+    payload = _spectro_stage(tmp_path, broadband_n_wavelengths=2).apply(
+        _dual_arm_disk_state(scene_mas)
+    ).results.components["characterization.spectro"]
+
+    diameters = payload["disk_leak_diameters_mas"]
+    leak = payload["spectro_disk_leak_per_wl_vs_diameter"]
+    assert diameters[0] == 0.0 and np.all(np.diff(diameters) > 0.0)
+    assert leak.shape == (diameters.size, 3)
+    assert diameters.size == 26  # 0, the scene diameter, and 24 log-spaced
+    row = leak[int(np.flatnonzero(diameters == scene_mas)[0])]
+    indices = payload["spectro_disk_leak_wavelength_indices"]
+    weights = payload["spectro_static_leak_wavelength_weights"]
+
+    assert indices.size == 2
+    assert np.mean(row) == pytest.approx(payload["spectro_band_disk_leak"], rel=1e-12)
+    assert np.mean(row[indices]) == pytest.approx(payload["spectro_disk_leak"], rel=1e-12)
+    assert float(weights @ row) == pytest.approx(
+        payload["spectro_static_leak_fraction"], rel=1e-12,
+    )
+    np.testing.assert_allclose(
+        leak[0], payload["spectro_on_axis_null_depth_per_wavelength"], rtol=1e-12,
+    )
+    # 0.1 mas is ~1e-3 rad of fringe phase on the 10 m baseline: the disk
+    # leak there is the on-axis null to well under a percent.
+    np.testing.assert_allclose(leak[1], leak[0], rtol=1e-2)
+
+
+def test_spectro_disk_leak_vs_diameter_refines_quadrature_for_large_disks(
+    tmp_path: Path,
+) -> None:
+    """Off the scene diameter the disk quadrature is refined until it
+    converges, so on a 90 m baseline a 50 mas disk matches a finely sampled
+    integral where the stage's own 16 angles would miss it; the scene keeps
+    the stage's 21 x 16 grid so it reproduces the published number."""
+
+    from nullsim.physics.characterization import spectro_disk_leak
+
+    positions = np.array([[0.0, 0.0], [90.0, 0.0]])
+    base = _state()
+    state = replace(
+        base,
+        scene=replace(base.scene, star_angular_diameter_mas=1.0),
+        geometry=replace(base.geometry, aperture_positions_pupil_m=positions),
+    )
+    payload = _spectro_stage(tmp_path).apply(state).results.components[
+        "characterization.spectro"
+    ]
+    diameters = payload["disk_leak_diameters_mas"]
+    scene = int(np.flatnonzero(diameters == 1.0)[0])
+    assert payload["disk_leak_vs_diameter_n_radial"][scene] == 21
+    assert payload["disk_leak_vs_diameter_n_pa"][scene] == 16
+    assert payload["disk_leak_vs_diameter_n_pa"][-1] > 16
+
+    u_stack = payload["optimal_u_stack"]
+
+    def integral(index: int, wavelength_m: float, n_radial: int, n_pa: int) -> float:
+        return spectro_disk_leak(
+            unitary=u_stack[:, :, index],
+            positions_m=positions,
+            base_amplitudes=np.ones(2),
+            spectro_port_indices=[1],
+            wavelength_m=wavelength_m,
+            sub_diameters_m=np.ones(2),
+            stellar_radius_mas=25.0,
+            n_radial=n_radial,
+            n_pa=n_pa,
+        )
+
+    wavelengths = (1.20e-6, 1.25e-6, 1.30e-6)
+    fine = np.array([integral(i, w, 161, 512) for i, w in enumerate(wavelengths)])
+    coarse = np.array([integral(i, w, 21, 16) for i, w in enumerate(wavelengths)])
+    published = payload["spectro_disk_leak_per_wl_vs_diameter"][-1]
+    np.testing.assert_allclose(published, fine, rtol=0.05)
+    assert np.max(np.abs(coarse / fine - 1.0)) > 0.05
+
+
+def test_characterization_curve_disk_leak_vs_diameter_matches_each_anchor(
+    tmp_path: Path,
+) -> None:
+    stage = CharacterizationDetectionCurve(
+        params={
+            "n_modes": 2, "n_bright_ports": 1, "n_dark_ports": 0, "n_spectro_ports": 1,
+            "null_floor": 1.0, "n_anchors": 2, "separation_min_mas": 5.0,
+            "separation_max_mas": 10.0, "n_restarts": 1, "max_iter": 80, "seed": 0,
+            "backend": "scipy", "broadband_n_wavelengths": 2,
+            "disk_leak_vs_diameter_n": 5,
+        },
+        context=_context(tmp_path),
+    )
+    payload = stage.apply(_dual_arm_disk_state(3.0)).results.components[
+        "characterization.detection_curve"
+    ]
+
+    diameters = payload["disk_leak_diameters_mas"]
+    leak = payload["anchor_disk_leak_per_wl_vs_diameter"]
+    assert diameters.size == 7
+    assert leak.shape == (2, 7, 3)
+    scene = leak[:, int(np.flatnonzero(diameters == 3.0)[0])]
+    rates = payload["detected_stellar_rate_by_wavelength_hz"]
+    np.testing.assert_allclose(
+        scene, payload["spectro_static_leak_fraction_per_anchor_wavelength"], rtol=1e-12,
+    )
+    np.testing.assert_allclose(
+        scene @ (rates / rates.sum()),
+        payload["spectro_static_leak_fraction_per_anchor"],
+        rtol=1e-12,
+    )
+    np.testing.assert_allclose(
+        scene @ (rates / rates.sum()), payload["spectro_disk_leak_per_anchor"], rtol=1e-12,
+    )
+
+
+def _two_arm_fiber_sensitivity(deployment: str, **extra: object) -> dict[str, object]:
+    """Identical arms, fiber OPD noise only."""
+
+    return {
+        "n_realizations_per_azimuth": 4000,
+        "mc_seed": 3,
+        "shared_piston_opd_covariance_m2": np.zeros((2, 2)),
+        "arm_local_fiber_opd_covariance_m2": (30.0e-9) ** 2 * np.eye(2),
+        "chip_deployment_mode": deployment,
+        **extra,
+    }
+
+
+def _arm_details(sensitivity: dict[str, object]) -> list[dict[str, Any]]:
+    from nullsim.stages.characterization.spectro import (
+        _realized_spectro_floor_detail_for_stack,
+    )
+
+    return [
+        _realized_spectro_floor_detail_for_stack(
+            sensitivity=sensitivity,
+            u_stack=_HADAMARD[:, :, None],
+            base_amplitudes=np.ones(2),
+            spectro_idx=np.array([1], dtype=np.intp),
+            wavelengths_m=np.array([1.25e-6]),
+            stellar_rate_weights=np.ones(1),
+            n_dark_ports=1,
+            n_spectro_ports=1,
+            arm_index=arm,
+            n_arms=2,
+        )
+        for arm in range(2)
+    ]
+
+
+def test_shared_chip_arms_see_one_fiber_draw_and_per_arm_chips_two() -> None:
+    """Codex #9: a shared chip carries both polarizations through one fiber
+    set, so its arms leak together and their sum keeps the full variance;
+    per_pol_arm chips have their own fibers and average it down by half."""
+
+    from nullsim.stages.characterization.spectro import _combine_arm_realized_floors
+
+    halves = np.array([0.5, 0.5])
+    shared = _arm_details(_two_arm_fiber_sensitivity("shared"))
+    per_arm = _arm_details(_two_arm_fiber_sensitivity("per_pol_arm"))
+
+    np.testing.assert_array_equal(shared[0]["band_samples"], shared[1]["band_samples"])
+    single_var = shared[0]["var_mc"]
+    shared_rms = _combine_arm_realized_floors(shared, halves)[2]
+    per_arm_rms = _combine_arm_realized_floors(per_arm, halves)[2]
+    assert shared_rms**2 == pytest.approx(single_var, rel=1e-12)
+    assert per_arm_rms**2 == pytest.approx(0.5 * single_var, rel=0.1)
+
+    # Current payloads publish the resolved streams; those win.
+    published_common = _arm_details(_two_arm_fiber_sensitivity(
+        "per_pol_arm", arm_local_fibers_common=True, mc_arm_local_seeds=(9, 9),
+    ))
+    np.testing.assert_array_equal(
+        published_common[0]["band_samples"], published_common[1]["band_samples"],
+    )
+
+
+def test_mc_uses_sensitivity_resolved_seed() -> None:
+    """A Python-API run with mc_seed=None publishes the seed it drew; the
+    characterization MC must replay that seed, not draw fresh entropy."""
+
+    resolved = _arm_details(
+        _two_arm_fiber_sensitivity("per_pol_arm", mc_seed=None, mc_seed_resolved=3)
+    )
+    explicit = _arm_details(_two_arm_fiber_sensitivity("per_pol_arm"))
+    for got, want in zip(resolved, explicit, strict=True):
+        np.testing.assert_array_equal(got["band_samples"], want["band_samples"])
+
+
+def test_manual_amplitude_static_fraction_is_share_of_total_fluctuation() -> None:
+    """Codex #31. The spectro row couples equally to a common piston mode p
+    (half its OPD variance static) and an independent fast fiber mode q, so
+    in the small-phase limit the leak is proportional to (a + b)^2 with
+    a = a_s + a_f, b fast, all Gaussian, Var(a) = Var(b) = 1, Var(a_s) = 1/2.
+    The static share of Var((a + b)^2) = 8 is 2 Var(a_s)^2 / 8 = 1/16; the
+    piston-only share (a^2 alone) would be 1/4."""
+
+    from nullsim.stages.characterization.spectro import (
+        _realized_spectro_floor_detail_for_stack,
+        _retuned_servo_bw_split,
+    )
+
+    v_bright = np.ones(3) / math.sqrt(3.0)
+    p = np.array([1.0, -1.0, 0.0]) / math.sqrt(2.0)
+    q = np.array([1.0, 1.0, -2.0]) / math.sqrt(6.0)
+    r = (p + q) / math.sqrt(2.0)
+    third = np.cross(v_bright, r)
+    u_stack = np.vstack([v_bright, r, third]).astype(np.complex128)[:, :, None]
+    sigma_m = 5.0e-9
+    common = sigma_m**2 * np.outer(p, p)
+    sensitivity = {
+        "n_realizations_per_azimuth": 40_000,
+        "mc_seed": 5,
+        "shared_piston_opd_covariance_m2": common,
+        "common_piston_opd_covariance_m2": common,
+        "arm_local_fiber_opd_covariance_m2": sigma_m**2 * np.outer(q, q),
+        "effective_systematic_bandwidth_hz": 0.0,
+    }
+    state = replace(
+        SimulationState.empty(),
+        results=Results(
+            components={
+                "fringe_tracking.closed_loop": {
+                    "effective_common_fast_bandwidth_hz": 100.0,
+                    "effective_common_opd_static_variance_fraction": 0.5,
+                }
+            }
+        ),
+    )
+    params = SpectroCharacterization.Params(
+        n_modes=3, n_bright_ports=1, n_dark_ports=1, n_spectro_ports=1,
+    )
+    common_kwargs: dict[str, Any] = {
+        "base_amplitudes": np.ones(3),
+        "spectro_idx": np.array([1], dtype=np.intp),
+        "wavelengths_m": np.array([1.25e-6]),
+    }
+    detail = _realized_spectro_floor_detail_for_stack(
+        sensitivity=sensitivity,
+        u_stack=u_stack,
+        stellar_rate_weights=np.ones(1),
+        n_dark_ports=1,
+        n_spectro_ports=1,
+        **common_kwargs,
+    )
+    split = _retuned_servo_bw_split(
+        state=state,
+        sensitivity=sensitivity,
+        params=params,
+        u_stack=u_stack,
+        arms=None,
+        detected_stellar_rate_by_wavelength_hz=np.ones(1),
+        realized_floor_details=[detail],
+        **common_kwargs,
+    )
+
+    assert split.fast_bandwidth_hz == pytest.approx(100.0)
+    assert split.effective_bandwidth_hz == 0.0
+    assert split.static_variance_fraction == pytest.approx(1.0 / 16.0, rel=0.05)
+
+
+def _null_verdict(payload: dict, margin: float, valid_key: str, tol_key: str) -> bool:
+    return bool(payload[valid_key]) and (
+        not payload["enforce_null_constraint"] or margin >= -payload[tol_key]
+    )
+
+
+@pytest.mark.parametrize("backend", ["scipy", "torch"])
+@pytest.mark.parametrize(
+    ("scene_mas", "overrides"),
+    [
+        (3.0, {"broadband_n_wavelengths": 2}),
+        (3.0, {"wl_design_um": 1.23}),  # one optimizer wavelength off the grid
+        (0.0, {"broadband_n_wavelengths": 2}),  # point source, several wavelengths
+        (3.0, {"broadband_n_wavelengths": 2, "null_floor": 1.0}),  # null met
+        (3.0, {"broadband_n_wavelengths": 2, "disk_n_rings": 0}),  # on-axis rows only
+        (3.0, {"broadband_n_wavelengths": 2, "disk_weighting": "equalized"}),
+    ],
+)
+def test_spectro_optimizer_disk_response_reproduces_null_verdict(
+    tmp_path: Path, backend: str, scene_mas: float, overrides: dict,
+) -> None:
+    """Codex #1, #7, #8, #10: at the scene diameter the null-constraint array
+    gives back the optimizer's margin whatever rows it constrained (physical
+    disk, on-axis only, or the equalized proxy), the physical optimizer-bin
+    array reduces by the published rule to the stage's design static leak,
+    and, with spectro_candidate_valid, the margin gives the stage's own
+    success verdict."""
+
+    if backend == "torch":
+        pytest.importorskip("torch")
+    payload = _spectro_stage(
+        tmp_path, backend=backend, **{"null_floor": 1.0e-3, **overrides},
+    ).apply(_dual_arm_disk_state(scene_mas)).results.components[
+        "characterization.spectro"
+    ]
+
+    diameters = payload["disk_leak_diameters_mas"]
+    scene = int(np.flatnonzero(diameters == scene_mas)[0])
+    physical = payload["spectro_optimizer_disk_leak_vs_diameter"]
+    constraint = payload["spectro_null_constraint_leak_vs_diameter"]
+    weights = payload["spectro_optimizer_null_weights"]
+    wavelengths = payload["spectro_optimizer_wavelengths_m"]
+    assert physical.shape == constraint.shape == (diameters.size, wavelengths.size)
+    assert payload["spectro_optimizer_disk_leak_n_pa"].shape == diameters.shape
+    if "wl_design_um" in overrides:
+        np.testing.assert_allclose(wavelengths, [1.23e-6])
+    if overrides.get("disk_n_rings") == 0:
+        # The optimizer constrained the on-axis row: no diameter dependence.
+        np.testing.assert_allclose(constraint, np.broadcast_to(constraint[0], constraint.shape))
+        assert np.any(physical[-1] != physical[0])
+
+    margin = payload["null_floor"] - float(weights @ constraint[scene])
+    assert margin == pytest.approx(
+        payload["optimization_constraint_margin"], abs=1e-9 * payload["null_floor"],
+    )
+    position = payload["spectro_optimizer_design_position"]
+    design = payload["spectro_design_static_leak_vs_diameter"]
+    np.testing.assert_array_equal(
+        design,
+        np.where(diameters > 0.0, physical.mean(axis=1), physical[:, position]),
+    )
+    assert design[scene] == pytest.approx(
+        payload["spectro_design_static_leak_fraction"], rel=1e-12,
+    )
+    assert design[0] == pytest.approx(payload["spectro_on_axis_null_depth"], rel=1e-12)
+    if scene_mas > 0.0:
+        assert design[scene] == pytest.approx(payload["spectro_disk_leak"], rel=1e-12)
+    assert payload["spectro_candidate_valid"] is not None
+    assert _null_verdict(
+        payload, margin, "spectro_candidate_valid", "spectro_null_feasibility_tolerance",
+    ) == payload["optimization_success"]
+
+
+def test_characterization_curve_reproduces_each_anchor_null_verdict(
+    tmp_path: Path,
+) -> None:
+    stage = CharacterizationDetectionCurve(
+        params={
+            "n_modes": 2, "n_bright_ports": 1, "n_dark_ports": 0, "n_spectro_ports": 1,
+            "null_floor": 1.0e-3, "n_anchors": 2, "separation_min_mas": 5.0,
+            "separation_max_mas": 10.0, "n_restarts": 1, "max_iter": 80, "seed": 0,
+            "backend": "scipy", "broadband_n_wavelengths": 2,
+            "disk_leak_vs_diameter_n": 3,
+        },
+        context=_context(tmp_path),
+    )
+    payload = stage.apply(_dual_arm_disk_state(3.0)).results.components[
+        "characterization.detection_curve"
+    ]
+
+    diameters = payload["disk_leak_diameters_mas"]
+    leak = payload["anchor_null_constraint_leak_vs_diameter"]
+    physical = payload["anchor_optimizer_disk_leak_vs_diameter"]
+    position = payload["optimizer_design_position"]
+    np.testing.assert_array_equal(
+        payload["anchor_design_static_leak_vs_diameter"],
+        np.where(diameters > 0.0, physical.mean(axis=2), physical[:, :, position]),
+    )
+    assert leak.shape == (2, diameters.size, payload["optimizer_wavelengths_m"].size)
+    scene = int(np.flatnonzero(diameters == 3.0)[0])
+    margins = payload["null_floor"] - leak[:, scene] @ payload["optimizer_null_weights"]
+    np.testing.assert_allclose(
+        margins,
+        payload["optimization_constraint_margin_per_anchor"],
+        atol=1e-9 * payload["null_floor"],
+    )
+    valid = payload["spectro_candidate_valid_per_anchor"]
+    assert valid is not None
+    verdict = valid & (margins >= -payload["null_feasibility_tolerance"])
+    np.testing.assert_array_equal(verdict, payload["optimization_success_per_anchor"])
+
+
+def test_manual_amplitude_static_fraction_ignores_detection_chip_fraction() -> None:
+    """Codex #10: with a positive sensitivity bandwidth (so the old gate
+    returned the detection chip's 0.3 unchanged) the retuned port still gets
+    its own static share, 1/16 for the fixture of the test above, and the
+    fast leg keeps sensitivity's 100 Hz."""
+
+    from nullsim.stages.characterization.spectro import (
+        _realized_spectro_floor_detail_for_stack,
+        _retuned_servo_bw_split,
+    )
+
+    v_bright = np.ones(3) / math.sqrt(3.0)
+    p = np.array([1.0, -1.0, 0.0]) / math.sqrt(2.0)
+    q = np.array([1.0, 1.0, -2.0]) / math.sqrt(6.0)
+    r = (p + q) / math.sqrt(2.0)
+    u_stack = np.vstack([v_bright, r, np.cross(v_bright, r)]).astype(np.complex128)[
+        :, :, None
+    ]
+    sigma_m = 5.0e-9
+    common = sigma_m**2 * np.outer(p, p)
+    sensitivity = {
+        "n_realizations_per_azimuth": 40_000,
+        "mc_seed": 5,
+        "shared_piston_opd_covariance_m2": common,
+        "common_piston_opd_covariance_m2": common,
+        "arm_local_fiber_opd_covariance_m2": sigma_m**2 * np.outer(q, q),
+        "effective_systematic_bandwidth_hz": 50.0,
+        "systematic_fast_bandwidth_hz": 100.0,
+        "systematic_static_variance_fraction": 0.3,
+        "effective_systematic_bandwidth_diagnostics": {
+            "source": "manual", "piston_opd_static_variance_fraction": 0.5,
+        },
+    }
+    params = SpectroCharacterization.Params(
+        n_modes=3, n_bright_ports=1, n_dark_ports=1, n_spectro_ports=1,
+    )
+    kwargs: dict[str, Any] = {
+        "base_amplitudes": np.ones(3),
+        "spectro_idx": np.array([1], dtype=np.intp),
+        "wavelengths_m": np.array([1.25e-6]),
+    }
+    detail = _realized_spectro_floor_detail_for_stack(
+        sensitivity=sensitivity, u_stack=u_stack, stellar_rate_weights=np.ones(1),
+        n_dark_ports=1, n_spectro_ports=1, **kwargs,
+    )
+    split = _retuned_servo_bw_split(
+        state=SimulationState.empty(),
+        sensitivity=sensitivity,
+        params=params,
+        u_stack=u_stack,
+        arms=None,
+        detected_stellar_rate_by_wavelength_hz=np.ones(1),
+        realized_floor_details=[detail],
+        **kwargs,
+    )
+
+    assert split.static_variance_fraction == pytest.approx(1.0 / 16.0, rel=0.05)
+    assert split.fast_bandwidth_hz == pytest.approx(100.0)
+    assert split.effective_bandwidth_hz == 0.0
+
+
+def test_single_arm_joint_fiber_draw_takes_no_arm_local_stream() -> None:
+    """Codex #24: sensitivity decides the arm-local stream after a joint draw
+    has replaced the local covariance, so a single arm drawn jointly uses
+    none; with fiber phase noise the stream choice changes the samples."""
+
+    from nullsim.physics.realized_null import (
+        draw_correlated_opd_realizations,
+        realized_null_depth_mc,
+    )
+
+    shared = (20.0e-9) ** 2 * np.eye(2)
+    local = (30.0e-9) ** 2 * np.eye(2)
+    total = shared + local + (5.0e-9) ** 2 * np.ones((2, 2))
+    sensitivity = {
+        "n_realizations_per_azimuth": 300,
+        "mc_seed": 3,
+        "shared_piston_opd_covariance_m2": shared,
+        "arm_local_fiber_opd_covariance_m2": local,
+        "total_piston_opd_covariance_m2_joint": total,
+        "fiber_phase_noise_rms_rad": 0.05,
+    }
+    detail = _arm_details_single(sensitivity)
+    draws = draw_correlated_opd_realizations(
+        total, n_azimuths=1, n_per_az=300, seed=3 + 7_919_003,
+    )
+    expected = realized_null_depth_mc(
+        return_dark_fields=True,
+        u_stack=_HADAMARD[:, :, None],
+        stellar_field=np.ones(2, dtype=np.complex128),
+        dark_indices=np.array([1], dtype=np.intp),
+        ao_piston_opd_rms_per_sub_m=0.0,
+        ao_piston_opd_covariance_m2=None,
+        arm_local_piston_draws_m=draws,
+        arm_local_seed=None,
+        wavelengths_m=np.array([1.25e-6]),
+        n_realizations_per_azimuth=300,
+        seed=3,
+        fiber_phase_noise_rms_rad=0.05,
+    )
+    np.testing.assert_array_equal(
+        detail["band_samples"][0], expected.samples_by_wavelength[0],
+    )
+
+
+def _arm_details_single(sensitivity: dict[str, object]) -> dict[str, Any]:
+    from nullsim.stages.characterization.spectro import (
+        _realized_spectro_floor_detail_for_stack,
+    )
+
+    return _realized_spectro_floor_detail_for_stack(
+        sensitivity=sensitivity,
+        u_stack=_HADAMARD[:, :, None],
+        base_amplitudes=np.ones(2),
+        spectro_idx=np.array([1], dtype=np.intp),
+        wavelengths_m=np.array([1.25e-6]),
+        stellar_rate_weights=np.ones(1),
+        n_dark_ports=1,
+        n_spectro_ports=1,
+    )
+
+
+def test_disk_leak_grid_without_knots_says_so(tmp_path: Path) -> None:
+    """Codex #12: with the knots off only 0 and the scene diameter remain,
+    and the payload says so rather than inviting interpolation."""
+
+    payload = _spectro_stage(tmp_path, disk_leak_vs_diameter_n=0).apply(
+        _dual_arm_disk_state(3.0)
+    ).results.components["characterization.spectro"]
+
+    np.testing.assert_array_equal(payload["disk_leak_diameters_mas"], [0.0, 3.0])
+    assert payload["disk_leak_vs_diameter_n_knots"] == 0
+
+
+def _manual_split(sensitivity: dict[str, Any], ft: dict[str, Any] | None = None) -> Any:
+    """The retuned split for the three-mode fixture of the 1/16 tests."""
+
+    from nullsim.stages.characterization.spectro import (
+        _realized_spectro_floor_detail_for_stack,
+        _retuned_servo_bw_split,
+    )
+
+    v_bright = np.ones(3) / math.sqrt(3.0)
+    p = np.array([1.0, -1.0, 0.0]) / math.sqrt(2.0)
+    q = np.array([1.0, 1.0, -2.0]) / math.sqrt(6.0)
+    r = (p + q) / math.sqrt(2.0)
+    u_stack = np.vstack([v_bright, r, np.cross(v_bright, r)]).astype(np.complex128)[
+        :, :, None
+    ]
+    kwargs: dict[str, Any] = {
+        "base_amplitudes": np.ones(3),
+        "spectro_idx": np.array([1], dtype=np.intp),
+        "wavelengths_m": np.array([1.25e-6]),
+    }
+    detail = _realized_spectro_floor_detail_for_stack(
+        sensitivity=sensitivity, u_stack=u_stack, stellar_rate_weights=np.ones(1),
+        n_dark_ports=1, n_spectro_ports=1, **kwargs,
+    )
+    state = SimulationState.empty()
+    if ft is not None:
+        state = replace(state, results=Results(components={"fringe_tracking.closed_loop": ft}))
+    return _retuned_servo_bw_split(
+        state=state,
+        sensitivity=sensitivity,
+        params=SpectroCharacterization.Params(
+            n_modes=3, n_bright_ports=1, n_dark_ports=1, n_spectro_ports=1,
+        ),
+        u_stack=u_stack,
+        arms=None,
+        detected_stellar_rate_by_wavelength_hz=np.ones(1),
+        realized_floor_details=[detail],
+        **kwargs,
+    )
+
+
+def _piston_fiber_sensitivity(**extra: Any) -> dict[str, Any]:
+    sigma_m = 5.0e-9
+    p = np.array([1.0, -1.0, 0.0]) / math.sqrt(2.0)
+    q = np.array([1.0, 1.0, -2.0]) / math.sqrt(6.0)
+    common = sigma_m**2 * np.outer(p, p)
+    return {
+        "n_realizations_per_azimuth": 40_000,
+        "mc_seed": 5,
+        "shared_piston_opd_covariance_m2": common,
+        "common_piston_opd_covariance_m2": common,
+        "arm_local_fiber_opd_covariance_m2": sigma_m**2 * np.outer(q, q),
+        "effective_systematic_bandwidth_hz": 0.0,
+        **extra,
+    }
+
+
+def test_explicit_bandwidth_override_keeps_zero_static_share() -> None:
+    """Codex #11: a positive sensitivity override is all fast, even with a
+    tracker static share that the manual calculation would turn into 1/16."""
+
+    split = _manual_split(
+        _piston_fiber_sensitivity(
+            effective_systematic_bandwidth_hz=50.0,
+            systematic_fast_bandwidth_hz=50.0,
+            systematic_static_variance_fraction=0.0,
+            effective_systematic_bandwidth_diagnostics={
+                "source": "params.effective_systematic_bandwidth_hz_override",
+            },
+        ),
+        ft={
+            "effective_common_fast_bandwidth_hz": 100.0,
+            "effective_common_opd_static_variance_fraction": 0.5,
+        },
+    )
+
+    assert (split.effective_bandwidth_hz, split.fast_bandwidth_hz) == (50.0, 50.0)
+    assert split.static_variance_fraction == 0.0
+
+
+def test_older_tracker_leakage_share_is_squared_opd_share() -> None:
+    """Codex #11: a payload with only effective_common_static_variance_fraction
+    (s_opd^2 = 0.25) describes the same tracker as s_opd = 0.5, so the
+    retuned share is still 1/16, not the 1/64 of reading 0.25 as an OPD share."""
+
+    split = _manual_split(
+        _piston_fiber_sensitivity(),
+        ft={
+            "effective_common_fast_bandwidth_hz": 100.0,
+            "effective_common_static_variance_fraction": 0.25,
+        },
+    )
+
+    assert split.static_variance_fraction == pytest.approx(1.0 / 16.0, rel=0.05)
+
+
+def test_scalar_piston_rms_static_share_uses_iid_model() -> None:
+    """Codex #11: an MC driven by a scalar per-subaperture piston RMS (no
+    covariance) with half its OPD variance static. The nulled row's leak is
+    quadratic in the piston, so the static share of its variance is
+    0.5^2 = 1/4, not the detection chip's 0.3."""
+
+    split = _manual_split(
+        {
+            "n_realizations_per_azimuth": 40_000,
+            "mc_seed": 5,
+            "ao_piston_opd_rms_per_sub_m": 5.0e-9,
+            "effective_systematic_bandwidth_hz": 50.0,
+            "systematic_fast_bandwidth_hz": 100.0,
+            "systematic_static_variance_fraction": 0.3,
+        },
+        ft={
+            "effective_common_fast_bandwidth_hz": 100.0,
+            "effective_common_opd_static_variance_fraction": 0.5,
+        },
+    )
+
+    assert split.static_variance_fraction == pytest.approx(0.25, rel=0.05)
+    assert split.fast_bandwidth_hz == pytest.approx(100.0)

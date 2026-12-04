@@ -1,10 +1,10 @@
 # Systematics-dominated companion to `hdc_ccf_smoke.toml`: the case where
 # cross-correlation actually buys something. The smoke config is photon
 # limited, and there the matched filter LOSES to the broadband band SNR
-# (ccf_snr 245.06 against band 1080.03) -- correctly, because it throws away
+# (ccf_snr 258.53 against band 1134.88) -- correctly, because it throws away
 # most of the planet's photons to isolate the lines. Here the leaked
 # starlight carries a quasi-static instability. It costs the band a factor
-# 187 and the CCF a factor 2.96, and that asymmetry is the whole point.
+# 177 and the CCF a factor 2.82, and that asymmetry is the whole point.
 #
 # The only changes from the smoke config are two knobs, set identically on
 # `characterization.spectro` and `performance.standard`:
@@ -51,15 +51,16 @@
 # characterization disk-weighting fix ("physical" equal-area quadrature) cut
 # the spectro-port stellar leak a further 4.3x (1.00e9 -> 2.32e8 counts), so
 # eps rose from 4e-3 to 9e-3 to keep the same systematic dominance. With
-# eps = 9e-3 the current run gives CCF SNR 82.86, band SNR 5.77, CCF
-# systematic-to-photon variance ratio 7.75, nominal RV margin 2.802 sigma, and
-# worst-case margin 2.594 sigma under the modeled residual leak.
+# eps = 9e-3 the current run (2026-12-03, after the exact disk constraint)
+# gives CCF SNR 91.74, band SNR 6.40 (HDC wins by 14.3x), CCF
+# systematic-to-photon variance ratio 6.94, nominal RV margin 2.991 sigma, and
+# worst-case margin 2.799 sigma under the modeled residual leak.
 #
 # That RV verdict is the key diagnostic: a 9e-3 instability on a bright leak
 # shifts every trial's score by tens of sigma (historically 43.71 at truth and
 # up to 45.00 elsewhere in the 2026-11-07 4e-3 snapshot, where 1.059 of the
 # 1.285 sigma margin survived), almost entirely in common mode, so the ordering
-# barely moves and 2.594 sigma of the 2.802 sigma margin survives today. Scoring
+# barely moves and 2.799 sigma of the 2.991 sigma margin survives today. Scoring
 # those two shifts as independently signed, which an earlier version of the
 # verdict did, reported a worst case of -110.6 and called the scan unusable; the
 # residual is one signed vector and has to be evaluated coherently. The
@@ -68,7 +69,7 @@
 #
 # Read that rejection factor as one illustrative realization. It is
 # |sum w L~| / (sum |w| L) for ONE coherent scalar eps multiplying ONE smooth
-# leak spectrum: the continuum filter keeps 3.05% of what the band SNR
+# leak spectrum: the continuum filter keeps 3.07% of what the band SNR
 # swallows whole. There is no chromatic-speckle covariance model behind it. A
 # perturbation with structure at the line scale would project onto the
 # template differently -- possibly much more strongly, possibly less -- and

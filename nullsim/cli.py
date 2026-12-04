@@ -368,14 +368,16 @@ def _try_run_cells_parallel(
 ) -> list[RunRecord] | None:
     """Run sweep cells with a spawn pool, or return None if pools are unavailable."""
 
-    # Coordinate the intra-op thread budget across the outer cell pool. Each
-    # spawned worker otherwise defaults torch / BLAS to a full-core thread pool,
-    # so N concurrent cells oversubscribe the CPU and thrash (measured: the
-    # kilo_keck_6 sweep ran far slower than its single-cell floor). Cap per
-    # worker threads to cores / n_workers and set it in the parent env so each
-    # spawn'd child inherits the cap before numpy / torch initialize their pools.
-    # setdefault so an explicit user OMP_NUM_THREADS (etc.) still wins.
-    intra_op_threads = max(1, (os.cpu_count() or 1) // max(1, n_workers))
+    # One intra-op thread per worker, set in the parent env so each spawned
+    # child inherits it before numpy / torch start their pools. The matrices
+    # here are a few tens of modes across, far too small for threaded BLAS or
+    # OpenMP kernels to pay: on kilo_keck_6 a compiled objective evaluation
+    # took 1.6 ms on one thread and 7.9 ms on seven, the helper threads
+    # spinning in OpenMP barriers. An explicit OMP_NUM_THREADS governs every
+    # pool, because torch takes its default from MKL_NUM_THREADS first, so
+    # setting OMP_NUM_THREADS alone used to leave torch on the old
+    # cores / n_workers default. Any variable the user set explicitly still wins.
+    intra_op_threads = os.environ.get("OMP_NUM_THREADS", "1")
     for _thread_var in (
         "OMP_NUM_THREADS",
         "MKL_NUM_THREADS",
@@ -383,7 +385,7 @@ def _try_run_cells_parallel(
         "VECLIB_MAXIMUM_THREADS",
         "NUMEXPR_NUM_THREADS",
     ):
-        os.environ.setdefault(_thread_var, str(intra_op_threads))
+        os.environ.setdefault(_thread_var, intra_op_threads)
 
     # KILO chip.py L1242: spawn (not fork) so each worker is a clean
     # interpreter — avoids fork-with-active-torch / matplotlib hangs on macOS.

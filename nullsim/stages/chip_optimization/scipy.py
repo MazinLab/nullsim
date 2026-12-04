@@ -51,6 +51,8 @@ from nullsim.stages.chip_optimization import (
     _delay_state_fields_from_state,
     _delay_state_metadata,
     _delay_state_uses_design_bin_trim,
+    _converged_disk_coherence_grid,
+    _objective_rows_per_state,
     _state_n_pol,
     _delay_state_transport_scales_from_state,
     _loss_meets_target,
@@ -212,7 +214,7 @@ class ChipOptimizationScipy(BaseStage):
         required = set(self.consumes)
         if (
             _uses_disk_samples(self.params_model)
-            or self.params_model.kernel_basis == "disk_eigenmodes"
+            or self.params_model.kernel_basis != "taylor"
         ):
             required.add("scene")
         return frozenset(required)
@@ -281,7 +283,7 @@ class ChipOptimizationScipy(BaseStage):
         )
         sub_diameters_m = (
             _mode_diameters_m(state, params.n_modes)
-            if _uses_disk_samples(params)
+            if _uses_disk_samples(params) or params.kernel_basis == "disk_coherence"
             else None
         )
         stellar_radius_rad = _stellar_radius_rad(state)
@@ -328,10 +330,30 @@ class ChipOptimizationScipy(BaseStage):
         from nullsim.stages._utils import sector_coupling_design_wavelength_m
 
         sector_design_wl_m = sector_coupling_design_wavelength_m(state)
+        disk_coherence_grid = (
+            _converged_disk_coherence_grid(
+                field_array[np.newaxis] if delay_state_fields is None else delay_state_fields,
+                positions_pupil,
+                wavelength_grid_um=wavelength_grid_um,
+                sub_diameters_m=sub_diameters_m,
+                stellar_radius_rad=stellar_radius_rad,
+                n_radial=params.disk_coherence_n_radial,
+                n_pa=params.disk_coherence_n_pa,
+                fixed=params.disk_coherence_fixed_grid,
+                subaperture_shape=subaperture_shape,
+                sector_bisector_angles_rad=sector_bisector_angles_rad,
+                sector_design_wavelength_m=sector_design_wl_m,
+            )
+            if params.kernel_basis == "disk_coherence"
+            and stellar_radius_rad > 0.0
+            and positions_pupil is not None
+            and sub_diameters_m is not None
+            else None
+        )
         precomputed_null_field_stack: NDArray[np.complex128] | None = None
         if (
             params.kernel_order > 0
-            or params.kernel_basis == "disk_eigenmodes"
+            or params.kernel_basis != "taylor"
             or (_uses_disk_samples(params) and stellar_radius_rad > 0.0)
             or delay_state_fields is not None
         ):
@@ -346,6 +368,7 @@ class ChipOptimizationScipy(BaseStage):
                 subaperture_shape=subaperture_shape,
                 sector_bisector_angles_rad=sector_bisector_angles_rad,
                 sector_design_wavelength_m=sector_design_wl_m,
+                disk_coherence_grid=disk_coherence_grid,
             )
             n_objective_rows = int(precomputed_null_field_stack.shape[0])
         else:
@@ -354,6 +377,9 @@ class ChipOptimizationScipy(BaseStage):
         # 2026-06-10 Issue 1).
         n_delay_states = (
             int(delay_state_fields.shape[0]) if delay_state_fields is not None else 1
+        )
+        n_objective_rows = _objective_rows_per_state(
+            params, n_objective_rows, n_delay_states
         )
         null_denominator = _reported_null_depth_denominator(
             target_field_array,
@@ -411,6 +437,25 @@ class ChipOptimizationScipy(BaseStage):
             for k in range(params.n_restarts)
         ]
 
+        def _leakage_np(x: NDArray[np.float64]) -> float:
+            """Leakage term alone: the objective without the throughput
+            reward, which can make the total negative (not a null)."""
+
+            return float(_loss_numpy(
+                x, field_array=field_array,
+                wavelength_grid_um=wavelength_grid_um,
+                params=params, null_idx=null_idx, dark_idx=dark_idx,
+                aperture_positions_pupil_m=positions_pupil,
+                sub_diameters_m=sub_diameters_m,
+                stellar_radius_rad=stellar_radius_rad,
+                delay_state_fields=delay_state_fields,
+                subaperture_shape=subaperture_shape,
+                sector_bisector_angles_rad=sector_bisector_angles_rad,
+                sector_design_wavelength_m=sector_design_wl_m,
+                wrap_phases=not bool(params.minimal_branch_init),
+                precomputed_null_field_stack=precomputed_null_field_stack,
+            ))
+
         best_convergence_history: tuple[tuple[int, float], ...] | None = None
         best_null_history: tuple[tuple[int, float], ...] | None = None
         best_params: NDArray[np.float64] | None = None
@@ -460,11 +505,11 @@ class ChipOptimizationScipy(BaseStage):
                     n_no_improve = 0
                 else:
                     n_no_improve += 1
-                # Target-null early exit uses dimensionless null depth,
-                # while the optimizer objective remains KILO's absolute
-                # leakage convention.
-                if _loss_meets_target(
-                    best_loss,
+                # Target-null early exit uses dimensionless null depth of the
+                # leakage term alone, while the optimizer objective remains
+                # KILO's absolute leakage convention plus any throughput reward.
+                if best_params is not None and _loss_meets_target(
+                    _leakage_np(best_params),
                     target_field_array,
                     params.target_null_depth,
                     n_objective_rows=n_objective_rows,
@@ -489,7 +534,7 @@ class ChipOptimizationScipy(BaseStage):
         iterations = best_iterations
 
         if not _loss_meets_target(
-            loss_final,
+            _leakage_np(optimal_params),
             target_field_array,
             params.target_null_depth,
             n_objective_rows=n_objective_rows,
@@ -555,20 +600,7 @@ class ChipOptimizationScipy(BaseStage):
         # Publish the null from the leakage term alone: with
         # throughput_penalty_alpha > 0 the objective carries the negative
         # throughput reward, which is not a null depth (Issue 23).
-        leakage_final = _loss_numpy(
-            optimal_params, field_array=field_array,
-            wavelength_grid_um=wavelength_grid_um,
-            params=params, null_idx=null_idx, dark_idx=dark_idx,
-            aperture_positions_pupil_m=positions_pupil,
-            sub_diameters_m=sub_diameters_m,
-            stellar_radius_rad=stellar_radius_rad,
-            delay_state_fields=delay_state_fields,
-            subaperture_shape=subaperture_shape,
-            sector_bisector_angles_rad=sector_bisector_angles_rad,
-            sector_design_wavelength_m=sector_design_wl_m,
-            wrap_phases=not bool(params.minimal_branch_init),
-            precomputed_null_field_stack=precomputed_null_field_stack,
-        )
+        leakage_final = _leakage_np(optimal_params)
         unwrapped_u_stack: NDArray[np.complex128] | None = None
         if params.minimal_branch_init:
             unwrapped_u_stack = _build_unitary_stack_numpy(

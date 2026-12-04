@@ -104,6 +104,9 @@ n_polarizations = 1
 
 [[pipeline.stages]]
 id = "chip_opt"
+# Restarts run in a pool of spawned processes, one thread each, and give the
+# same chip as the serial path.
+n_workers = 5
 chip_chromaticity_model = "physical_mzi"
 coupler_kappa_slope_rad_per_frac = 0.3
 # Spend reduced-M mesh degrees of freedom on science nulling, piston tracking,
@@ -118,7 +121,17 @@ coupler_kappa_slope_rad_per_frac = 0.3
 # only works in combination with it: floor alone (NAYRA lesson) sells
 # planet throughput because kernel_order=3 rows leave no DOF slack.
 # Halved from 1e-2 when the reward began summing over the two PBS arms (2026-11-07); objective unchanged.
-throughput_penalty_alpha = 5.0e-3
+#
+# 2026-12-03: the stellar objective is the disk-integrated leak at the scene
+# star's diameter (kernel_basis = "disk_coherence"), because the chip is retuned
+# for each target. That leakage term is one star, not six unit kernel rows, so
+# the throughput, tracker, and joint weights are the kernel_order = 3 values
+# divided by 4 (5e-3, 1e-2, 1e-3, 1e-3 -> the values below). A 3-seed scan at
+# J = 4 and 1 mas put the best 10 mas contrast at a divisor of 2 to 4, and one
+# setting serves stars of 0.25 to 2 mas. A 4 mas star needs these four weights
+# multiplied by 8 (a divisor of 0.5), or the null widens over a 10 mas planet.
+kernel_basis = "disk_coherence"
+throughput_penalty_alpha = 1.25e-3
 # tp+floor is the paper baseline (kilo_keck_6_tp_full_b/20260612-100900):
 # det SNR >= the publication chip at every J (J=4 tie at 40.2, +34%/+11%/
 # +35% at J=6/8/10) while the fringe-tracking diagnostics central to the
@@ -140,12 +153,12 @@ joint_observability_min_singular_per_scaled_mode = 1.0e-2
 joint_observability_port_set = "bright_dark"
 joint_observability_n_spectral_channels = 1
 joint_observability_amplitude_scale = 0.0214
-joint_observability_crlb_weight = 1.0e-3
+joint_observability_crlb_weight = 2.5e-4
 joint_observability_crlb_target_per_scaled_mode = 100.0
 joint_observability_science_null_guard_weight = 0.0
-tracker_observability_weight = 1.0e-2
+tracker_observability_weight = 2.5e-3
 tracker_observability_n_spectral_channels = 1
-tracker_observability_crlb_weight = 1.0e-3
+tracker_observability_crlb_weight = 2.5e-4
 tracker_observability_crlb_target_nm = 100.0
 tracker_observability_rank_priority = true
 # The N=6 quadrature mesh ablation showed disk objective rows suppress
@@ -195,15 +208,21 @@ coupler_kappa_slope_rad_per_frac = 0.3
 # characterization grid; targeting the off-grid 1.25 um midpoint penalizes a
 # fixed-OPD mesh at every evaluated slice.
 wl_design_um = 1.25375
-null_floor = 1.0e-6
+# Static disk leak allowed on the spectrograph port. Raised 1e-6 -> 1e-5
+# (2026-12-03): the realized leak on that port is already 1.1e-5 at J = 4 and
+# 2.9e-5 at J = 6, so holding the static part at 1e-6 halved the throughput
+# (0.11 -> 0.22) for almost no reduction in total leak. Characterization SNR
+# +61% at J = 4 and +82% at J = 6 (MKID-native spectrograph). Assumes the
+# static leak is as stable as the model treats it.
+null_floor = 1.0e-5
 n_restarts = 3
 max_iter = 5000
-# Compile the eager torch objective (compile_objective). Restart parallelism
-# (n_workers > 1) is GIL bound for this optimizer and crashes under
-# torch.compile (dynamo MetricsContext is not thread safe), so keep restarts
-# serial; the compiled objective is the per-step win, not threads.
+# Compile the eager torch objective (compile_objective). The independent
+# starts run in a pool of spawned processes, one thread each (n_workers), and
+# give the same result as the serial path. Five cells times five starts is 25
+# processes on a 36 core machine.
 compile_objective = true
-n_workers = 1
+n_workers = 5
 seed = 42
 throughput_weight = 2.0
 bright_weight = 0.05
@@ -249,16 +268,17 @@ id = "characterization_curve"
 chip_chromaticity_model = "physical_mzi"
 coupler_kappa_slope_rad_per_frac = 0.3
 wl_design_um = 1.25375
-null_floor = 1.0e-6
+# Same static disk leak allowance as the characterization stage above.
+null_floor = 1.0e-5
 n_anchors = 12
 separation_min_mas = 0.5944725589892117
 separation_max_mas = 300.0
 position_angle_deg = 0.0
 n_restarts = 3
 max_iter = 2000
-# See characterization above: compile the objective, keep restarts serial.
+# See characterization above: compile the objective, starts in a process pool.
 compile_objective = true
-n_workers = 1
+n_workers = 5
 # Span the plotted detection-space range. The outer anchors may not beat
 # detection mode by 5x, but they should still be shown rather than suppressed.
 seed = 2060

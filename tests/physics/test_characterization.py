@@ -99,8 +99,8 @@ def test_spectro_disk_leak_from_stack_uses_deployed_wavelength_slices() -> None:
         wavelengths_m=wavelengths,
         sub_diameters_m=diameters,
         stellar_radius_mas=0.5,
-        n_radial=4,
-        n_pa=5,
+        n_radial=21,
+        n_pa=6,
     )
 
     expected = [
@@ -112,8 +112,8 @@ def test_spectro_disk_leak_from_stack_uses_deployed_wavelength_slices() -> None:
             wavelength_m=float(wavelength),
             sub_diameters_m=diameters,
             stellar_radius_mas=0.5,
-            n_radial=4,
-            n_pa=5,
+            n_radial=21,
+            n_pa=6,
         )
         for index, wavelength in enumerate(wavelengths)
     ]
@@ -661,59 +661,374 @@ def test_mode_piston_covariance_expands_groups_like_realized_null_mc() -> None:
     )
 
 
-def test_disk_sample_stellar_stack_physical_weighting_matches_uniform_disk_integral() -> None:
-    """Physical Gauss-Legendre equal-area quadrature matches the exact uniform-disk
-    leakage without L2-equalization bias on odd sin(k*b*theta) rows."""
+def test_physical_disk_constraint_equals_disk_integral_for_quadrupole_null() -> None:
+    """A 4-mode square with the Hadamard row (1, -1, -1, 1)/2 nulls the on-axis
+    star and both tilts; its leak is the x*y quadrupole, which vanishes on
+    every sample at 0, 90, 180, and 270 deg. The old 4-azimuth sampling saw
+    zero leak while the true disk leak is above a 1e-6 floor. The physical
+    constraint must equal the disk integral instead of sampling it."""
+
+    half_side_m = 8.0
+    positions = half_side_m * np.array(
+        [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]], dtype=np.float64
+    )
+    base_amp = np.ones(4, dtype=np.float64)
+    diameters = np.full(4, 3.14, dtype=np.float64)
+    wl = 1.25e-6
+    radius_mas = 0.5
+    row = np.array([1.0, -1.0, -1.0, 1.0], dtype=np.complex128) / 2.0
+    unitary = np.eye(4, dtype=np.complex128)
+    unitary[3] = row
+    common = dict(
+        positions_m=positions,
+        base_amplitudes=base_amp,
+        wavelength_m=wl,
+        sub_diameters_m=diameters,
+        stellar_radius_rad=radius_mas / 206265e3,
+    )
+
+    def stacked_leak(stack: np.ndarray, reference_power: float) -> float:
+        return float(np.sum(np.abs(stack @ row) ** 2) / reference_power)
+
+    old = disk_sample_stellar_stack(
+        n_rings=3, n_azimuths=4, disk_weighting="equalized", **common
+    )
+    physical = disk_sample_stellar_stack(
+        n_rings=3, n_azimuths=4, disk_weighting="physical", **common
+    )
+    leak_args = dict(
+        unitary=unitary,
+        positions_m=positions,
+        base_amplitudes=base_amp,
+        wavelength_m=wl,
+        sub_diameters_m=diameters,
+        spectro_port_indices=np.array([3], dtype=np.intp),
+        stellar_radius_mas=radius_mas,
+    )
+    dense = spectro_disk_leak(n_radial=401, n_pa=128, **leak_args)
+
+    assert stacked_leak(old, float(np.sum(np.abs(old) ** 2))) < 1.0e-20
+    assert dense > 1.0e-6
+    # The constraint is the stage's reported leak by construction ...
+    physical_leak = stacked_leak(physical, float(np.sum(base_amp**2)))
+    assert physical_leak == pytest.approx(spectro_disk_leak(**leak_args), abs=1.0e-13)
+    # ... which converges to the dense disk integral.
+    assert physical_leak == pytest.approx(dense, rel=2.0e-2)
+    # At most one row per mode, and the sample counts play no part.
+    assert physical.shape[0] <= 4
+    np.testing.assert_array_equal(
+        physical,
+        disk_sample_stellar_stack(
+            n_rings=1, n_azimuths=9, disk_weighting="physical", **common
+        ),
+    )
+    row_power = np.sum(np.abs(physical) ** 2, axis=1)
+    assert np.all(np.diff(row_power) <= 0.0)
+    # Exact on its grid, but four angles alias the quadrupole away: the grid
+    # reports no leak, and the coherence builder warns.
+    with pytest.warns(UserWarning, match="4 position angles"):
+        aliased = spectro_disk_leak(n_pa=4, **leak_args)
+    assert aliased < 1.0e-20
+
+
+def test_disk_pa_aliasing_bound_tracks_the_bessel_tail() -> None:
+    """Default 16 angles are safe for a 1 mas star on the 85 m Keck-Keck
+    baseline at J and unsafe for a 20 mas giant, where x = 2 pi B r / lambda
+    exceeds the harmonic count."""
+
+    from nullsim.physics.characterization import disk_pa_aliasing_bound
+
+    common = dict(max_baseline_m=92.0, wavelength_m=1.175e-6, n_modes=12)
+    rad_per_mas = 1.0 / 206265e3
+    assert disk_pa_aliasing_bound(n_pa=16, stellar_radius_rad=0.5 * rad_per_mas, **common) < 1.0e-10
+    assert disk_pa_aliasing_bound(n_pa=16, stellar_radius_rad=10.0 * rad_per_mas, **common) > 1.0
+    assert disk_pa_aliasing_bound(n_pa=128, stellar_radius_rad=10.0 * rad_per_mas, **common) < 1.0e-10
+    assert disk_pa_aliasing_bound(
+        n_pa=16, stellar_radius_rad=10.0 * rad_per_mas, max_baseline_m=np.inf,
+        wavelength_m=1.175e-6, n_modes=12,
+    ) == np.inf
+
+
+def test_disk_quadrature_check_sees_sector_harmonics_and_radial_undersampling() -> None:
+    """Six co-located Keck sectors have no baseline, so the fringe-only bound
+    is zero, yet their coupling amplitudes vary with position angle: the
+    convergence check asks for more angles. A two-node radial trapezoid puts
+    all the weight on the disk edge (a quadratic leak reads its edge value,
+    twice the disk mean), and the check flags the radial axis."""
 
     from nullsim.physics.characterization import (
-        disk_sample_stellar_stack,
-        spectro_disk_leak,
+        disk_pa_aliasing_bound,
+        disk_quadrature_for_tolerance,
+    )
+    from nullsim.physics.pupil_geometry import keck_sector_smf_geometry
+
+    bisectors = np.asarray(keck_sector_smf_geometry().bisector_angles_rad, dtype=np.float64)
+    radius_mas = 10.0
+    assert disk_pa_aliasing_bound(
+        n_pa=2, max_baseline_m=0.0, stellar_radius_rad=radius_mas / 206265e3,
+        wavelength_m=1.175e-6, n_modes=6,
+    ) == 0.0
+    _, n_pa = disk_quadrature_for_tolerance(
+        positions_m=np.zeros((6, 2)),
+        base_amplitudes=np.ones(6),
+        wavelength_m=1.175e-6,
+        sub_diameters_m=np.full(6, 4.0),
+        stellar_radius_mas=radius_mas,
+        n_pa=2,
+        subaperture_shape="sector",
+        sector_bisector_angles_rad=bisectors,
+    )
+    assert n_pa >= 8
+    # The last allowed refinement is evaluated before giving up.
+    sector_args = dict(
+        positions_m=np.zeros((6, 2)),
+        base_amplitudes=np.ones(6),
+        wavelength_m=1.175e-6,
+        sub_diameters_m=np.full(6, 4.0),
+        stellar_radius_mas=radius_mas,
+        n_pa=2,
+        subaperture_shape="sector",
+        sector_bisector_angles_rad=bisectors,
+    )
+    assert disk_quadrature_for_tolerance(max_refinements=2, **sector_args) == (21, 8)
+    with pytest.raises(ValueError, match="did not converge"):
+        disk_quadrature_for_tolerance(max_refinements=1, **sector_args)
+
+    positions = np.array([[0.0, 0.0], [20.0, 0.0]])
+    with pytest.warns(UserWarning, match="radial"):
+        spectro_disk_leak(
+            unitary=np.array([[1.0, 1.0], [1.0, -1.0]], dtype=np.complex128) / np.sqrt(2.0),
+            positions_m=positions,
+            base_amplitudes=np.ones(2),
+            spectro_port_indices=[1],
+            wavelength_m=1.25e-6,
+            sub_diameters_m=np.full(2, 3.14),
+            stellar_radius_mas=0.5,
+            n_radial=2,
+        )
+
+
+def test_disk_quadrature_warning_catches_a_falsely_passing_refinement() -> None:
+    """A 38 mas disk on a 90 m Hadamard pair at 1.2 um: 16 and 32 angles are
+    both aliased and differ by under the 5% step tolerance, so the
+    refinement check alone passes while 16 angles are 10% low. The fringe
+    bound catches it, and the disk integral warns."""
+
+    from nullsim.physics.characterization import (
+        _disk_cache_key,
+        _disk_leak_coherence_matrix_cached,
+        disk_quadrature_excess,
     )
 
-    positions = np.array([[-40.0, 0.0], [40.0, 0.0]], dtype=np.float64)
-    base_amp = np.array([1.0, 1.0], dtype=np.float64)
-    wl = 1.25e-6
-    r_star = 0.5 * (np.pi / (180.0 * 3600.0 * 1000.0))  # 0.5 mas radius (1 mas diam)
-    u = np.array([[1.0, 1.0], [1.0, -1.0]], dtype=np.complex128) / np.sqrt(2.0)
+    positions = np.array([[-45.0, 0.0], [45.0, 0.0]])
+    common = dict(
+        unitary=np.array([[1.0, 1.0], [1.0, -1.0]], dtype=np.complex128) / np.sqrt(2.0),
+        positions_m=positions,
+        base_amplitudes=np.ones(2),
+        spectro_port_indices=[1],
+        wavelength_m=1.2e-6,
+        sub_diameters_m=np.ones(2),
+        stellar_radius_mas=19.0,
+    )
+    key = _disk_cache_key(
+        positions=positions, base=np.ones(2), diameters=np.ones(2),
+        wavelength_m=1.2e-6, stellar_radius_mas=19.0, subaperture_shape="circle",
+        sector_bisectors=None, sector_design_wavelength_m=None,
+    )
+    assert disk_quadrature_excess(
+        _disk_leak_coherence_matrix_cached(*key(21, 16)),
+        _disk_leak_coherence_matrix_cached(*key(21, 32)),
+    ) < 1.0
+    with pytest.warns(UserWarning, match="fringe aliasing bound"):
+        coarse = spectro_disk_leak(n_pa=16, **common)
+    converged = spectro_disk_leak(n_pa=256, **common)
+    assert coarse == pytest.approx(0.4505, abs=1.0e-3)
+    assert converged == pytest.approx(0.4989, abs=1.0e-3)
 
-    stack_phys = disk_sample_stellar_stack(
+
+def test_disk_factor_keeps_the_nullspace_of_coherent_copies() -> None:
+    """Two inputs each split 1:2 into coherent copies (as KILO's mode
+    splitter does) span two modes, not four: roundoff eigenvalues must not
+    become field rows, and the factor still reproduces the disk integral."""
+
+    positions = np.repeat(
+        np.array([[5.029208843735732, -5.2841945316520755], [25.61690601773128, 4.196004686121588]]),
+        2,
+        axis=0,
+    )
+    base_amp = np.repeat([0.9989690488521926, 0.7825096613486084], 2)
+    radius_mas = 2.4771566697607628
+    common = dict(
         positions_m=positions,
         base_amplitudes=base_amp,
-        wavelength_m=wl,
-        sub_diameters_m=np.array([3.14, 3.14], dtype=np.float64),
-        stellar_radius_rad=r_star,
-        n_rings=3,
-        n_azimuths=8,
+        wavelength_m=1.25e-6,
+        sub_diameters_m=np.full(4, 3.14),
+    )
+    # Without the eigenvalue tolerance this disk factors into three rows, the
+    # third a 2e-8 field built from roundoff.
+    stack = disk_sample_stellar_stack(
+        stellar_radius_rad=radius_mas / 206265e3, disk_weighting="physical", **common
+    )
+    assert stack.shape[0] == 2
+    rng = np.random.default_rng(3)
+    rows = rng.normal(size=(5, 4)) + 1j * rng.normal(size=(5, 4))
+    rows /= np.linalg.norm(rows, axis=1, keepdims=True)
+    for row in rows:
+        unitary = np.eye(4, dtype=np.complex128)
+        unitary[0] = row
+        exact = spectro_disk_leak(
+            unitary=unitary, spectro_port_indices=[0], stellar_radius_mas=radius_mas, **common
+        )
+        stacked = float(np.sum(np.abs(stack @ row) ** 2) / np.sum(base_amp**2))
+        assert stacked == pytest.approx(exact, abs=1.0e-13)
+    # The copy-difference direction is dark for the whole disk.
+    copy_difference = np.array([1.0, -1.0, 0.0, 0.0]) / np.sqrt(2.0)
+    assert np.max(np.abs(stack @ copy_difference)) < 1.0e-14
+
+
+def test_scipy_warm_start_enters_as_its_deployed_chip() -> None:
+    """A phase 0.1 DAC step below 2 pi deploys at code 0. Wrapping and
+    clipping it into the branch bounds put it on the top code instead, a
+    different chip off design; the start must be the deployed chip."""
+
+    from nullsim.physics.characterization import _deployed_start, _phase_branch_bounds
+
+    step = 2.0 * np.pi / 2**16
+    warm = np.array([0.7, 2.0 * np.pi - 0.1 * step, 1.0, 2.0])
+    upper = _phase_branch_bounds(4, 16)[0][1]
+    start = _deployed_start(warm, 16, upper)
+    assert start[1] == 0.0 and np.all(start <= upper)
+    wavelengths = np.array([1.175e-6, 1.25e-6, 1.325e-6])
+    stack_args = dict(n_modes=2, wavelengths_m=wavelengths, wl_design_m=1.25e-6)
+    np.testing.assert_allclose(
+        build_unitary_stack_from_params(params=start, **stack_args),
+        build_unitary_stack_from_params(params=warm, dac_bits=16, **stack_args),
+        atol=1.0e-14,
+    )
+
+
+def test_physical_disk_stack_of_a_dark_field_is_one_zero_row() -> None:
+    stack = disk_sample_stellar_stack(
+        positions_m=np.array([[0.0, 0.0], [10.0, 0.0]]),
+        base_amplitudes=np.zeros(2),
+        wavelength_m=1.25e-6,
+        sub_diameters_m=np.full(2, 3.14),
+        stellar_radius_rad=1.0 / 206265e3,
         disk_weighting="physical",
     )
-    # Physical stack: sum_k |u @ row_k|^2 / sum_k |row_k|^2 == exact disk leak.
-    leak_from_stack = float(
-        np.sum(np.abs(stack_phys @ u[1]) ** 2) / np.sum(np.abs(stack_phys) ** 2)
+    np.testing.assert_array_equal(stack, np.zeros((1, 2)))
+
+
+def test_tracker_regularization_requires_an_explicit_field_for_a_disk_stack() -> None:
+    """No row of a stellar stack is reliably the on-axis star (a factored disk
+    holds coherence eigenmodes, even when it has one row), so the tracker
+    field must be explicit."""
+
+    one_row_disk = np.array([[1.0, 0.9j]], dtype=np.complex128)
+    with pytest.raises(ValueError, match="tracker_field is required"):
+        optimize_characterization(
+            stellar_field=one_row_disk,
+            planet_field=np.array([1.0, -1.0], dtype=np.complex128),
+            n_modes=2,
+            dark_port_indices=[],
+            spectro_port_indices=[1],
+            tracker_piston_basis=differential_piston_basis(2),
+            tracker_wavelength_m=1.25e-6,
+            tracker_observability_weight=1.0e-3,
+            backend="scipy",
+        )
+
+
+def test_scipy_dac_deployment_stays_on_the_optimized_phase_branch() -> None:
+    """From this start the unbounded scipy search reached a 4e-15 broadband
+    null on a branch outside [0, 2*pi); the 16-bit DAC wrap then deployed a
+    chip leaking 1.8e-2 at the band edges. The search is now bounded to the
+    deployed branch, so the deployed chip keeps the optimized null."""
+
+    wl_design = 1.25e-6
+    wavelengths = np.linspace(1.175e-6, 1.325e-6, 5)
+    star = np.array([1.0, 1.0], dtype=np.complex128) / np.sqrt(2.0)
+    planet = np.array([1.0, -1.0], dtype=np.complex128) / np.sqrt(2.0)
+    start = np.array([2.48975089632114, 0.03659701040273597, 1.6493029223637636, 2.6464073691117638])
+    result = optimize_characterization(
+        stellar_field=star,
+        planet_field=planet,
+        n_modes=2,
+        dark_port_indices=[],
+        spectro_port_indices=[1],
+        bright_port_indices=[0],
+        null_floor=1.0e-6,
+        n_restarts=0,
+        initial_params=(start,),
+        max_iter=500,
+        wl_design_m=wl_design,
+        wavelengths_m=wavelengths,
+        stellar_fields_per_wl=[star] * wavelengths.size,
+        planet_fields_per_wl=[planet] * wavelengths.size,
+        dac_bits=16,
+        backend="scipy",
     )
-    leak_exact = spectro_disk_leak(
-        unitary=u,
-        positions_m=positions,
-        base_amplitudes=base_amp,
-        wavelength_m=wl,
-        sub_diameters_m=np.array([3.14, 3.14], dtype=np.float64),
-        spectro_port_indices=np.array([1], dtype=np.intp),
-        stellar_radius_mas=0.5,
-        n_radial=201,
-        n_pa=64,
+    deployed = build_unitary_stack_from_params(
+        params=result.params,
+        n_modes=2,
+        wavelengths_m=wavelengths,
+        wl_design_m=wl_design,
     )
-    assert leak_from_stack == pytest.approx(leak_exact, rel=1.0e-4)
+    leak = np.mean(np.abs(np.einsum("m,mk->k", star, deployed[1])) ** 2)
+    assert np.all((result.params >= 0.0) & (result.params < 2.0 * np.pi))
+    assert result.optimization_success
+    assert leak < 1.0e-10
 
 
-def test_quantize_phases_preserves_unwrapped_branch() -> None:
-    """DAC quantization must round without modulo-2pi wrapping so physical
-    broadband MZI branches are preserved."""
+def test_preserve_bright_rows_scores_the_decomposed_deployment() -> None:
+    """The bright-row-preserving search rotates null rows of a broadband stack,
+    then deploys a re-decomposed chip on the [0, 2*pi) branch. Given the
+    starting chip with phi[0] one branch up, the search used the unwrapped
+    stack as its model and picked a rotation whose deployment leaked 7.7e-4
+    against a 1e-6 floor. Candidates are now scored as deployed chips."""
 
-    from nullsim.physics.characterization import _quantize_phases
-
-    raw = np.array([-0.4, 2.5 * np.pi, -3.1 * np.pi], dtype=np.float64)
-    quant = _quantize_phases(raw, dac_bits=16)
-    step = 2.0 * np.pi / (2**16)
-    np.testing.assert_allclose(quant, raw, atol=step)
+    wl_design = 1.25e-6
+    wavelengths = np.array([1.175e-6, 1.25e-6, 1.325e-6])
+    chip = np.array([
+        1.1101719393600387, 0.3820347126947157, 0.3493207049725274,
+        1.7055807331938575, 2.385418674151472, 0.40347120902876343,
+        4.267423429187547, 5.46692729377006, 1.428284417340751,
+    ])
+    stack = build_unitary_stack_from_params(
+        params=chip, n_modes=3, wavelengths_m=wavelengths, wl_design_m=wl_design
+    )
+    # Stars dark in both null ports of the deployed chip at every wavelength.
+    stars = [np.conj(stack[0, :, k]) for k in range(wavelengths.size)]
+    planet = np.array([1.0, np.exp(1.0j), np.exp(2.5j)]) / np.sqrt(3.0)
+    start = chip.copy()
+    start[3] += 2.0 * np.pi
+    result = optimize_characterization(
+        stellar_field=stars[1],
+        planet_field=planet,
+        n_modes=3,
+        dark_port_indices=[1],
+        spectro_port_indices=[2],
+        bright_port_indices=[0],
+        null_floor=1.0e-6,
+        n_restarts=2,
+        seed=0,
+        initial_params=(start,),
+        max_iter=300,
+        wl_design_m=wl_design,
+        wavelengths_m=wavelengths,
+        stellar_fields_per_wl=stars,
+        planet_fields_per_wl=[planet] * wavelengths.size,
+        dac_bits=16,
+        backend="scipy",
+        preserve_bright_rows=True,
+    )
+    deployed = build_unitary_stack_from_params(
+        params=result.params, n_modes=3, wavelengths_m=wavelengths, wl_design_m=wl_design
+    )
+    leak = np.mean([abs(deployed[2, :, k] @ stars[k]) ** 2 for k in range(wavelengths.size)])
+    assert result.optimization_success
+    assert leak < 1.0e-6
+    assert result.constraint_margin == pytest.approx(1.0e-6 - leak, abs=1.0e-15)
 
 
 def test_tracker_observability_pads_rank_deficient_compact_svd() -> None:
@@ -773,7 +1088,7 @@ def test_disk_sample_stellar_stack_physical_rejects_higher_kernel_order() -> Non
         kernel_order=1,
         disk_weighting="physical",
     )
-    assert order1.shape[0] == 8
+    assert order1.shape[0] <= 3
     with pytest.raises(ValueError, match="disk_weighting='physical'"):
         disk_sample_stellar_stack(
             positions_m=positions,

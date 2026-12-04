@@ -107,8 +107,8 @@ def test_base_objective_reported_null_is_flux_scale_invariant(
     # reported nulls differ by ~1e-3; tolerate that convergence noise while still
     # catching a genuine flux dependence (the companion tracker test differs by
     # far more than 1%).
-    assert payload_1x["optimization_reported_null_depth_final"] == pytest.approx(
-        payload_10x["optimization_reported_null_depth_final"], rel=1e-2, abs=1e-9
+    assert payload_1x["optimization_objective_null_depth_final"] == pytest.approx(
+        payload_10x["optimization_objective_null_depth_final"], rel=1e-2, abs=1e-9
     )
 
 

@@ -7,6 +7,7 @@ planet light is routed to those same ports for high-resolution follow-up.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -15,6 +16,7 @@ from typing import Literal
 import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import minimize
+from scipy.special import jv
 
 from nullsim.physics.clements import (
     ClementsDecomposition,
@@ -39,6 +41,10 @@ __all__ = [
     "CharacterizationResult",
     "build_unitary_from_params",
     "build_unitary_stack_from_params",
+    "disk_coherence_rows",
+    "disk_pa_aliasing_bound",
+    "disk_quadrature_for_tolerance",
+    "disk_quadrature_excess",
     "disk_sample_stellar_stack",
     "mode_piston_opd_covariance_m2",
     "optimize_characterization",
@@ -48,6 +54,21 @@ __all__ = [
 ]
 
 _TWO_PI = 2.0 * np.pi
+_MAS_PER_RAD = 206265e3
+# Largest PA-aliasing error tolerated in a disk leak fraction: two decades
+# below the tightest null floor in the shipped configs (1e-8).
+_DISK_PA_ALIAS_TOL = 1.0e-10
+# Largest relative change in any port's disk leak that one refinement of the
+# disk quadrature may make before the grid counts as unconverged. The radial
+# trapezoid converges as n_radial**-2: at the stage default of 21 nodes one
+# refinement moves the worst-case port by about 1.5% (KILO, 1 to 5 mas).
+_DISK_QUAD_REL_TOL = 5.0e-2
+# Disk coherence eigenmodes at or below this power fraction are dropped from
+# the optimizer rows. It sits above the roundoff in C (about n_modes * eps,
+# ~1e-14), so exact optical nullspaces such as coherent mode-splitter copies
+# stay exact, and it shifts any port's leak by at most this much, five
+# decades below the tightest shipped null floor (1e-8).
+_DISK_EIGEN_TOL = 1.0e-13
 
 
 @dataclass(frozen=True)
@@ -74,6 +95,11 @@ class CharacterizationResult:
     # is the deployed-design metric recomputed at the design wavelength;
     # the two differ in broadband mode (review 2026-06-10 Issue 22).
     optimizer_objective_value: float | None = None
+    # Everything optimization_success checks except the null margin, which a
+    # caller may re-judge for another stellar diameter: a finite deployed
+    # candidate, and the tracker constraint met when configured. Last, so
+    # positional construction of the fields above is unchanged.
+    candidate_valid: bool = True
 
 
 def build_unitary_from_params(
@@ -195,21 +221,36 @@ def disk_sample_stellar_stack(
     subaperture_shape: Literal["circle", "sector"] = "circle",
     sector_bisector_angles_rad: NDArray[np.float64] | Sequence[float] | None = None,
     sector_design_wavelength_m: float | None = None,
+    n_radial: int = 21,
+    n_pa: int = 16,
 ) -> NDArray[np.complex128]:
-    """Return stellar field rows sampling the resolved host disk.
+    """Return stellar field rows representing the resolved host disk.
 
-    When ``disk_weighting == "physical"`` (recommended for physical
-    stellar-disk null constraints), samples a uniform disk with area-weighted
-    Gauss-Legendre radial nodes in ``u = (r / R_*)^2 in [0, 1]`` and uniform
-    azimuths, preserving physical row powers so the stacked leakage fraction
-    matches ``spectro_disk_leak`` directly without inflating odd (sine) rows.
+    When ``disk_weighting == "physical"``, the rows are an exact factor of the
+    uniform-disk coherence matrix ``C`` that ``spectro_disk_leak`` integrates
+    on its ``n_radial x n_pa`` grid: ``sum_k |u . row_k|^2 / sum(base^2) ==
+    u C u^H`` for every output row ``u``. Divided by ``sum(base^2)`` (the
+    optimizers' ``stellar_reference_power``), the stacked leak therefore equals
+    ``spectro_disk_leak`` on the same grid by construction. That makes the
+    constraint exactly as good as the grid, no better: an ``n_pa``-angle
+    trapezoid aliases every position-angle harmonic of the leak at or above
+    ``n_pa`` (four angles see no leak at all from an x*y quadrupole null), and
+    a chip can null such a grid while leaking between its angles.
+    ``_disk_coherence_matrix`` warns when ``n_pa`` is too small for the
+    baselines and disk at hand (``disk_pa_aliasing_bound``). Rows are ordered
+    by decreasing power; none of them is the on-axis field, so optimizer
+    callers must pass ``tracker_field`` explicitly. At most ``n_modes`` rows.
+    The sample counts ``n_rings`` and ``n_azimuths`` play no part beyond the
+    switch: either one equal to zero (or ``stellar_radius_rad <= 0``) disables
+    the finite disk and returns only the on-axis row, as in the equalized
+    mode, and an all-zero ``base_amplitudes`` returns that (zero) row too.
     Physical weighting cannot be combined with ``kernel_order >= 2`` because
-    normalized Taylor derivative rows are not physical stellar flux; use
-    ``disk_weighting == "equalized"`` for Taylor derivative constraints.
+    normalized Taylor derivative rows are not physical stellar flux.
 
-    When ``disk_weighting == "equalized"`` (legacy proxy), row 0 is the
-    on-axis field and disk rows split real and imaginary parts L2-equalized to
-    the on-axis norm.
+    When ``disk_weighting == "equalized"`` (legacy proxy, the 80e529a
+    behavior), row 0 is the on-axis field and ``n_rings x n_azimuths`` disk
+    samples split real and imaginary parts L2-equalized to the on-axis norm;
+    ``n_radial`` and ``n_pa`` are unused.
     """
 
     positions = np.asarray(positions_m, dtype=np.float64)
@@ -234,51 +275,27 @@ def disk_sample_stellar_stack(
                 "disk_weighting='physical' cannot be combined with kernel_order >= 2; "
                 "use disk_weighting='equalized' for Taylor derivative constraints."
             )
-        if stellar_radius_rad <= 0.0 or n_rings <= 0 or n_azimuths <= 0:
+        total_power = float(np.sum(base * base))
+        if (
+            stellar_radius_rad <= 0.0
+            or n_rings <= 0
+            or n_azimuths <= 0
+            or total_power <= 0.0
+        ):
             return np.stack([on_axis], axis=0)
-        # Gauss-Legendre quadrature on u = (r / R_*)^2 in [0, 1]: exact equal-area
-        # integration of uniform disk coherence C_disk without L2 bias.
-        gl_x, gl_w = np.polynomial.legendre.leggauss(int(n_rings))
-        u_nodes = 0.5 * (gl_x + 1.0)
-        u_weights = 0.5 * gl_w  # sums to 1.0
-        rows_phys: list[NDArray[np.complex128]] = []
-        for u_val, w_r in zip(u_nodes, u_weights, strict=True):
-            radius = float(stellar_radius_rad) * float(np.sqrt(max(float(u_val), 0.0)))
-            scale = float(np.sqrt(max(float(w_r), 0.0) / int(n_azimuths)))
-            circ_amplitudes = (
-                base
-                * np.asarray(
-                    angular_coupling_amplitude(radius, diameters, wavelength_m),
-                    dtype=np.float64,
-                )
-                if subaperture_shape != "sector"
-                else None
-            )
-            for azimuth_index in range(int(n_azimuths)):
-                angle = _TWO_PI * azimuth_index / int(n_azimuths)
-                if subaperture_shape == "sector" and sector_bisectors is not None:
-                    amplitudes: NDArray[np.complex128] | NDArray[np.float64] = (
-                        base
-                        * np.asarray(
-                            keck_sector_angular_coupling_amplitude(
-                                radius,
-                                wavelength_m,
-                                position_angle_rad=angle,
-                                bisector_angle_rad=sector_bisectors,
-                                return_complex=True,
-                                design_wavelength_m=sector_design_wavelength_m,
-                            ),
-                            dtype=np.complex128,
-                        )
-                    )
-                else:
-                    amplitudes = circ_amplitudes
-                alpha = radius * np.sin(angle)
-                beta = radius * np.cos(angle)
-                opd_m = positions[:, 0] * alpha + positions[:, 1] * beta
-                phase = _TWO_PI * opd_m / wavelength_m
-                rows_phys.append((scale * amplitudes * np.exp(1j * phase)).astype(np.complex128))
-        return np.stack(rows_phys, axis=0)
+        coherence = _disk_coherence_matrix(
+            positions=positions,
+            base=base,
+            diameters=diameters,
+            wavelength_m=wavelength_m,
+            stellar_radius_mas=float(stellar_radius_rad) * _MAS_PER_RAD,
+            n_radial=n_radial,
+            n_pa=n_pa,
+            subaperture_shape=subaperture_shape,
+            sector_bisectors=sector_bisectors,
+            sector_design_wavelength_m=sector_design_wavelength_m,
+        )
+        return disk_coherence_rows(coherence, total_power=total_power)
 
     if disk_weighting != "equalized":
         raise ValueError(
@@ -336,7 +353,10 @@ def disk_sample_stellar_stack(
     return np.stack(rows, axis=0)
 
 
-@lru_cache(maxsize=256)
+# One cell's characterization stages evaluate about 520 (diameter, wavelength)
+# matrices each, plus refinements; 4096 entries of 24 x 24 complex128 (9 kB)
+# hold them all in about 40 MB, so the spectro and curve stages share them.
+@lru_cache(maxsize=4096)
 def _disk_leak_coherence_matrix_cached(
     positions_bytes: bytes,
     positions_shape: tuple[int, int],
@@ -359,66 +379,52 @@ def _disk_leak_coherence_matrix_cached(
     positions = np.frombuffer(positions_bytes, dtype=np.float64).reshape(positions_shape)
     base = np.frombuffer(base_bytes, dtype=np.float64)
     diameters = np.frombuffer(diameters_bytes, dtype=np.float64)
-    n_modes = int(base.size)
     total_power = float(np.sum(base * base))
-    sector_bisectors = (
-        np.frombuffer(bisectors_bytes, dtype=np.float64)
-        if bisectors_bytes is not None
-        else None
-    )
 
-    radius_grid_mas = np.linspace(0.0, stellar_radius_mas, n_radial)
-    dr = stellar_radius_mas / (n_radial - 1)
-    trap_w = np.full(n_radial, dr, dtype=np.float64)
+    radius_rad = np.linspace(0.0, stellar_radius_mas, n_radial) / _MAS_PER_RAD
+    trap_w = np.full(n_radial, 1.0 / (n_radial - 1), dtype=np.float64)
     trap_w[0] *= 0.5
     trap_w[-1] *= 0.5
-    radial_weights = (2.0 / (stellar_radius_mas**2)) * radius_grid_mas * trap_w
-
+    # Uniform disk: area weight 2 r dr / R^2 on the radial trapezoid.
+    radial_weights = 2.0 * np.linspace(0.0, 1.0, n_radial) * trap_w
     pa_grid = np.linspace(0.0, _TWO_PI, n_pa, endpoint=False)
-    sin_pa = np.sin(pa_grid)
-    cos_pa = np.cos(pa_grid)
-    coherence = np.zeros((n_modes, n_modes), dtype=np.complex128)
-    fields = np.empty((n_pa, n_modes), dtype=np.complex128)
 
-    for radius_mas, w_rad in zip(radius_grid_mas, radial_weights, strict=True):
-        if w_rad == 0.0:
-            continue
-        radius_rad = float(radius_mas) / 206265e3
-        circ_amplitudes = (
+    # Coupling amplitudes, (n_radial, n_pa or 1, n_modes).
+    if subaperture_shape == "sector" and bisectors_bytes is not None:
+        # One batched overlap call per unique sector orientation set: the
+        # sector routine vectorizes over radius, angle, and orientation.
+        unique_bis, inverse = np.unique(
+            np.frombuffer(bisectors_bytes, dtype=np.float64), return_inverse=True
+        )
+        sector = np.asarray(
+            keck_sector_angular_coupling_amplitude(
+                radius_rad[:, np.newaxis, np.newaxis],
+                wavelength_m,
+                position_angle_rad=pa_grid[np.newaxis, :, np.newaxis],
+                bisector_angle_rad=unique_bis[np.newaxis, np.newaxis, :],
+                return_complex=True,
+                design_wavelength_m=sector_design_wavelength_m,
+            ),
+            dtype=np.complex128,
+        )
+        amplitudes = base * sector[:, :, inverse]
+    else:
+        amplitudes = (
             base
             * np.asarray(
-                angular_coupling_amplitude(radius_rad, diameters, wavelength_m),
+                angular_coupling_amplitude(
+                    radius_rad[:, np.newaxis], diameters[np.newaxis, :], wavelength_m
+                ),
                 dtype=np.float64,
             )
-            if subaperture_shape != "sector"
-            else None
-        )
-        for pa_index, pa in enumerate(pa_grid):
-            if subaperture_shape == "sector" and sector_bisectors is not None:
-                amplitudes: NDArray[np.complex128] | NDArray[np.float64] = (
-                    base
-                    * np.asarray(
-                        keck_sector_angular_coupling_amplitude(
-                            radius_rad,
-                            wavelength_m,
-                            position_angle_rad=float(pa),
-                            bisector_angle_rad=sector_bisectors,
-                            return_complex=True,
-                            design_wavelength_m=sector_design_wavelength_m,
-                        ),
-                        dtype=np.complex128,
-                    )
-                )
-            else:
-                assert circ_amplitudes is not None
-                amplitudes = circ_amplitudes
-            alpha = radius_rad * float(sin_pa[pa_index])
-            beta = radius_rad * float(cos_pa[pa_index])
-            opd_m = positions[:, 0] * alpha + positions[:, 1] * beta
-            phase = _TWO_PI * opd_m / wavelength_m
-            fields[pa_index] = amplitudes * np.exp(1j * phase)
-        scale = float(w_rad) / (float(n_pa) * total_power)
-        coherence += scale * (fields.T @ fields.conj())
+        )[:, np.newaxis, :]
+    opd_m = radius_rad[:, np.newaxis, np.newaxis] * (
+        np.sin(pa_grid)[np.newaxis, :, np.newaxis] * positions[np.newaxis, np.newaxis, :, 0]
+        + np.cos(pa_grid)[np.newaxis, :, np.newaxis] * positions[np.newaxis, np.newaxis, :, 1]
+    )
+    fields = amplitudes * np.exp(1j * (_TWO_PI / wavelength_m) * opd_m)
+    weights = radial_weights[:, np.newaxis, np.newaxis] / (float(n_pa) * total_power)
+    coherence = np.einsum("rpm,rpn->mn", weights * fields, fields.conj())
 
     coherence.setflags(write=False)
     return coherence
@@ -443,40 +449,319 @@ def spectro_disk_leak(
 
     if stellar_radius_mas <= 0.0:
         return 0.0
-    if n_radial < 2 or n_pa < 1:
-        raise ValueError("n_radial must be >= 2 and n_pa must be >= 1.")
-
-    positions = np.ascontiguousarray(positions_m, dtype=np.float64)
-    base = np.ascontiguousarray(base_amplitudes, dtype=np.float64)
-    diameters = np.ascontiguousarray(sub_diameters_m, dtype=np.float64)
+    positions = np.asarray(positions_m, dtype=np.float64)
+    base = np.asarray(base_amplitudes, dtype=np.float64)
+    diameters = np.asarray(sub_diameters_m, dtype=np.float64)
     spectro_idx = np.asarray(spectro_port_indices, dtype=np.intp)
     total_power = float(np.sum(base * base))
     if total_power <= 0.0:
         raise ValueError("base_amplitudes have zero total power.")
 
-    sector_bisectors = (
-        np.ascontiguousarray(
-            _resolve_sector_bisectors(base.size, sector_bisector_angles_rad),
-            dtype=np.float64,
-        )
-        if subaperture_shape == "sector"
-        else None
-    )
-    coherence = _disk_leak_coherence_matrix_cached(
-        positions.tobytes(),
-        (int(positions.shape[0]), int(positions.shape[1])),
-        base.tobytes(),
-        diameters.tobytes(),
-        float(wavelength_m),
-        float(stellar_radius_mas),
-        int(n_radial),
-        int(n_pa),
-        subaperture_shape,
-        sector_bisectors.tobytes() if sector_bisectors is not None else None,
-        None if sector_design_wavelength_m is None else float(sector_design_wavelength_m),
+    coherence = _disk_coherence_matrix(
+        positions=positions,
+        base=base,
+        diameters=diameters,
+        wavelength_m=wavelength_m,
+        stellar_radius_mas=stellar_radius_mas,
+        n_radial=n_radial,
+        n_pa=n_pa,
+        subaperture_shape=subaperture_shape,
+        sector_bisectors=(
+            _resolve_sector_bisectors(base.size, sector_bisector_angles_rad)
+            if subaperture_shape == "sector"
+            else None
+        ),
+        sector_design_wavelength_m=sector_design_wavelength_m,
     )
     u_s = np.asarray(unitary, dtype=np.complex128)[spectro_idx, :]
     return float(np.einsum("sm,mn,sn->", u_s, coherence, u_s.conj()).real)
+
+
+def _disk_coherence_matrix(
+    *,
+    positions: NDArray[np.float64],
+    base: NDArray[np.float64],
+    diameters: NDArray[np.float64],
+    wavelength_m: float,
+    stellar_radius_mas: float,
+    n_radial: int,
+    n_pa: int,
+    subaperture_shape: Literal["circle", "sector"],
+    sector_bisectors: NDArray[np.float64] | None,
+    sector_design_wavelength_m: float | None,
+) -> NDArray[np.complex128]:
+    """Disk coherence ``C`` (normalized by ``sum(base^2)``) shared by the leak
+    report and the physical optimizer rows, so both use one quadrature.
+
+    Warns when either check fails. (1) The fringe-only aliasing bound
+    (``disk_pa_aliasing_bound``) must be within ``_DISK_PA_ALIAS_TOL``; it
+    is conservative and catches grids so coarse that both a grid and its
+    refinement alias. (2) Refining either axis once (``2 n_radial - 1``
+    nested radial nodes, ``2 n_pa`` angles) must change no port's leak by
+    more than ``_DISK_QUAD_REL_TOL`` of that leak plus ``_DISK_PA_ALIAS_TOL``
+    (``disk_quadrature_excess``); it measures the integrand, so it covers
+    sector coupling harmonics and radial undersampling, which (1) misses.
+    """
+
+    if n_radial < 2 or n_pa < 1:
+        raise ValueError("n_radial must be >= 2 and n_pa must be >= 1.")
+    if float(np.sum(np.asarray(base, dtype=np.float64) ** 2)) <= 0.0:
+        raise ValueError("base_amplitudes have zero total power.")
+    key = _disk_cache_key(
+        positions=positions,
+        base=base,
+        diameters=diameters,
+        wavelength_m=wavelength_m,
+        stellar_radius_mas=stellar_radius_mas,
+        subaperture_shape=subaperture_shape,
+        sector_bisectors=sector_bisectors,
+        sector_design_wavelength_m=sector_design_wavelength_m,
+    )
+    args = key(int(n_radial), int(n_pa))
+    coherence = _disk_leak_coherence_matrix_cached(*args)
+    radial_excess, pa_excess, fringe_bound = _disk_quadrature_verdict(args)
+    if radial_excess > 1.0 or pa_excess > 1.0 or fringe_bound > _DISK_PA_ALIAS_TOL:
+        warnings.warn(
+            f"Disk integral on {int(n_radial)} radial nodes x {int(n_pa)} position "
+            "angles may not have converged: the fringe aliasing bound is "
+            f"{fringe_bound:.2g} (limit {_DISK_PA_ALIAS_TOL:g}), and one refinement "
+            f"changes a port's leak by {radial_excess:.2g}x (radial) and "
+            f"{pa_excess:.2g}x (angles) the tolerance {_DISK_QUAD_REL_TOL:g} "
+            f"relative + {_DISK_PA_ALIAS_TOL:g}. Raise disk_integral_n_radial / "
+            "disk_integral_n_pa (disk_pa_aliasing_bound, then "
+            "disk_quadrature_for_tolerance, at every wavelength).",
+            UserWarning,
+            stacklevel=3,
+        )
+    return coherence
+
+
+def _disk_cache_key(
+    *,
+    positions: NDArray[np.float64],
+    base: NDArray[np.float64],
+    diameters: NDArray[np.float64],
+    wavelength_m: float,
+    stellar_radius_mas: float,
+    subaperture_shape: Literal["circle", "sector"],
+    sector_bisectors: NDArray[np.float64] | None,
+    sector_design_wavelength_m: float | None,
+):
+    """Hashable arguments of ``_disk_leak_coherence_matrix_cached`` for a grid."""
+
+    positions = np.ascontiguousarray(positions, dtype=np.float64)
+    fixed = (
+        positions.tobytes(),
+        (int(positions.shape[0]), int(positions.shape[1])),
+        np.ascontiguousarray(base, dtype=np.float64).tobytes(),
+        np.ascontiguousarray(diameters, dtype=np.float64).tobytes(),
+        float(wavelength_m),
+        float(stellar_radius_mas),
+    )
+    tail = (
+        subaperture_shape,
+        None
+        if sector_bisectors is None
+        else np.ascontiguousarray(sector_bisectors, dtype=np.float64).tobytes(),
+        None if sector_design_wavelength_m is None else float(sector_design_wavelength_m),
+    )
+    return lambda n_radial, n_pa: (*fixed, int(n_radial), int(n_pa), *tail)
+
+
+def _disk_quadrature_excesses(key, n_radial: int, n_pa: int) -> tuple[float, float]:
+    radial_excess, pa_excess, _ = _disk_quadrature_verdict(key(n_radial, n_pa))
+    return radial_excess, pa_excess
+
+
+@lru_cache(maxsize=4096)
+def _disk_quadrature_verdict(args: tuple) -> tuple[float, float, float]:
+    """Radial and angle refinement excesses and the fringe aliasing bound for
+    one ``_disk_leak_coherence_matrix_cached`` argument tuple, cached beside
+    the matrices so warm lookups do not repeat the eigenvalue checks."""
+
+    fixed, (n_radial, n_pa), tail = args[:6], args[6:8], args[8:]
+    coarse = _disk_leak_coherence_matrix_cached(*args)
+    positions_xy = np.frombuffer(fixed[0], dtype=np.float64).reshape(fixed[1])[:, :2]
+    baselines = positions_xy[:, np.newaxis, :] - positions_xy[np.newaxis, :, :]
+    return (
+        disk_quadrature_excess(
+            coarse, _disk_leak_coherence_matrix_cached(*fixed, 2 * n_radial - 1, n_pa, *tail)
+        ),
+        disk_quadrature_excess(
+            coarse, _disk_leak_coherence_matrix_cached(*fixed, n_radial, 2 * n_pa, *tail)
+        ),
+        disk_pa_aliasing_bound(
+            n_pa=n_pa,
+            max_baseline_m=float(np.max(np.hypot(baselines[..., 0], baselines[..., 1]))),
+            stellar_radius_rad=float(fixed[5]) / _MAS_PER_RAD,
+            wavelength_m=float(fixed[4]),
+            n_modes=int(positions_xy.shape[0]),
+        ),
+    )
+
+
+def disk_quadrature_excess(
+    coarse: NDArray[np.complex128],
+    fine: NDArray[np.complex128],
+    *,
+    rel_tol: float | None = None,
+    abs_tol: float | None = None,
+) -> float:
+    """How far a coarse disk coherence is from a refined one, in tolerance units.
+
+    Returns the smallest ``s`` with ``|u (fine - coarse) u^H| <= s (rel_tol u
+    fine u^H + abs_tol |u|^2)`` for every output row ``u``: the largest
+    eigenvalue magnitude of ``W^-1/2 (fine - coarse) W^-1/2`` with ``W =
+    rel_tol fine + abs_tol I``. ``s <= 1`` means no port's leak moves by more
+    than the tolerance under the refinement, whatever the chip; a nulled port
+    is held to the relative term, not to the bright ports' scale. Defaults:
+    ``_DISK_QUAD_REL_TOL`` and ``_DISK_PA_ALIAS_TOL``.
+
+    One refinement from an already aliased grid can pass falsely: both
+    integrals miss the same harmonics and differ by little. A 38 mas disk on
+    a 90 m Hadamard pair at 1.2 um reads 0.4505 at 16 angles and 0.4731 at
+    32, a 4.8% step, against a converged 0.499. Use it after
+    ``disk_pa_aliasing_bound`` has set the angle count, at every wavelength.
+    """
+
+    rel = _DISK_QUAD_REL_TOL if rel_tol is None else float(rel_tol)
+    tol = _DISK_PA_ALIAS_TOL if abs_tol is None else float(abs_tol)
+    f = np.asarray(fine, dtype=np.complex128)
+    f = 0.5 * (f + f.conj().T)
+    lam, vecs = np.linalg.eigh(rel * f + tol * np.eye(f.shape[0]))
+    w_inv_sqrt = (vecs / np.sqrt(np.maximum(lam, tol))) @ vecs.conj().T
+    d = f - np.asarray(coarse, dtype=np.complex128)
+    d = 0.5 * (d + d.conj().T)
+    return float(np.max(np.abs(np.linalg.eigvalsh(w_inv_sqrt @ d @ w_inv_sqrt))))
+
+
+def disk_quadrature_for_tolerance(
+    *,
+    positions_m: NDArray[np.float64],
+    base_amplitudes: NDArray[np.float64],
+    wavelength_m: float,
+    sub_diameters_m: NDArray[np.float64],
+    stellar_radius_mas: float,
+    n_radial: int = 21,
+    n_pa: int = 16,
+    subaperture_shape: Literal["circle", "sector"] = "circle",
+    sector_bisector_angles_rad: NDArray[np.float64] | Sequence[float] | None = None,
+    sector_design_wavelength_m: float | None = None,
+    max_refinements: int = 8,
+) -> tuple[int, int]:
+    """Smallest ``(n_radial, n_pa)`` reached from the given grid, by refining
+    the failing axis (``2 n_radial - 1`` or ``2 n_pa``), whose next refinement
+    changes no port's disk leak by more than the tolerance
+    (``disk_quadrature_excess``). Raises if ``max_refinements`` is not enough.
+
+    Start from an angle count that already meets ``disk_pa_aliasing_bound``:
+    from an aliased grid one refinement step can pass falsely (see
+    ``disk_quadrature_excess``). Run it at every wavelength in use, not only
+    the shortest: harmonic content does not shrink monotonically with
+    wavelength (a 29 mas disk at 16 angles passed at 1.20 um and failed at
+    1.25 um)."""
+
+    base = np.asarray(base_amplitudes, dtype=np.float64)
+    key = _disk_cache_key(
+        positions=np.asarray(positions_m, dtype=np.float64),
+        base=base,
+        diameters=np.asarray(sub_diameters_m, dtype=np.float64),
+        wavelength_m=wavelength_m,
+        stellar_radius_mas=stellar_radius_mas,
+        subaperture_shape=subaperture_shape,
+        sector_bisectors=(
+            _resolve_sector_bisectors(base.size, sector_bisector_angles_rad)
+            if subaperture_shape == "sector"
+            else None
+        ),
+        sector_design_wavelength_m=sector_design_wavelength_m,
+    )
+    n_r, n_p = int(n_radial), int(n_pa)
+    if stellar_radius_mas <= 0.0:
+        return n_r, n_p
+    for refinement in range(int(max_refinements) + 1):
+        radial_excess, pa_excess = _disk_quadrature_excesses(key, n_r, n_p)
+        if radial_excess <= 1.0 and pa_excess <= 1.0:
+            return n_r, n_p
+        if refinement == int(max_refinements):
+            break
+        if radial_excess > 1.0:
+            n_r = 2 * n_r - 1
+        if pa_excess > 1.0:
+            n_p = 2 * n_p
+    raise ValueError(
+        f"disk quadrature did not converge within {max_refinements} refinements "
+        f"(reached {n_r} radial nodes x {n_p} angles)."
+    )
+
+
+def disk_pa_aliasing_bound(
+    *,
+    n_pa: int,
+    max_baseline_m: float,
+    stellar_radius_rad: float,
+    wavelength_m: float,
+    n_modes: int,
+) -> float:
+    """Upper bound on the PA-trapezoid aliasing error of a disk leak fraction.
+
+    At radius ``r`` one output port's leak is ``sum_mn c_m conj(c_n)
+    exp(i x_mn cos(theta - theta_mn))`` with ``x_mn = 2 pi r |b_mn| / lambda``
+    and ``sum_m |c_m|^2 <= 1``. By Jacobi-Anger its position-angle harmonic
+    ``q`` has amplitude ``<= sum_mn |c_m c_n| |J_q(x_mn)|``, and an
+    ``n_pa``-angle trapezoid folds every harmonic ``q = j n_pa`` (``j >= 1``,
+    both signs) onto the mean. With ``(sum |c_m|)^2 <= n_modes`` and
+    ``|J_q(x)|`` increasing in ``x`` for ``x < q``, the error per port is at
+    most ``2 n_modes sum_j B(j n_pa)``, where ``B(q) = J_q(x_max)`` for
+    ``q > x_max`` and ``1`` otherwise, ``x_max`` from the longest baseline
+    and the disk edge. This covers circular subapertures only: sector
+    subapertures add position-angle harmonics through their coupling
+    amplitude (co-located sector centers give a zero baseline yet an
+    angle-dependent integrand), which this bound does not see. Use
+    ``disk_quadrature_for_tolerance`` for sectors and for radial sampling.
+    """
+
+    n = int(n_pa)
+    if n < 1:
+        raise ValueError("n_pa must be >= 1.")
+    x_max = _TWO_PI * float(max_baseline_m) * float(stellar_radius_rad) / float(wavelength_m)
+    if not np.isfinite(x_max):
+        return float("inf")
+    total = 0.0
+    q = n
+    while True:
+        term = 1.0 if q <= x_max else abs(float(jv(q, x_max)))
+        total += term
+        if q > x_max and term < 1.0e-30:
+            break
+        q += n
+    return 2.0 * int(n_modes) * total
+
+
+def disk_coherence_rows(
+    coherence: NDArray[np.complex128],
+    *,
+    total_power: float,
+) -> NDArray[np.complex128]:
+    """Rows ``r_k`` with ``sum_k r_k[m] conj(r_k[n]) == total_power * C[m, n]``.
+
+    From ``C = V diag(lam) V^H``, ``r_k = sqrt(total_power * lam_k) V[:, k]``,
+    so the optimizer's stacked spectro leak ``sum_k |u . r_k|^2 / total_power``
+    equals the quadratic form ``u C u^H``. Eigenmodes with ``lam_k <=
+    _DISK_EIGEN_TOL`` are dropped: a square root would turn roundoff-scale
+    power into field amplitude, and coherent copies of one input (a 1:2 mode
+    splitter) would then look like independent modes and hide the exact
+    nullspace. Dropping them changes ``u C u^H`` by at most
+    ``_DISK_EIGEN_TOL`` for any unit row ``u``. Rows come in order of
+    decreasing power.
+    """
+
+    c = np.asarray(coherence, dtype=np.complex128)
+    lam, vecs = np.linalg.eigh(0.5 * (c + c.conj().T))
+    lam, vecs = lam[::-1], vecs[:, ::-1]
+    keep = lam > _DISK_EIGEN_TOL
+    scale = np.sqrt(float(total_power) * lam[keep])
+    return np.ascontiguousarray((vecs[:, keep] * scale[np.newaxis, :]).T)
 
 
 def spectro_disk_leak_from_stack(
@@ -703,6 +988,13 @@ def optimize_characterization(
             )
         if tracker_wavelength_m <= 0.0:
             raise ValueError("tracker_wavelength_m must be positive.")
+        if tracker_field is None:
+            # No row of the stellar field is reliably the on-axis star: a
+            # physical disk stack holds coherence eigenmodes, and even a
+            # one-row stack can be an off-axis disk mode.
+            raise ValueError(
+                "tracker_field is required when tracker observability is enabled."
+            )
 
     spectro_idx = np.asarray(spectro_port_indices, dtype=np.intp)
     dark_idx = np.asarray(dark_port_indices, dtype=np.intp)
@@ -1124,6 +1416,12 @@ def optimize_characterization(
         return eval_x, fun_val, null_m, trk_m, sci_val, bool(null_ok and trk_ok)
 
     n_params = _n_params(n_modes)
+    # Phases are rescaled off design, so moving one by 2*pi changes the
+    # broadband chip. The deployed chip lives on the [0, 2*pi) branch (the
+    # DAC grid wraps, and the numpy builders wrap by convention), so search
+    # that branch: the optimized point is then the deployed point.
+    phase_bounds = _phase_branch_bounds(n_params, dac_bits)
+    phase_upper = phase_bounds[0][1]
     starting_points: list[NDArray[np.float64]] = [
         np.asarray(p, dtype=np.float64).copy() for p in initial_params
     ]
@@ -1132,8 +1430,11 @@ def optimize_characterization(
             raise ValueError(
                 f"initial_params entries must have shape ({n_params},), got {p.shape}."
             )
+    starting_points = [
+        _deployed_start(p, dac_bits, phase_upper) for p in starting_points
+    ]
     for _ in range(n_restarts):
-        starting_points.append(rng.uniform(0.0, _TWO_PI, n_params))
+        starting_points.append(rng.uniform(0.0, phase_upper, n_params))
 
     (
         best_params,
@@ -1177,6 +1478,7 @@ def optimize_characterization(
             objective,
             x0,
             method="SLSQP",
+            bounds=phase_bounds,
             constraints=constraints,
             options={"maxiter": max_iter, "ftol": 1.0e-9},
         )
@@ -1255,6 +1557,15 @@ def optimize_characterization(
             (not has_active_constraints or (n_feasible > 0 and best_is_feasible))
         ),
         constraint_margin=float(best_margin),
+        candidate_valid=bool(
+            np.all(np.isfinite(best_params))
+            and np.isfinite(best_objective)
+            and np.isfinite(best_science_score)
+            and (
+                tracker_observability_crlb_constraint_nm is None
+                or best_tracker_margin >= -feasibility_tol
+            )
+        ),
         tracker_singular_values_per_nm=tracker_singular,
         tracker_crlb_rms_nm=tracker_crlb_rms_nm,
         tracker_loss=tracker_loss,
@@ -1334,15 +1645,6 @@ def _optimize_preserving_bright_rows(
     )
     if broadband_mode:
         wavelengths = np.asarray(wavelengths_m, dtype=np.float64)
-        stack0 = build_unitary_stack_from_params(
-            params=initial_params,
-            n_modes=n_modes,
-            wavelengths_m=wavelengths,
-            wl_design_m=float(wl_design_m),
-            dac_bits=None,
-            chromaticity=chromaticity,
-        )
-        null_rows_per_wl = [stack0[null_idx, :, i] for i in range(wavelengths.size)]
         star_fields_bb = [
             np.atleast_2d(np.asarray(field, dtype=np.complex128))
             for field in stellar_fields_per_wl or ()
@@ -1379,13 +1681,39 @@ def _optimize_preserving_bright_rows(
             name="planet_weights_per_wl",
         )
     else:
-        null_rows_per_wl = [null_rows_design]
         star_fields_bb = [star_fields]
         planet_fields_bb = [planet_fields]
         total_stellar_bb = np.asarray([total_stellar], dtype=np.float64)
         total_planet_bb = np.asarray([total_planet], dtype=np.float64)
         stellar_weights = np.ones(1, dtype=np.float64)
         planet_weights = np.ones(1, dtype=np.float64)
+
+    stack_wavelengths = _resolve_deployment_wavelengths(
+        deployment_wavelengths_m=deployment_wavelengths_m,
+        wavelengths_m=wavelengths_m,
+        wl_design_m=wl_design_m,
+    )
+    stack_design_m = (
+        float(wl_design_m)
+        if wl_design_m is not None
+        else float(stack_wavelengths[stack_wavelengths.size // 2])
+    )
+    if broadband_mode:
+        constraint_wavelengths = wavelengths
+        constraint_star_fields = star_fields_bb
+        constraint_planet_fields = planet_fields_bb
+        constraint_star_totals = total_stellar_bb
+        constraint_planet_totals = total_planet_bb
+        constraint_star_weights = stellar_weights
+        constraint_planet_weights = planet_weights
+    else:
+        constraint_wavelengths = np.asarray([stack_design_m], dtype=np.float64)
+        constraint_star_fields = [star_fields]
+        constraint_planet_fields = [planet_fields]
+        constraint_star_totals = np.asarray([total_stellar], dtype=np.float64)
+        constraint_planet_totals = np.asarray([total_planet], dtype=np.float64)
+        constraint_star_weights = np.ones(1, dtype=np.float64)
+        constraint_planet_weights = np.ones(1, dtype=np.float64)
 
     def coeffs_from_x(x: NDArray[np.float64]) -> NDArray[np.complex128]:
         raw = np.asarray(x[:n_null_rows] + 1j * x[n_null_rows:], dtype=np.complex128)
@@ -1417,6 +1745,74 @@ def _optimize_preserving_bright_rows(
                 float(np.sum(np.abs(output) ** 2)) / float(total_power_per_wl[i])
             )
         return float(weighted)
+
+    def deployed_params(x: NDArray[np.float64]) -> NDArray[np.float64] | None:
+        """Phases of the chip a candidate rotation actually deploys.
+
+        The rotated design-bin unitary is re-decomposed, so its phases (and
+        hence its off-design response) are not those of the initial chip;
+        they are placed on the deployed ``[0, 2 pi)`` branch and quantized.
+        """
+
+        coeffs = coeffs_from_x(x)
+        if np.any(~np.isfinite(coeffs)):
+            return None
+        target_u = u0.copy()
+        target_u[null_idx, :] = _row_rotation_with_last_row(coeffs) @ null_rows_design
+        decomp = decompose_clements(target_u, atol=1.0e-5)
+        params = np.mod(
+            np.concatenate((decomp.theta, decomp.phi, decomp.alpha)).astype(np.float64),
+            _TWO_PI,
+        )
+        if dac_bits is not None:
+            params = np.mod(_quantize_phases(params, dac_bits), _TWO_PI)
+        return params
+
+    def deployed_score(params: NDArray[np.float64]) -> tuple[float, float]:
+        """Objective and null margin of the deployed chip on the constraint grid."""
+
+        stack = build_unitary_stack_from_params(
+            params=params,
+            n_modes=n_modes,
+            wavelengths_m=constraint_wavelengths,
+            wl_design_m=stack_design_m,
+            dac_bits=None,
+            chromaticity=chromaticity,
+        )
+        leak = stack_port_power_fraction(
+            stack, constraint_star_fields, constraint_star_totals, constraint_star_weights,
+        )
+        throughput = stack_port_power_fraction(
+            stack,
+            constraint_planet_fields,
+            constraint_planet_totals,
+            constraint_planet_weights,
+        )
+        value = -float(throughput_weight) * throughput - float(
+            snr_proxy_weight
+        ) * _snr_proxy(throughput, leak, null_floor)
+        return float(value), float(null_floor - leak)
+
+    # The search below rotates the null rows of the deployed starting chip
+    # (the identity rotation's decomposition), a cheap proxy that is exact at
+    # the start; every candidate is then scored as the chip it deploys.
+    existing_spectro = np.zeros(n_null_rows, dtype=np.complex128)
+    existing_spectro[-1] = 1.0
+    identity_x = np.concatenate((existing_spectro.real, existing_spectro.imag))
+    identity_params = deployed_params(identity_x)
+    assert identity_params is not None
+    if broadband_mode:
+        stack0 = build_unitary_stack_from_params(
+            params=identity_params,
+            n_modes=n_modes,
+            wavelengths_m=wavelengths,
+            wl_design_m=float(wl_design_m),
+            dac_bits=None,
+            chromaticity=chromaticity,
+        )
+        null_rows_per_wl = [stack0[null_idx, :, i] for i in range(wavelengths.size)]
+    else:
+        null_rows_per_wl = [null_rows_design]
 
     def objective(x: NDArray[np.float64]) -> float:
         coeffs = coeffs_from_x(x)
@@ -1462,31 +1858,22 @@ def _optimize_preserving_bright_rows(
         return float(null_floor - null)
 
     rng = np.random.default_rng(seed)
-    starts: list[NDArray[np.float64]] = []
-    existing_spectro = np.zeros(n_null_rows, dtype=np.complex128)
-    existing_spectro[-1] = 1.0
-    starts.append(np.concatenate((existing_spectro.real, existing_spectro.imag)))
+    starts: list[NDArray[np.float64]] = [identity_x]
     for _ in range(n_restarts):
         raw = rng.normal(size=n_null_rows) + 1j * rng.normal(size=n_null_rows)
         raw /= np.linalg.norm(raw)
         starts.append(np.concatenate((raw.real, raw.imag)).astype(np.float64))
 
-    best_x = starts[0].copy()
-    best_objective = float(objective(best_x))
-    best_margin = float(constraint(best_x))
     feasibility_tol = 0.01 * null_floor
+    best_params = identity_params
+    best_objective, best_margin = deployed_score(identity_params)
     best_key = _candidate_selection_key(
         objective_value=best_objective,
         constraint_margin=best_margin,
         feasibility_tol=feasibility_tol,
     )
-    best_is_feasible = (
-        np.isfinite(best_objective)
-        and np.isfinite(best_margin)
-        and best_margin >= -feasibility_tol
-    )
     n_completed = 0
-    n_feasible = 1 if best_is_feasible else 0
+    n_feasible = 1 if best_margin >= -feasibility_tol else 0
     for x0 in starts:
         result = minimize(
             objective,
@@ -1496,9 +1883,10 @@ def _optimize_preserving_bright_rows(
             options={"maxiter": max_iter, "ftol": 1.0e-10},
         )
         n_completed += 1
-        x = np.asarray(result.x, dtype=np.float64)
-        value = float(objective(x))
-        margin = float(constraint(x))
+        params = deployed_params(np.asarray(result.x, dtype=np.float64))
+        if params is None:
+            continue
+        value, margin = deployed_score(params)
         if not np.isfinite(value) or not np.isfinite(margin):
             continue
         if margin >= -feasibility_tol:
@@ -1509,38 +1897,12 @@ def _optimize_preserving_bright_rows(
             feasibility_tol=feasibility_tol,
         )
         if key < best_key:
-            best_x = x
+            best_params = params
             best_objective = value
             best_margin = margin
             best_key = key
 
-    coeffs = coeffs_from_x(best_x)
-    rotation = _row_rotation_with_last_row(coeffs)
-    target_u = u0.copy()
-    target_u[null_idx, :] = rotation @ null_rows_design
-    decomp = decompose_clements(target_u, atol=1.0e-5)
-    best_params = np.concatenate(
-        (
-            np.asarray(decomp.theta, dtype=np.float64),
-            np.asarray(decomp.phi, dtype=np.float64),
-            np.asarray(decomp.alpha, dtype=np.float64),
-        )
-    )
-    if dac_bits is not None:
-        best_params = np.mod(_quantize_phases(best_params, dac_bits), _TWO_PI)
-        best_margin = float(constraint(best_x))
-
     unitary = build_unitary_from_params(best_params, n_modes)
-    stack_wavelengths = _resolve_deployment_wavelengths(
-        deployment_wavelengths_m=deployment_wavelengths_m,
-        wavelengths_m=wavelengths_m,
-        wl_design_m=wl_design_m,
-    )
-    stack_design_m = (
-        float(wl_design_m)
-        if wl_design_m is not None
-        else float(stack_wavelengths[stack_wavelengths.size // 2])
-    )
     optimal_u_stack = build_unitary_stack_from_params(
         params=best_params,
         n_modes=n_modes,
@@ -1548,48 +1910,6 @@ def _optimize_preserving_bright_rows(
         wl_design_m=stack_design_m,
         dac_bits=None,
         chromaticity=chromaticity,
-    )
-    if broadband_mode:
-        constraint_wavelengths = wavelengths
-        constraint_star_fields = star_fields_bb
-        constraint_planet_fields = planet_fields_bb
-        constraint_star_totals = total_stellar_bb
-        constraint_planet_totals = total_planet_bb
-        constraint_star_weights = stellar_weights
-        constraint_planet_weights = planet_weights
-    else:
-        constraint_wavelengths = np.asarray([stack_design_m], dtype=np.float64)
-        constraint_star_fields = [star_fields]
-        constraint_planet_fields = [planet_fields]
-        constraint_star_totals = np.asarray([total_stellar], dtype=np.float64)
-        constraint_planet_totals = np.asarray([total_planet], dtype=np.float64)
-        constraint_star_weights = np.ones(1, dtype=np.float64)
-        constraint_planet_weights = np.ones(1, dtype=np.float64)
-    constraint_stack = build_unitary_stack_from_params(
-        params=best_params,
-        n_modes=n_modes,
-        wavelengths_m=constraint_wavelengths,
-        wl_design_m=stack_design_m,
-        dac_bits=None,
-        chromaticity=chromaticity,
-    )
-    deployed_leak = stack_port_power_fraction(
-        constraint_stack,
-        constraint_star_fields,
-        constraint_star_totals,
-        constraint_star_weights,
-    )
-    deployed_throughput = stack_port_power_fraction(
-        constraint_stack,
-        constraint_planet_fields,
-        constraint_planet_totals,
-        constraint_planet_weights,
-    )
-    best_margin = float(null_floor - deployed_leak)
-    best_objective = float(
-        -float(throughput_weight) * deployed_throughput
-        - float(snr_proxy_weight)
-        * _snr_proxy(deployed_throughput, deployed_leak, null_floor)
     )
     spectro_null = _null_depth(unitary, star_fields, spectro_idx, total_stellar)
     dark_null = _null_depth(unitary, star_fields, dark_idx, total_stellar)
@@ -1637,6 +1957,11 @@ def _optimize_preserving_bright_rows(
             and tracker_constraint_met
         ),
         constraint_margin=float(best_margin),
+        candidate_valid=bool(
+            np.all(np.isfinite(best_params))
+            and np.isfinite(best_objective)
+            and tracker_constraint_met
+        ),
         tracker_singular_values_per_nm=tracker_singular,
         tracker_crlb_rms_nm=tracker_crlb_rms_nm,
         tracker_loss=tracker_loss,
@@ -2289,11 +2614,45 @@ def _apply_wavelength_scale(
     return out
 
 
+def _phase_branch_bounds(
+    n_params: int,
+    dac_bits: int | None,
+) -> list[tuple[float, float]]:
+    """SLSQP bounds keeping every phase on the deployed ``[0, 2*pi)`` branch.
+
+    The upper edge stops one DAC step short of ``2*pi`` so quantization never
+    rounds a phase up to ``2*pi`` and wraps it to ``0`` (a different chip off
+    design).
+    """
+
+    step = _TWO_PI / (1 << dac_bits) if dac_bits is not None else 1.0e-9
+    return [(0.0, _TWO_PI - step)] * int(n_params)
+
+
+def _deployed_start(
+    params: NDArray[np.float64],
+    dac_bits: int | None,
+    phase_upper: float,
+) -> NDArray[np.float64]:
+    """A warm start as the chip it deploys, inside the branch bounds.
+
+    With a DAC the start goes through the deployment quantizer and wrap,
+    which lands on a code in ``[0, 2 pi - step]``: a phase just below
+    ``2 pi`` rounds to code 0 as it does on the chip, not to the top code a
+    wrap-then-clip would give. Without a DAC it is wrapped and clipped.
+    """
+
+    if dac_bits is not None:
+        return np.mod(_quantize_phases(params, dac_bits), _TWO_PI)
+    return np.clip(np.mod(params, _TWO_PI), 0.0, phase_upper)
+
+
 def _quantize_phases(
     raw_params: NDArray[np.float64],
     dac_bits: int,
 ) -> NDArray[np.float64]:
-    """Round phases onto the DAC grid without wrapping physical 2*pi branches."""
+    """Round phases onto the DAC grid. Deployment then wraps to ``[0, 2*pi)``;
+    the scipy search is bounded to that branch (``_phase_branch_bounds``)."""
 
     if dac_bits <= 0:
         raise ValueError("dac_bits must be positive when set.")

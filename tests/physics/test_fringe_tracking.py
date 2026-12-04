@@ -803,3 +803,44 @@ def test_delayed_ou_quadratic_bandwidth_matches_triangle_and_exponential_limits(
     np.testing.assert_allclose(
         bw_exp, np.array([[20.0, 40.0], [40.0, 60.0]]), rtol=1.0e-12,
     )
+
+
+def test_fiber_drift_kalman_bucy_metrology_residual_limits() -> None:
+    """A 3 nm metrology residual at a 10 Hz averaging bandwidth, modeled as an
+    OU with tau = 1/(4 f): the tracked variance rises monotonically with the
+    CRLB, never exceeds sigma^2, follows sqrt(2 a) sigma c + 2 a sigma^2 d when
+    bright, and returns sigma^2 at f = 10 Hz when the tracker is blind."""
+
+    from nullsim.physics.fringe_tracking import fiber_drift_kalman_bucy_residual
+
+    sigma2 = (3.0e-9) ** 2
+    bandwidth_hz = 10.0
+    tau = 1.0 / (4.0 * bandwidth_hz)
+    latency = 5.0e-5
+    crlbs = np.logspace(-14, -7, 29)
+    totals = np.array(
+        [
+            fiber_drift_kalman_bucy_residual(
+                sigma2_m2=sigma2, correlation_time_s=tau, crlb_m_sqrt_s=c, latency_s=latency
+            ).total_m2
+            for c in crlbs
+        ]
+    )
+    assert np.all(np.diff(totals) >= 0.0)
+    assert np.all(totals <= sigma2)
+
+    a = 1.0 / tau
+    c = 1.0e-13
+    bright = fiber_drift_kalman_bucy_residual(
+        sigma2_m2=sigma2, correlation_time_s=tau, crlb_m_sqrt_s=c, latency_s=latency
+    )
+    # Photon term linear in the CRLB plus the drift over the latency,
+    # sigma^2 (1 - exp(-2 a d)); the linearized 2 a sigma^2 d is 0.2% high here.
+    asymptote = math.sqrt(2.0 * a * sigma2) * c - sigma2 * math.expm1(-2.0 * a * latency)
+    assert bright.total_m2 == pytest.approx(asymptote, rel=1.0e-3, abs=0.0)
+
+    blind = fiber_drift_kalman_bucy_residual(
+        sigma2_m2=sigma2, correlation_time_s=tau, crlb_m_sqrt_s=1.0e-3, latency_s=latency
+    )
+    assert blind.total_m2 == pytest.approx(sigma2, rel=1.0e-9, abs=0.0)
+    assert blind.f_3db_equiv_hz == pytest.approx(bandwidth_hz, rel=1.0e-6)

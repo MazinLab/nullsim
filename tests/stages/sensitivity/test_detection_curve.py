@@ -3417,3 +3417,556 @@ def test_matched_filter_residual_max_replace_and_downstream_background() -> None
     assert mkid_recomp["matched_filter_rank1dc_gain_known_pa0"] == pytest.approx(
         mkid_up["matched_filter_rank1dc_gain_known_pa0"], rel=1.0e-12
     )
+
+
+def _dual_arm_trim_state(*, n_pol: int, per_pol_arm: bool = False) -> SimulationState:
+    """Detector-rate fixture with the same total photons over ``n_pol`` arms."""
+
+    state = _state_with_detector_component()
+    wavelengths_um = tuple(state.field.wavelength_grid_um)
+    amplitudes = np.ones((4, len(wavelengths_um), n_pol), dtype=np.complex128)
+    state = replace(
+        state,
+        field=Field(
+            amplitudes=amplitudes / math.sqrt(n_pol),
+            wavelength_grid_um=wavelengths_um,
+        ),
+    )
+    components = dict(state.results.components)
+    detector = dict(components["detector.mkid"])
+    if n_pol == 2:
+        # Mode-major, arm-fastest port axis, as detector.mkid publishes it.
+        detector["port_rates"] = np.repeat(detector["port_rates"] / 2.0, 2)
+        detector["port_labels"] = tuple(
+            f"{label}_{arm}" for label in detector["port_labels"] for arm in ("A", "B")
+        )
+        detector["n_pol_arms"] = 2
+    components["detector.mkid"] = detector
+    if per_pol_arm:
+        chip = components["chip.kernel_mzi_mesh.test"]
+        components["chip.kernel_mzi_mesh.test"] = {
+            **chip,
+            "deployment_mode": "per_pol_arm",
+            "chip_channel_labels": ("A", "B"),
+            "input_phase_correction": np.ones((4, 2), dtype=np.complex128),
+            "u_stack_per_arm": np.stack([chip["u_stack"], chip["u_stack"]]),
+        }
+    return replace(state, results=Results(components=components))
+
+
+def _trim_payload(tmp_path: Path, state: SimulationState, **params: object) -> dict:
+    stage = DetectionCurve(
+        params={
+            "n_bright_ports": 2,
+            "n_dark_ports": 2,
+            "separations_mas": (1.0, 10.0),
+            "n_mc_realizations": 0,
+            "auto_setpoint_trim": True,
+            "trim_loop_bandwidth_hz": 1.0,
+            **params,
+        },
+        context=_context(tmp_path),
+    )
+    return stage.apply(state).results.components["sensitivity.detection_curve"]
+
+
+def _trim_leakage(payload: dict) -> float:
+    return payload["null_setpoint_leakage"] + payload["setpoint_dither_leakage"]
+
+
+def test_shared_chip_dual_pol_trim_pools_photons_like_single_pol(tmp_path: Path) -> None:
+    """One shared chip carrying both polarizations has one trim lock-in that
+    sees all the photons, so its trim leakage matches the single-polarization
+    chip with the same total flux. Splitting it into two independent half-rate
+    trims costs about sqrt(2) (G1 review, 2026-12-03)."""
+
+    single = _trim_payload(tmp_path, _dual_arm_trim_state(n_pol=1))
+    shared = _trim_payload(tmp_path, _dual_arm_trim_state(n_pol=2))
+    split = _trim_payload(
+        tmp_path, _dual_arm_trim_state(n_pol=2), trim_shared_arms=False,
+    )
+
+    assert _trim_leakage(single) == pytest.approx(1.4143e-4, rel=1.0e-3)
+    assert shared["trim_shared_arms"] is True
+    assert _trim_leakage(shared) == pytest.approx(_trim_leakage(single), rel=1.0e-12)
+    assert _trim_leakage(split) == pytest.approx(2.0002e-4, rel=1.0e-3)
+
+
+def test_per_pol_arm_chips_keep_independent_trims(tmp_path: Path) -> None:
+    """KILO deploys one chip per PBS arm, each with its own trim: the default
+    must stay the per-arm (half-rate) lock-in."""
+
+    payload = _trim_payload(
+        tmp_path, _dual_arm_trim_state(n_pol=2, per_pol_arm=True),
+    )
+    assert payload["trim_shared_arms"] is False
+    assert _trim_leakage(payload) == pytest.approx(2.0002e-4, rel=1.0e-3)
+
+
+def _identical_two_arm_state(
+    *, per_pol_arm: bool, piston_opd_nm: float,
+) -> SimulationState:
+    """Two identical polarization arms on a zero-baseline 2-mode nuller."""
+
+    wavelengths_um = (1.20, 1.25, 1.30)
+    hadamard = np.array([[1.0, 1.0], [1.0, -1.0]], dtype=np.complex128) / math.sqrt(2.0)
+    u_stack = np.repeat(hadamard[:, :, np.newaxis], len(wavelengths_um), axis=2)
+    state = _keck_like_state(
+        n_modes=2,
+        wavelengths_um=wavelengths_um,
+        star_diameter_mas=0.0,
+        n_apertures=1,
+        u_stack=u_stack,
+        positions=np.zeros((2, 2)),
+        strehl=1.0,
+        piston_opd_nm_total=piston_opd_nm,
+    )
+    field = Field(
+        amplitudes=np.ones((2, len(wavelengths_um), 2), dtype=np.complex128) / math.sqrt(2.0),
+        wavelength_grid_um=wavelengths_um,
+    )
+    components = dict(state.results.components)
+    if per_pol_arm:
+        components["chip.kernel_mzi_mesh.test"] = {
+            **components["chip.kernel_mzi_mesh.test"],
+            "deployment_mode": "per_pol_arm",
+            "chip_channel_labels": ("A", "B"),
+            "input_phase_correction": np.ones((2, 2), dtype=np.complex128),
+            "u_stack_per_arm": np.stack([u_stack, u_stack]),
+        }
+    return replace(state, field=field, results=Results(components=components))
+
+
+def _arm_leakage_correlation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    state: SimulationState,
+    **params: object,
+) -> float:
+    """Correlation of the two arms' leakage draws in the main realized-null MC."""
+
+    from nullsim.stages.sensitivity import detection_curve as dc_module
+
+    calls: list[RealizedNullResult] = []
+    real_mc = dc_module.realized_null_depth_mc
+
+    def spy(**kwargs: object) -> RealizedNullResult:
+        result = real_mc(**kwargs)
+        calls.append(result)
+        return result
+
+    monkeypatch.setattr(dc_module, "realized_null_depth_mc", spy)
+    DetectionCurve(
+        params={
+            "n_bright_ports": 1,
+            "n_dark_ports": 1,
+            "separations_mas": (1.0,),
+            "include_angular_coupling": False,
+            "n_mc_realizations": 400,
+            **params,
+        },
+        context=_context(tmp_path),
+    ).apply(state)
+    arm_a, arm_b = calls[0], calls[1]
+    assert arm_a.samples_by_wavelength is not None
+    assert arm_b.samples_by_wavelength is not None
+    return float(np.corrcoef(
+        arm_a.samples_by_wavelength.ravel(), arm_b.samples_by_wavelength.ravel(),
+    )[0, 1])
+
+
+@pytest.mark.parametrize("mc_seed", [0, None])
+def test_shared_piston_is_common_to_both_arms_for_any_seed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mc_seed: int | None,
+) -> None:
+    """Atmospheric piston is upstream of the PBS: identical arms with only that
+    noise must leak identically, including with mc_seed = None (G1 review)."""
+
+    state = _identical_two_arm_state(per_pol_arm=True, piston_opd_nm=20.0)
+    corr = _arm_leakage_correlation(monkeypatch, tmp_path, state, mc_seed=mc_seed)
+    assert corr == pytest.approx(1.0, abs=1.0e-12)
+
+
+@pytest.mark.parametrize(("per_pol_arm", "common"), [(False, True), (True, False)])
+def test_arm_local_fiber_draws_follow_chip_deployment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, per_pol_arm: bool, common: bool,
+) -> None:
+    """A shared chip rides one fiber set (common arm-local draws); per-PBS-arm
+    chips have their own fibers (independent draws)."""
+
+    state = _identical_two_arm_state(per_pol_arm=per_pol_arm, piston_opd_nm=0.0)
+    corr = _arm_leakage_correlation(
+        monkeypatch, tmp_path, state, fiber_phase_noise_rms_rad=0.05,
+    )
+    if common:
+        assert corr == pytest.approx(1.0, abs=1.0e-12)
+    else:
+        assert abs(corr) < 0.3
+
+
+def test_static_fraction_is_share_of_total_systematic_variance(tmp_path: Path) -> None:
+    """Without the leg split (auto_amplitude_servo_residual = false) the
+    published static fraction must be the static share of the whole null
+    fluctuation variance: adding independent fast noise leaves the static
+    variance (fraction x null_fluctuation_rms^2) unchanged (G1 review: the
+    piston-only share was applied to the total)."""
+
+    state = _ft_state_with_common_mode(
+        n_modes=4,
+        u_stack=_two_telescope_nulling_unitary(),
+        iid_per_mode_nm=5.0,
+        common_differential_nm=30.0,
+        opd_budget_scalar_nm=math.sqrt(5.0**2 + 30.0**2),
+    )
+    components = dict(state.results.components)
+    components["fringe_tracking.closed_loop"] = {
+        **components["fringe_tracking.closed_loop"],
+        # Open-loop tracker with a 0 Hz vibration line: half the common OPD
+        # variance is static, the rest averages at 50 Hz.
+        "effective_common_bandwidth_hz": 0.0,
+        "effective_common_fast_bandwidth_hz": 50.0,
+        "effective_common_opd_static_variance_fraction": 0.5,
+    }
+    state = replace(state, results=Results(components=components))
+
+    def payload(fiber_phase_noise_rms_rad: float) -> dict:
+        stage = DetectionCurve(
+            params={
+                "n_bright_ports": 1,
+                "n_dark_ports": 3,
+                "separations_mas": (1.0, 10.0),
+                "n_mc_realizations": 4000,
+                "mc_seed": 0,
+                "auto_amplitude_servo_residual": False,
+                "fiber_phase_noise_rms_rad": fiber_phase_noise_rms_rad,
+            },
+            context=_context(tmp_path),
+        )
+        return stage.apply(state).results.components["sensitivity.detection_curve"]
+
+    piston_only = payload(0.0)
+    with_fast = payload(0.2)
+    frac_p = piston_only["systematic_static_variance_fraction"]
+    frac_f = with_fast["systematic_static_variance_fraction"]
+    assert 0.0 < frac_f < frac_p < 1.0
+    assert with_fast["null_fluctuation_rms"] > 2.0 * piston_only["null_fluctuation_rms"]
+    assert frac_f * with_fast["null_fluctuation_rms"] ** 2 == pytest.approx(
+        frac_p * piston_only["null_fluctuation_rms"] ** 2, rel=1.0e-9,
+    )
+
+
+def _disk_floor_state(*, star_diameter_mas: float) -> SimulationState:
+    """Two Keck-like telescopes on a telescope-differential nuller."""
+
+    return _keck_like_state(
+        n_modes=4,
+        u_stack=_two_telescope_nulling_unitary(),
+        wavelengths_um=(1.25,),
+        star_diameter_mas=star_diameter_mas,
+        piston_opd_nm_total=0.0,
+    )
+
+
+def _disk_floor_payload(
+    tmp_path: Path, star_diameter_mas: float, **params: object,
+) -> dict:
+    stage = DetectionCurve(
+        params={
+            "n_bright_ports": 1,
+            "n_dark_ports": 3,
+            "separations_mas": (1.0, 10.0),
+            "include_angular_coupling": False,
+            "n_mc_realizations": 0,
+            "disk_floor_diameter_min_mas": 0.5,
+            "disk_floor_diameter_max_mas": 8.0,
+            "n_disk_floor_diameters": 5,
+            **params,
+        },
+        context=_context(tmp_path),
+    )
+    state = _disk_floor_state(star_diameter_mas=star_diameter_mas)
+    return stage.apply(state).results.components["sensitivity.detection_curve"]
+
+
+@pytest.mark.parametrize("jitter_mas", [0.0, 0.3])
+def test_disk_floor_vs_diameter_matches_the_stage_floor_for_each_diameter(
+    tmp_path: Path, jitter_mas: float,
+) -> None:
+    """The published curve is the stage's disk_null_floor for a star of each
+    diameter: exact at the scene diameter, and equal to a fresh run whose
+    scene star has another grid diameter (including the point source)."""
+
+    scene_mas = 1.7
+    payload = _disk_floor_payload(tmp_path, scene_mas, pointing_jitter_rms_mas=jitter_mas)
+    diameters = np.asarray(payload["disk_floor_diameters_mas"])
+    floors = np.asarray(payload["disk_null_floor_vs_diameter"])
+
+    assert diameters.shape == floors.shape == (7,)
+    assert diameters[0] == 0.0
+    assert np.all(np.diff(diameters) > 0.0)
+    scene_index = int(np.flatnonzero(diameters == scene_mas)[0])
+    assert floors[scene_index] == payload["disk_null_floor"]
+    assert floors[-1] > floors[scene_index] > 0.0
+
+    for index in (0, len(diameters) - 1):
+        other = _disk_floor_payload(
+            tmp_path, float(diameters[index]), pointing_jitter_rms_mas=jitter_mas,
+        )
+        assert floors[index] == pytest.approx(other["disk_null_floor"], rel=1.0e-12, abs=0.0)
+    if jitter_mas == 0.0:
+        assert floors[0] == 0.0
+    else:
+        # An unresolved star still leaks through pointing jitter.
+        assert floors[0] > 0.0
+
+
+def _shared_trim_static_state(n_pol: int) -> SimulationState:
+    state = _ft_state_with_common_mode(
+        n_modes=4,
+        u_stack=_two_telescope_nulling_unitary(),
+        iid_per_mode_nm=5.0,
+        common_differential_nm=30.0,
+        opd_budget_scalar_nm=math.sqrt(5.0**2 + 30.0**2),
+    )
+    components = dict(state.results.components)
+    components["fringe_tracking.closed_loop"] = {
+        **components["fringe_tracking.closed_loop"],
+        "effective_common_bandwidth_hz": 0.0,
+        "effective_common_fast_bandwidth_hz": 50.0,
+        "effective_common_opd_static_variance_fraction": 0.5,
+    }
+    field = Field(
+        amplitudes=np.ones((4, 1, n_pol), dtype=np.complex128) / math.sqrt(n_pol),
+        wavelength_grid_um=(1.25,),
+    )
+    return replace(state, field=field, results=Results(components=components))
+
+
+def test_shared_trim_static_fraction_matches_single_arm(tmp_path: Path) -> None:
+    """Two identical half-power arms on one shared chip with one trim actuator
+    are the single-arm instrument: same fluctuation and same static fraction
+    (Codex round 2 item 8: the helper summed squared arm weights)."""
+
+    def payload(n_pol: int) -> dict:
+        stage = DetectionCurve(
+            params={
+                "n_bright_ports": 1,
+                "n_dark_ports": 3,
+                "separations_mas": (1.0, 10.0),
+                "n_mc_realizations": 2000,
+                "mc_seed": 0,
+                "null_setpoint_residual_nm": 15.0,
+            },
+            context=_context(tmp_path),
+        )
+        state = _shared_trim_static_state(n_pol)
+        return stage.apply(state).results.components["sensitivity.detection_curve"]
+
+    one, two = payload(1), payload(2)
+    assert two["trim_shared_arms"] is True
+    assert two["null_fluctuation_rms"] == pytest.approx(one["null_fluctuation_rms"], rel=1.0e-9)
+    frac_one = one["systematic_static_variance_fraction"]
+    assert 0.0 < frac_one < 1.0
+    assert two["systematic_static_variance_fraction"] == pytest.approx(frac_one, rel=1.0e-9)
+
+
+def test_shared_trim_fiber_bandwidth_matches_single_arm() -> None:
+    """Fiber bandwidth with a common fiber set and one trim actuator: two
+    identical half-weight arms equal one arm (Codex round 2 item 8)."""
+
+    from nullsim.stages.sensitivity.detection_curve import (
+        _fiber_effective_bandwidths_from_chip,
+        _ideal_realized_null_for_stack,
+    )
+
+    hadamard = np.array([[1.0, 1.0], [1.0, -1.0]], dtype=np.complex128) / math.sqrt(2.0)
+    u = hadamard[:, :, np.newaxis]
+    # A static phase error leaves a linear leak, so the trim bias term is live.
+    field = np.array([1.0, np.exp(0.05j)], dtype=np.complex128)
+    arm = _ideal_realized_null_for_stack(
+        u_stack=u,
+        stellar_field=field,
+        dark_indices=np.array([1], dtype=np.intp),
+        wavelength_weights=np.array([1.0]),
+        return_per_port_power=True,
+    )
+    eigenmodes = {
+        "variances_m2": np.array([(20.0e-9) ** 2, (10.0e-9) ** 2]),
+        "bandwidths_hz": np.array([5.0, 40.0]),
+        "basis": np.eye(2),
+    }
+
+    def f_leak(n_arms: int) -> float | None:
+        state = replace(
+            SimulationState.empty(),
+            results=SimulationState.empty().results.add_component(
+                "fringe_tracking.closed_loop",
+                {"arm_local_fiber_eigenmodes_per_arm": [eigenmodes] * n_arms},
+            ),
+        )
+        result, _ = _fiber_effective_bandwidths_from_chip(
+            state=state,
+            unitary_stacks=np.repeat(u[np.newaxis], n_arms, axis=0),
+            unitary_arm_weights=np.full(n_arms, 1.0 / n_arms),
+            stellar_fields_per_arm=[field] * n_arms,
+            dark_indices=np.array([1], dtype=np.intp),
+            wavelengths_m=np.array([1.25e-6]),
+            wavelength_weights=np.array([1.0]),
+            mode_group_indices=None,
+            bias_leakage_per_arm=[1.0e-4] * n_arms,
+            mc_per_arm=[arm] * n_arms,
+            fibers_common_across_arms=True,
+            trim_shared_arms=True,
+        )
+        return result
+
+    one, two = f_leak(1), f_leak(2)
+    assert one is not None and 5.0 < one < 80.0
+    assert two == pytest.approx(one, rel=1.0e-12)
+
+
+def _shared_chip_fiber_state(*, per_arm_covariances: tuple[float, float]) -> SimulationState:
+    state = _shared_trim_static_state(2)
+    components = dict(state.results.components)
+    components["fringe_tracking.closed_loop"] = {
+        **components["fringe_tracking.closed_loop"],
+        "fiber_per_mode_residual_nm": 3.0,
+        "fiber_per_mode_bandwidth_hz": 20.0,
+        "arm_local_fiber_covariance_m2": np.eye(4) * (3.0e-9) ** 2,
+        "arm_local_fiber_covariance_m2_per_arm": np.stack([
+            np.eye(4) * (scale * 3.0e-9) ** 2 for scale in per_arm_covariances
+        ]),
+    }
+    return replace(state, results=Results(components=components))
+
+
+def test_shared_chip_rejects_per_arm_fiber_covariances(tmp_path: Path) -> None:
+    """A shared chip rides one fiber set; unequal per-arm fiber covariances
+    from the tracker have no single shared-fiber reading (Codex item 10)."""
+
+    def run(per_arm: tuple[float, float]) -> dict:
+        stage = DetectionCurve(
+            params={
+                "n_bright_ports": 1,
+                "n_dark_ports": 3,
+                "separations_mas": (1.0, 10.0),
+                "n_mc_realizations": 200,
+                "mc_seed": 0,
+                "ao_piston_residual_source": "opd_budget",
+            },
+            context=_context(tmp_path),
+        )
+        state = _shared_chip_fiber_state(per_arm_covariances=per_arm)
+        return stage.apply(state).results.components["sensitivity.detection_curve"]
+
+    payload = run((1.0, 1.0))
+    assert payload["arm_local_fibers_common"] is True
+    with pytest.raises(ValueError, match="one fiber set"):
+        run((1.0, 1.2))
+
+
+def test_none_seed_is_drawn_from_the_stage_rng(tmp_path: Path) -> None:
+    """mc_seed = None draws its seed from context.rng: reproducible for a given
+    RNG identity, and the instance's cache key includes that identity."""
+
+    def run(rng_seed: int) -> tuple[DetectionCurve, dict]:
+        context = replace(_context(tmp_path), rng=np.random.default_rng(rng_seed))
+        stage = DetectionCurve(
+            params={
+                "n_bright_ports": 1,
+                "n_dark_ports": 1,
+                "separations_mas": (1.0,),
+                "include_angular_coupling": False,
+                "n_mc_realizations": 100,
+                "mc_seed": None,
+            },
+            context=context,
+        )
+        state = _identical_two_arm_state(per_pol_arm=True, piston_opd_nm=20.0)
+        return stage, stage.apply(state).results.components["sensitivity.detection_curve"]
+
+    stage_a, first = run(7)
+    _, again = run(7)
+    _, other = run(8)
+    assert stage_a.uses_rng is True
+    assert first["mc_seed"] is None
+    assert first["mc_seed_resolved"] == again["mc_seed_resolved"]
+    assert first["null_fluctuation_rms"] == again["null_fluctuation_rms"]
+    assert other["mc_seed_resolved"] != first["mc_seed_resolved"]
+
+
+@pytest.mark.parametrize("per_pol_arm", [False, True])
+def test_mc_draw_identity_keys_follow_deployment(tmp_path: Path, per_pol_arm: bool) -> None:
+    """Downstream stages reproduce the arm draws from these keys."""
+
+    payload = DetectionCurve(
+        params={
+            "n_bright_ports": 1,
+            "n_dark_ports": 1,
+            "separations_mas": (1.0,),
+            "include_angular_coupling": False,
+            "n_mc_realizations": 10,
+            "mc_seed": 5,
+        },
+        context=_context(tmp_path),
+    ).apply(
+        _identical_two_arm_state(per_pol_arm=per_pol_arm, piston_opd_nm=10.0)
+    ).results.components["sensitivity.detection_curve"]
+    assert payload["mc_seed_resolved"] == 5
+    assert payload["arm_local_fibers_common"] is (not per_pol_arm)
+    seeds = payload["mc_arm_local_seeds"]
+    assert len(seeds) == 2
+    assert (seeds[0] == seeds[1]) is (not per_pol_arm)
+
+
+def test_disk_floor_quadrature_converges_for_large_diameters(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """A 50 mas disk spans many fringe periods of an 87 m baseline; the radial
+    quadrature must still match a dense one there."""
+
+    from nullsim.physics.stellar_disk import disk_radial_quadrature
+    from nullsim.stages.sensitivity import detection_curve as dc_module
+
+    grid = {"disk_floor_diameter_min_mas": 1.0, "disk_floor_diameter_max_mas": 50.0}
+    adaptive = _disk_floor_payload(tmp_path, 1.0, **grid)
+    monkeypatch.setattr(
+        dc_module,
+        "disk_radial_quadrature",
+        lambda diameter_rad, n_nodes=16: disk_radial_quadrature(diameter_rad, 128),
+    )
+    dense = _disk_floor_payload(tmp_path, 1.0, **grid)
+    np.testing.assert_allclose(
+        adaptive["disk_null_floor_vs_diameter"],
+        dense["disk_null_floor_vs_diameter"],
+        rtol=1.0e-8,
+        atol=0.0,
+    )
+
+
+def test_legacy_leakage_static_share_converts_to_opd_share() -> None:
+    """closed_loop publishes the leakage static share as the square of the OPD
+    share; a payload with only the legacy key must give its square root, and
+    the OPD key wins when both are present."""
+
+    from nullsim.stages.sensitivity.detection_curve import _ft_published_common_bw_split
+
+    def split(payload: dict) -> tuple[float | None, float | None, float]:
+        state = replace(
+            SimulationState.empty(),
+            results=SimulationState.empty().results.add_component(
+                "fringe_tracking.closed_loop",
+                {
+                    "effective_common_bandwidth_hz": 0.0,
+                    "effective_common_fast_bandwidth_hz": 50.0,
+                    **payload,
+                },
+            ),
+        )
+        return _ft_published_common_bw_split(state)
+
+    assert split({"effective_common_static_variance_fraction": 0.25}) == (0.0, 50.0, 0.5)
+    assert split({
+        "effective_common_static_variance_fraction": 0.25,
+        "effective_common_opd_static_variance_fraction": 0.3,
+    })[2] == 0.3

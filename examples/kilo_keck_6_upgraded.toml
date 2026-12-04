@@ -5,16 +5,13 @@
 # Extends the paper baseline examples/kilo_keck_6.toml without modifying it.
 #
 # Key upgrades relative to kilo_keck_6.toml:
-#   - 6-sector Keck pupil slicing (subaperture_shape = "sector") with explicit
-#     slicer mirror loss (slicer_throughput = 0.96, ~4% reflection loss) and
-#     exact off-axis sector angular coupling rolloff.
 #   - Unequal coarse delay-line loss [2.0, 0.0] dB (removes the passive 2 dB
 #     attenuator on the undelayed telescope; chip retunes for unequal inputs).
 #   - Reduced photometric pickoff tap (0.30 -> 0.10, +28.6% science photons
 #     with 3-sigma headroom for ~3% RMS coupling fluctuations).
-#   - Disk-eigenmode kernel basis (4 modes: on-axis + top 3 field-weighted
-#     disk modes), minimal-branch initialization, and power-conserving 4-channel
-#     AWG tracker observability (floor 5e-3 nm^-1, feasible below Cauchy-Schwarz).
+#   - Minimal-branch initialization and power-conserving 4-channel AWG tracker
+#     observability (floor 5e-3 nm^-1, feasible below Cauchy-Schwarz). The
+#     stellar objective is the baseline's disk-integrated leak (disk_coherence).
 #   - SNSPD tracker QE (0.85), delayed continuous-time Kalman-Bucy fiber-drift
 #     estimator, projected within-telescope fiber covariance, and deployed-chip
 #     4-channel Fisher fiber CRLB.
@@ -22,6 +19,13 @@
 #     per-port MKID-response matched-filter / Rank1DC diagnostics.
 #   - Equal-area physical disk quadrature for characterization mode and
 #     single-Stokes azimuthal-Q (recover_both_qu = false) PDI stage.
+#
+# Subapertures are the baseline's inscribed 3.14 m circles. The 6-sector Keck
+# pupil slicing option (1.43x effective area, 1.37x with a 4% slicer loss) is
+# off by default (2026-12-03): its modeled gain assumes the circle's static
+# wavefront error and no tip-tilt coupling jitter or pupil wander. To study it,
+# set subaperture_shape = "sector" on the "ao" stage and
+# slicer_throughput = 0.96 on the "injection" stage.
 #
 # Optional fiber-metrology sensitivity toggle (not assumed as baseline):
 # uncomment fiber_metrology_residual_nm / fiber_metrology_bandwidth_hz under
@@ -32,15 +36,7 @@ extends = "kilo_keck_6.toml"
 
 [run]
 name = "kilo_keck_6_upgraded"
-description = "KILO Keck N=6 upgraded design (sector slicing, unequal delay, 10% tap, top-4 disk eigenmodes, 4-ch AWG Kalman-Bucy tracker)."
-
-[[pipeline.stages]]
-id = "ao"
-subaperture_shape = "sector"
-
-[[pipeline.stages]]
-id = "injection"
-slicer_throughput = 0.96
+description = "KILO Keck N=6 upgraded design (unequal delay, 10% tap, 4-ch AWG Kalman-Bucy tracker)."
 
 [[pipeline.stages]]
 id = "delay_lines"
@@ -53,8 +49,6 @@ tap_fraction = 0.10
 
 [[pipeline.stages]]
 id = "chip_opt"
-kernel_basis = "disk_eigenmodes"
-disk_eigenmode_count = 4
 minimal_branch_init = true
 tracker_observability_min_singular_per_nm = 5.0e-3
 tracker_observability_n_spectral_channels = 4
@@ -112,7 +106,28 @@ modulation_period_s = 0.01
 cmrr_db = 30.0
 recover_both_qu = false
 
+# The original rows are the KILO paperv3 pull. Its exact date was not recorded,
+# so retrieval_date is the snapshot file's date (retrieval_date_basis). Each
+# later change is dated in its amendment and in the snapshot's comment header.
 [catalog.exoplanets]
 snapshot_path = "../nullsim/data/exoplanet_catalogs/nasa_exoplanet_archive_paperv3_corrected.csv"
-retrieval_date = "2026-12-02"
+source_url = "https://exoplanetarchive.ipac.caltech.edu/TAP"
+query = "SELECT pl_name, hostname, discoverymethod, sy_dist, sy_jmag, dec, pl_orbsmax, pl_rade, pl_bmasse, pl_bmassj FROM pscomppars WHERE sy_dist IS NOT NULL AND sy_dist < 50 AND pl_orbsmax IS NOT NULL AND sy_jmag IS NOT NULL ORDER BY sy_dist"
+retrieval_date = "2026-05-13"
+retrieval_date_basis = "file_date"
 classification_rule_version = "kilo_paperv3"
+
+[[catalog.exoplanets.amendments]]
+description = "Hand correction: sy_dist 5.675773 -> 2.548420 pc (1000 / the archive's own sy_plx = 392.4 mas, read from pscomppars on the retrieval date); the archive's TICv8 sy_dist contradicts its parallax. sy_jmag kept at the archive's 4.32."
+columns = ["sy_dist"]
+rows = ["GJ 411 b", "HD 95735 c"]
+source_url = "https://exoplanetarchive.ipac.caltech.edu/TAP"
+query = "select pl_name,sy_dist,sy_plx,sy_jmag from pscomppars where hostname = 'GJ 411'"
+retrieval_date = "2026-12-03"
+
+[[catalog.exoplanets.amendments]]
+description = "Added host star columns, joined on pl_name; used for per-host stellar disk floors in the paper survey."
+columns = ["st_rad", "st_mass", "st_spectype"]
+source_url = "https://exoplanetarchive.ipac.caltech.edu/TAP"
+query = "select pl_name,hostname,sy_dist,sy_jmag,st_rad,st_raderr1,st_raderr2,st_mass,st_spectype,st_teff from pscomppars where sy_dist is not null and sy_dist < 50 and pl_orbsmax is not null and sy_jmag is not null order by sy_dist"
+retrieval_date = "2026-12-03"

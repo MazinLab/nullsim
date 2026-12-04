@@ -171,9 +171,9 @@ the strings used in TOML under `[[pipeline.stages]]`.
 | `telescope.fixed_aperture` | `stages/telescope/fixed_aperture.py` | `scene` | `geometry`, `throughput` | Aperture area, ENU positions, baselines, telescope throughput. |
 | `telescope.pupil_modes` | `stages/telescope/pupil_modes.py` | `geometry` | `geometry` | Photonic input mode placement on a single circular pupil (single-primary geometry bridge). Raises when upstream `n_apertures > 1`; publishes per-mode `mode_areas_m2`, `mode_diameters_m`, and `mode_origin_positions_m`. |
 | `atmosphere.kolmogorov` | `stages/atmosphere/kolmogorov_screens.py` | `geometry` | `opd_budget`, `wavefront`, `throughput` | Seeing, atmospheric transmission, OPD/wavefront budgets. |
-| `ao.pyramid_wfs` | `stages/ao/pyramid_wfs.py` | `geometry`, `opd_budget`, `wavefront`, `scene` | `opd_budget`, `wavefront`, `geometry` | KILO-style pyramid WFS residuals and sub-aperture geometry; optional static WFE (`static_wfe_nm_rms`) enters Strehl/coupling but not the piston budget. |
+| `ao.pyramid_wfs` | `stages/ao/pyramid_wfs.py` | `geometry`, `opd_budget`, `wavefront`, `scene` | `opd_budget`, `wavefront`, `geometry` | KILO-style pyramid WFS residuals and sub-aperture geometry; optional static WFE (`static_wfe_nm_rms`) enters Strehl/coupling but not the piston budget. `subaperture_shape = "sector"` (Keck template, six subapertures) slices the pupil into hexagonal sectors and hands their geometric coupling to `injection.ideal`. The default is `"circle"`. |
 | `wavefront.space_residual` | `stages/wavefront/space_residual.py` | none | `wavefront`, `opd_budget` | Scalar space-telescope WFE/Strehl and jitter residual budget. |
-| `injection.ideal` | `stages/injection/ideal.py` | `scene`, `geometry` | `field`, `throughput`, `wavefront` | Seed ideal field amplitudes, optionally using upstream Strehl. |
+| `injection.ideal` | `stages/injection/ideal.py` | `scene`, `geometry` | `field`, `throughput`, `wavefront` | Seed ideal field amplitudes, optionally using upstream Strehl. `slicer_throughput` charges a sector slicer's loss. |
 | `injection.mode_splitter` | `stages/injection/mode_splitter.py` | `field`, `geometry` | `field`, `geometry` | Guided-mode fanout for duplicated-input Clements mesh studies. |
 | `injection.single_mode_fiber` | `stages/injection/single_mode_fiber.py` | `field`, `throughput`, `wavefront`, `geometry` | `field`, `throughput` | Ruilier-Cassaing SMF coupling. |
 | `delay_lines.geometric` | `stages/delay_lines/geometric.py` | `geometry`, `throughput`, `scene`, `field` | `throughput`, `field` | Delay-line path equalization loss; opt-in chromatic phase diagnostics. |
@@ -191,20 +191,20 @@ the strings used in TOML under `[[pipeline.stages]]`.
 | `chip.identity` | `stages/chip/identity.py` | `field`, `throughput` | `field`, `throughput` | Pass-through chip for smoke tests. |
 | `chip.kernel_mzi_mesh` | `stages/chip/kernel_mzi_mesh.py` | `field`, `throughput` (+ `results` when `optimization_source` is set) | `field`, `throughput`, `results` | Kernel-nulling Clements MZI mesh; supports per-pol-arm deployment. |
 | `chip.quadrature_reference_mesh` | `stages/chip/quadrature_reference_mesh.py` | `field`, `throughput` | `field`, `throughput`, `results` | Ideal 2N-output quadrature-reference mesh (N tracker + N science rows). |
-| `chip_optimization.scipy` | `stages/chip_optimization/scipy.py` | `field`, `throughput`, `geometry` (+ `scene` when disk samples enabled) | `results` | Scipy broadband chip optimization with optional finite-disk constraints. |
-| `chip_optimization.torch` | `stages/chip_optimization/torch.py` | `field`, `throughput`, `geometry` (+ `scene` when disk samples enabled) | `results` | Torch/autograd chip optimization: batched wavelength solves, disk rows, tracker/amplitude observability regularization. |
+| `chip_optimization.scipy` | `stages/chip_optimization/scipy.py` | `field`, `throughput`, `geometry` (+ `scene` with disk samples or a non-Taylor `kernel_basis`) | `results` | Scipy broadband chip optimization with optional finite-disk constraints. Restarts run in a spawn process pool when `n_workers > 1`. |
+| `chip_optimization.torch` | `stages/chip_optimization/torch.py` | `field`, `throughput`, `geometry` (+ `scene` with disk samples or a non-Taylor `kernel_basis`, + `results` with `warm_start_source`) | `results` | Torch/autograd chip optimization: batched wavelength solves, Taylor, disk-eigenmode, or disk-coherence stellar rows, tracker/amplitude/joint observability regularization. BFGS runs on the BLAS driver in `_bfgs.py` (`bfgs_implementation = "scipy"` for comparison). Restarts run in a spawn process pool when `n_workers > 1`. Restart selection scores the DAC-quantized deployed chip on the full detector grid. |
 | `chip_optimization.ideal_kernel` | `stages/chip_optimization/ideal_kernel.py` | `field`, `throughput`, `geometry` | `results` | Guyon et al. (2013) ideal achromatic kernel-null projector; warm-start source for Clements refinements. |
 | `detector.ideal_counter` | `stages/detector/ideal_counter.py` | `field`, `throughput`, `scene`, `geometry` | `photon_rates`, `results` | Simple ideal detector for the vertical slice. |
 | `detector.mkid` | `stages/detector/mkid.py` | `field`, `throughput`, `scene`, `geometry` | `photon_rates`, `results`, `throughput` | MKID QE, saturation, count rates, opt-in energy-resolution redistribution. |
 | `detector.snspd` | `stages/detector/snspd.py` | `field`, `throughput`, `scene`, `geometry` | `photon_rates`, `results`, `throughput` | SNSPD QE, saturation, dark counts. |
-| `fringe_tracking.closed_loop` | `stages/fringe_tracking/closed_loop.py` | `photon_rates`, `opd_budget`, `wavefront`, `geometry` | `opd_budget`, `results` | Closed-loop piston residuals from the full KILO servo model (the legacy servo-lag model is removed; `use_full_piston_servo_residual = false` raises), classical or photon-Kalman control; optional aperture-filtered von Karman piston, vibration, and (photon-Kalman only) Ornstein-Uhlenbeck fiber OPD drift disturbances. |
+| `fringe_tracking.closed_loop` | `stages/fringe_tracking/closed_loop.py` | `photon_rates`, `opd_budget`, `wavefront`, `geometry` | `opd_budget`, `results` | Closed-loop piston residuals from the full KILO servo model (the legacy servo-lag model is removed; `use_full_piston_servo_residual = false` raises), classical or photon-Kalman control; optional aperture-filtered von Karman piston, vibration, and (photon-Kalman only) Ornstein-Uhlenbeck fiber OPD drift disturbances. Opt-in fiber models: `fiber_estimator_model = "kalman_bucy"` (delayed continuous-time estimator), `fiber_covariance_model = "projected"`, `fiber_crlb_model = "chip_fisher"` (deployed-chip Fisher bound, which also replaces the common loop's CRLB). Laser fiber metrology: `fiber_metrology_residual_nm` and `fiber_metrology_bandwidth_hz` replace the raw drift with an asserted residual, left uncorrected by starlight unless `fiber_metrology_starlight_tracking = true`, which feeds it to the configured fiber estimator as an OU process. |
 | `calibration.floor_lookup` | `stages/calibration/floor_lookup.py` | `results`, `scene` | `results` | Calibration systematic floor lookup/subtraction. |
-| `sensitivity.detection_curve` | `stages/sensitivity/detection_curve.py` | `results`, `geometry`, `wavefront`, `scene`, `field`, `throughput` | `results` | Planet throughput curve, stellar-disk floor, realized/effective null, leakage rates. |
+| `sensitivity.detection_curve` | `stages/sensitivity/detection_curve.py` | `results`, `geometry`, `wavefront`, `scene`, `field`, `throughput` | `results` | Planet throughput curve, stellar-disk floor (and its value against stellar diameter on the deployed chip), realized/effective null, leakage rates, static/fast systematic split. |
 | `performance.standard` | `stages/performance/standard.py` | `results`, `scene` | `results` | SNR, integration time, and contrast curve. |
 | `performance.pdi` | `stages/performance/pdi.py` | `results` | `results` | Polarimetric differential imaging SNR. |
 | `performance.hdc` | `stages/performance/hdc.py` | `results`, `scene` | `results` | Detection-mode high dispersion coronagraphy: inverts the matched filter at each `sensitivity.detection_curve` separation anchor for a CCF contrast curve, alongside the broadband curve and their ratio. Needs an upstream `performance.standard`. |
-| `characterization.spectro` | `stages/characterization/spectro.py` | `results`, `geometry`, `scene`, `throughput`, `field` | `results` | Known-position spectro-port retuning and SNR (AWG or MKID-native accounting). |
-| `characterization.detection_curve` | `stages/characterization/detection_curve.py` | `results`, `geometry`, `scene`, `throughput`, `field` | `results` | Characterization-mode contrast curve anchors. Its `Params` model is independent of `characterization.spectro`'s: the two overlap heavily in field names but are separate models with their own defaults, and it reuses that stage's helper functions rather than its schema. |
+| `characterization.spectro` | `stages/characterization/spectro.py` | `results`, `geometry`, `scene`, `throughput`, `field` | `results` | Known-position spectro-port retuning and SNR (AWG or MKID-native accounting). Publishes the retuned chip's disk leak against stellar diameter and a candidate-validity verdict (below). |
+| `characterization.detection_curve` | `stages/characterization/detection_curve.py` | `results`, `geometry`, `scene`, `throughput`, `field` | `results` | Characterization-mode contrast curve anchors, with per-anchor disk leak against stellar diameter and candidate validity. Its `Params` model is independent of `characterization.spectro`'s: the two overlap heavily in field names but are separate models with their own defaults, and it reuses that stage's helper functions rather than its schema. |
 | `characterization.hdc_ccf` | `stages/characterization/hdc_ccf.py` | `results`, `scene` | `results` | High dispersion coronagraphy matched-filter cross-correlation on the spectro port (Wang et al. 2017); needs an upstream AWG-mode `characterization.spectro`. Rejects MKID-native spectro payloads (phase 1). |
 | `diagnostics.fringe_observability` | `stages/diagnostics/fringe_observability.py` | `field`, `photon_rates`, `results`, `geometry` | `results` | Fringe-tracker piston/amplitude observability audit (SVD/CRLB, acquisition, cophasing handoff). |
 
@@ -212,9 +212,37 @@ Contract notes (subtleties that are easy to get wrong):
 
 - `sensitivity.detection_curve` and `performance.standard` read `opd_budget`
   opportunistically as a `cache_key_extras` entry, not a validated consume.
-- `sensitivity.detection_curve`'s disk floor is the excess `<T(r) - T(0)>`
-  over 16 Gauss-Legendre nodes inside the stellar radius, so the separation
-  grid no longer has to cover the stellar radius.
+- `sensitivity.detection_curve`'s disk floor is the signed excess
+  `<T(r) - T(0)>` on Gauss-Legendre nodes inside the stellar radius (16, or
+  about three per radial fringe period once the disk spans several periods
+  of the longest baseline), so the separation grid does not have to cover
+  the stellar radius. It also publishes that floor on the deployed chip
+  against stellar diameter (`disk_floor_diameters_mas`,
+  `disk_null_floor_vs_diameter`: 0, the scene diameter, and a log grid set
+  by `disk_floor_diameter_min_mas`, `_max_mas`, `n_disk_floor_diameters`).
+  The chip is not retuned per diameter.
+- Disk leak against diameter in the characterization stages:
+  `characterization.spectro` publishes `disk_leak_diameters_mas` and
+  `spectro_disk_leak_per_wl_vs_diameter`, the optimizer-grid and design
+  responses, and `spectro_null_constraint_leak_vs_diameter` (what the
+  configured null constraint measures, which equals the physical disk leak
+  only under physical disk rows). `characterization.detection_curve` publishes
+  the per-anchor `anchor_*` equivalents. Off the scene diameter the
+  quadrature is refined per diameter (`disk_leak_vs_diameter_n_radial`,
+  `_n_pa`). `spectro_candidate_valid` (`spectro_candidate_valid_per_anchor`)
+  is everything `optimization_success` checks except the null margin, so a
+  caller can re-judge the null at another diameter. The paper survey reads
+  all of these.
+- Draw identity between sensitivity and characterization: sensitivity
+  publishes `mc_seed_resolved` (drawn from the stage RNG when `mc_seed` is
+  `None`), `mc_arm_local_seeds`, `mc_joint_seed`, `arm_local_fibers_common`,
+  `trim_shared_arms`, and `chip_deployment_mode`, and both characterization
+  stages draw from those. `trim_shared_arms = None` follows the chip's
+  `deployment_mode`: a `shared` chip pools trim photons and gives both
+  polarization arms one fiber draw, and `per_pol_arm` (KILO) keeps them
+  independent. A shared chip with per-arm fiber covariances from the tracker
+  is rejected at stage entry. `systematic_static_variance_fraction` is the
+  static share of the whole null-instability variance in all three stages.
 - Every stage or output that rebuilds input fields carries the product of
   the upstream `static_field_factor` components (`stages/_static_field.py`).
   The chip optimizers' `_require_field` multiplies them in relative to the
@@ -253,6 +281,55 @@ Contract notes (subtleties that are easy to get wrong):
   theta (no wrap), the same branch rule as phi: the torch optimizer publishes
   the stack built from the theta it trained, and the numpy paths all wrap
   theta to `[0, 2 pi)` before building.
+- Chip optimizer null keys (`chip_optimization.torch`). The physical nulls
+  are measured on the deployed chip (DAC-quantized, unwrapped, exactly
+  `optimal_chip_params`) on every detector bin and reduced the way
+  `sensitivity.detection_curve` reduces it: per delay state, arm, and bin,
+  port power over transported on-axis stellar power. States are averaged,
+  arms combined by photon share, and bins by photons (detector-free weights,
+  `optimization_physical_null_arm_wavelength_weights`).
+  `optimization_on_axis_null_depth_*` and
+  `optimization_disk_integrated_null_depth_*` are the dark-port detection
+  nulls. `optimization_constrained_port_*` adds the spectro ports the
+  objective constrains. `optimization_selection_null_depth_final` (band
+  disk-integrated detection null, or on-axis under
+  `optimization_selection_null_metric = "on_axis_fallback"` when the disk
+  cannot be integrated) drives restart selection, both target exits, and
+  `optimization_null_target_met_final`. `optimization_objective_null_depth_final`
+  is an objective diagnostic, not a physical null: a row average for the
+  Taylor and eigenmode bases, and under `disk_coherence` still the
+  objective's own spectral reduction and denominator. In the static limit
+  the on-axis null equals sensitivity's `ideal_chip_null_depth`, and
+  `optimization_disk_null_floor_final` its `disk_null_floor`.
+- `kernel_basis = "disk_coherence"` (both chip optimizers): the stellar rows
+  are an exact factor of the scene star's disk coherence matrix at every
+  optimizer wavelength and arm (`physics.characterization.disk_coherence_rows`,
+  static phases carried), so the leakage term is the disk-integrated leak
+  over dark plus spectro ports. `_converged_disk_coherence_grid`
+  (`chip_optimization/__init__.py`) refines `disk_coherence_n_radial` x
+  `disk_coherence_n_pa` once per run, before rows and score are built
+  (`disk_coherence_fixed_grid = true` opts out and warns), and
+  `optimization_disk_coherence_grid` records the result. `kernel_order` and
+  `disk_eigenmode_count` are unused. One star replaces a sum of unit rows, so
+  the other objective weights must be rescaled when switching bases.
+- Characterization `disk_weighting = "physical"` (the default for
+  `disk_kernel_order <= 1`) builds its optimizer rows from the same
+  `disk_coherence_rows` factor that `spectro_disk_leak` integrates, so the
+  constraint equals the reported disk leak on the
+  `disk_integral_n_radial` x `disk_integral_n_pa` grid. `disk_n_rings` and
+  `disk_n_azimuths` only switch the finite disk on or off. The disk integral
+  warns when one refinement moves a port's leak by more than 5% or the
+  fringe aliasing bound fails. The scipy characterization search is bounded
+  to the deployed phase branch `[0, 2 pi - one DAC step]`.
+- Process pools: `n_workers > 1` on the chip optimizers and on both torch
+  characterization stages runs independent starts in spawned processes (torch
+  children pinned to one intra-op thread), selecting in start order, so pooled and serial
+  runs pick the same chip (endpoints agree to floating-point reduction order).
+  The characterization pool is persistent per process. These compose with
+  CLI sweep workers (five cells with five starts is 25 processes), and
+  scripts that call these stages need an `if __name__ == "__main__":` guard.
+  CLI sweep workers default to one intra-op thread, and an explicit
+  `OMP_NUM_THREADS` supplies every unset backend variable.
 
 Stage-family tests live under `tests/stages/`, with additional integration
 coverage in `tests/examples/`.
@@ -285,8 +362,9 @@ pinning rationale live in `tests/physics/notes/*.md`.
 | `spectra.py` | Template spectrum loading, constant-R grids, Doppler shift, resolving-power convolution, flux-conserving resampling. |
 | `hdc.py` | High dispersion coronagraphy matched-filter CCF budget: channelization, template weights, self-subtraction (global and per island), the RV scan (`ccf_rv_scan`) with its grid-wide localization verdict under a modeled residual leak, and the inverse solve `ccf_contrast_at_target_snr` (faintest contrast reaching a target SNR). |
 | `pdi.py` | Polarimetric differential imaging SNR primitives. |
-| `characterization.py` | Known-position chip optimization for spectro mode; piston-averaged port power (`piston_averaged_port_power`, `mode_piston_opd_covariance_m2`). |
-| `characterization_torch.py` | Torch autograd-Jacobian helper for characterization optimization. |
+| `characterization.py` | Known-position chip optimization for spectro mode (`optimize_characterization`, whose results carry `candidate_valid`, everything but the null margin). Piston-averaged port power (`piston_averaged_port_power`, `mode_piston_opd_covariance_m2`). Stellar disk: `spectro_disk_leak` integrates the cached disk coherence matrix, `disk_coherence_rows` factors it into at most `n_modes` optimizer rows per wavelength, and the quadrature checks are `disk_quadrature_excess` (one refinement per axis), `disk_quadrature_for_tolerance` (refine until it passes), and `disk_pa_aliasing_bound` (fringe-only angle bound, blind to sector coupling harmonics). |
+| `characterization_torch.py` | Torch backend for characterization optimization: one memoized forward per SLSQP point serves objective, constraint, and their gradients. Independent starts in a persistent spawn pool (`n_workers`), discarded on any start failure. |
+| `matched_filter.py` | Whitened multi-port spectral matched filter and nuisance-projected SNR (thin SVD). Diagnostics only: no published SNR uses them. |
 | `imaging.py` | Aperture-synthesis image reconstruction: beam patterns, photon-count observations, SNR maps, NNLS. |
 | `fringe_observability.py` | Piston/amplitude observability primitives: response matrices, SVD/CRLB, Monte Carlo estimation, Gauss-Newton capture range, acquisition scans, cophasing handoff. |
 | `reflected_light.py` | Reflected-light planet/star contrast (albedo × Lambertian phase × (R_p/a)²). |
@@ -307,7 +385,20 @@ and the CLI resolves names against the shared registry.
 - `nullsim/outputs/paper.py` — opt-in `[output].paper = true` bundle writer.
   Creates `paper/` beside `plots/` and `tables/`; reuses registered writers
   and adds paper-only schematic PDFs and LaTeX result tables. The full
-  emitted set is recorded in `paper_manifest.json`.
+  emitted set is recorded in `paper_manifest.json`. The exoplanet survey
+  tables price each host's own stellar disk: each row takes the sweep cell
+  nearest its host in J, then the smallest cell diameter at or above the
+  host's (`_nearest_record`), and interpolates the stages' published
+  disk-vs-diameter arrays to the host diameter as a local power law in the
+  excess over the point-source entry (`_interp_disk_vs_diameter`). Detection
+  composes chip plus disk, then `effective_null_override`, the
+  residual-starlight combine, and performance floors, in stage order.
+  Characterization moves only the static leak and re-judges feasibility with
+  the stage's own rule (`_host_null_verdict`). Columns `star_disk_source`,
+  `host_disk_mas`, `assumed_star_disk_mas` (diameter evaluated, clamped to
+  the grid), `host_archive_radii_rsun`, `disk_null_floor`, `cell_disk_mas`,
+  and `char_cell_disk_mas` record the inputs. The catalog's
+  `phase_convention` selects the Lambert phase factor.
 
 Registered plots:
 
@@ -344,9 +435,22 @@ Tests: `tests/outputs/test_outputs.py`, `test_end_to_end.py`, `test_paper.py`,
 
 - `nullsim/catalogs/exoplanets.py` — validates NASA Exoplanet Archive-style
   CSV snapshots, computes/verifies snapshot hashes, classifies planets with
-  versioned rules, derives separation in mas when needed.
+  versioned rules (including `kilo_paperv3`), derives separation in mas when
+  needed. `host_stars` resolves one radius per host (the median over its
+  planets' `st_rad`, archive values kept), falling back to a main-sequence
+  radius from `st_mass` (Demircan & Kahraman 1991) only inside
+  `main_sequence_domain`. `host_angular_diameter_mas` converts it with the
+  distance. `[catalog.exoplanets]` accepts `phase_convention`
+  (`"orbit_averaged"` 3/8 default, or `"quadrature"` 1/pi), dated
+  `amendments`, and `retrieval_date_basis` (`"file_date"` when the pull date
+  was not recorded).
 - `nullsim/data/exoplanet_catalogs/nasa_exoplanet_archive_paperv3.csv` —
-  packaged snapshot used by detection-space outputs.
+  packaged snapshot used by detection-space outputs (no host-star columns).
+- `nullsim/data/exoplanet_catalogs/nasa_exoplanet_archive_paperv3_corrected.csv`
+  — the paperv3 rows plus `st_rad`, `st_mass`, and `st_spectype` from the
+  archive's pscomppars, and the Lalande 21185 (GJ 411) distance corrected
+  from its parallax. Used by `kilo_keck_6_upgraded.toml`, which records both
+  amendments.
 - `nullsim/data/kilo_reference/*.json` — KILO reference data for plot
   overlays and calibration floors.
 - `nullsim/data/nayra_reference/*.json` — NAYRA E-ELT reference data
@@ -384,7 +488,20 @@ Reference/instrument configs in the root of `examples/`:
   `[output].paper = true`.
 - `examples/kilo_keck_6.toml` — default KILO Keck config: reduced
   6-subaperture-per-pupil quadrature mesh extending `kilo_keck.toml`; source
-  of the phasing-paper bundle.
+  of the phasing-paper bundle. Its chip optimizer uses
+  `kernel_basis = "disk_coherence"` (the other objective weights are the
+  Taylor values divided by 4), and the chip and both characterization stages
+  run restarts with `n_workers = 5`.
+- `examples/kilo_keck_6_upgraded.toml` — upgraded KILO design extending
+  `kilo_keck_6.toml` (inherits `disk_coherence`): unequal coarse delay-line
+  loss, 10% photometric tap, minimal-branch start, 4-channel AWG tracker,
+  SNSPD tracker QE, Kalman-Bucy projected fiber tracking with the chip-Fisher
+  CRLB, single-Stokes PDI, and the corrected catalog. Subapertures stay
+  circular. Sector slicing is documented in the header but off. Fiber
+  metrology is commented out.
+- `examples/kilo_keck_6_honest.toml` — kilo_keck_6 with three conservative
+  conventions: chromatic coupling rolloff, segment-gap fill fraction, and
+  WFS delivered-flux fraction.
 - `examples/nayra_eelt.toml` — single-pupil E-ELT NAYRA at Cerro Armazones;
   N=18 sub-aperture J-primary dual-pol baseline.
 - `examples/hwo_space.toml` — HWO-class space nuller, no atmosphere/AO
@@ -405,14 +522,15 @@ Regression and smoke-test configs under `examples/test/`:
   plot. Runs in seconds. Photon limited, so the CCF loses to the broadband
   band SNR — correctly, there being no systematic to reject.
 - `hdc_ccf_systematics.toml` — the same chain with a quasi-static leak
-  instability (`residual_speckle_stability_factor = 4e-3`,
+  instability (`residual_speckle_stability_factor = 9e-3`,
   `with_fringe_tracking = false`), the regime where characterization-mode HDC
   wins. Companion to `hdc_ccf_smoke.toml`; the config header carries the
   budget and the caveats on the asserted correlation time.
 - `hdc_detection_smoke.toml` — detection-mode HDC: the same systematics knobs
   (eps = 1e-3) on `performance.standard`, `performance.hdc` over seven
   separation anchors, and the `detection_space` overlay. `ccf_contrast_gain`
-  5.007 with the knobs, 0.163 without.
+  is 1.835 with the knobs (2026-12-03). The header's 5.007 with and 0.163
+  without predate commits 7cf833c and a3cd1bd.
 - `kilo_keck_6_hdc_targets.toml` — base config for
   `scripts/kilo_hdc_drift.py`: kilo_keck_6 without the J sweep or the
   characterization curve, AWG spectro port at R = 1e4, and

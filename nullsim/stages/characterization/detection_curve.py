@@ -48,6 +48,13 @@ from nullsim.stages.characterization.spectro import (
     _band_evaluated_spectro_metrics,
     _characterization_wavelength_grid,
     _detected_stellar_rate_by_wavelength_hz,
+    _candidate_valid,
+    _disk_leak_diameter_grid_mas,
+    _disk_leak_per_wl_vs_diameter,
+    _design_static_vs_diameter,
+    _null_feasibility_tolerance,
+    _optimizer_disk_surfaces,
+    _optimizer_grid,
     _find_sensitivity_component,
     _mc_piston_opd_covariance_m2,
     _optional_float,
@@ -169,12 +176,22 @@ class CharacterizationDetectionCurve(BaseStage):
         enforce_null_constraint: bool = True
         optimization_source: str = "auto"
 
+        # Finite-disk null constraint. disk_weighting='physical' (the default
+        # for disk_kernel_order <= 1) constrains the exact disk leak on the
+        # disk_integral_n_radial x disk_integral_n_pa grid, the same one the
+        # reported spectro_disk_leak uses; disk_n_rings and disk_n_azimuths
+        # are then only an on/off switch (either = 0 keeps the on-axis row
+        # only). Under 'equalized' (the 80e529a proxy) they set the sample grid.
         disk_n_rings: int = PydanticField(default=3, ge=0)
         disk_n_azimuths: int = PydanticField(default=4, ge=0)
         disk_kernel_order: int = PydanticField(default=0, ge=0, le=4)
         disk_weighting: Literal["equalized", "physical"] | None = None
         disk_integral_n_radial: int = PydanticField(default=21, ge=2)
         disk_integral_n_pa: int = PydanticField(default=16, ge=1)
+        # Published disk leak vs stellar diameter, as in characterization.spectro.
+        disk_leak_vs_diameter_n: int = PydanticField(default=24, ge=0)
+        disk_leak_vs_diameter_min_mas: float = PydanticField(default=0.1, gt=0.0)
+        disk_leak_vs_diameter_max_mas: float = PydanticField(default=50.0, gt=0.0)
 
         n_dark_count_hz: float = PydanticField(default=0.0, ge=0.0)
         n_sky_background_hz: float = PydanticField(default=0.0, ge=0.0)
@@ -222,6 +239,11 @@ class CharacterizationDetectionCurve(BaseStage):
                     "disk_weighting='physical' cannot be combined with "
                     "disk_kernel_order >= 2; use disk_weighting='equalized' "
                     "for Taylor derivative constraints."
+                )
+            if self.disk_leak_vs_diameter_min_mas > self.disk_leak_vs_diameter_max_mas:
+                raise ValueError(
+                    "disk_leak_vs_diameter_min_mas must be <= "
+                    "disk_leak_vs_diameter_max_mas."
                 )
             return self
 
@@ -312,6 +334,8 @@ class CharacterizationDetectionCurve(BaseStage):
                     n_azimuths=params.disk_n_azimuths,
                     kernel_order=params.disk_kernel_order,
                     disk_weighting=disk_weighting,
+                    n_radial=params.disk_integral_n_radial,
+                    n_pa=params.disk_integral_n_pa,
                     subaperture_shape=subaperture_shape,
                     sector_bisector_angles_rad=sector_bisector_angles_rad,
                     sector_design_wavelength_m=sector_design_wavelength_m,
@@ -400,6 +424,14 @@ class CharacterizationDetectionCurve(BaseStage):
         static_leak_per_wavelength = np.empty_like(on_axis_null_per_wavelength)
         planet_throughput_per_wavelength = np.empty_like(on_axis_null_per_wavelength)
         planet_to_star_ratio_per_wavelength = np.empty_like(on_axis_null_per_wavelength)
+
+        # Per anchor: (per-arm transport-state stacks, arm combine weights),
+        # replayed at other stellar diameters after the loop.
+        anchor_disk_chips: list[tuple[list[list[np.ndarray]], Any]] = []
+        anchor_opt_grids: list[Any] = []
+        anchor_opt_stacks: list[list[list[np.ndarray]]] = []
+        anchor_opt_arms: list[Any] = []
+        candidate_valid_per: list[bool | None] = []
 
         for index, sep_mas in enumerate(separations_mas):
             separation_rad = float(sep_mas) * _RAD_PER_MAS
@@ -542,16 +574,20 @@ class CharacterizationDetectionCurve(BaseStage):
                     state, arms, detected_stellar_rate_by_wavelength_hz,
                 )
             )
+            arm_disk_stacks: dict[int, list[np.ndarray]] = {}
+
             def evaluate(
                 u_eval: np.ndarray,
                 arm_index: int = 0,
                 separation_rad: float = separation_rad,
+                arm_disk_stacks: dict[int, list[np.ndarray]] = arm_disk_stacks,
             ) -> dict[str, Any]:
                 """Leak metrics of one chip arm, its static and transport
                 factors folded into per-azimuth stacks."""
 
                 piston_cov_arm = _mc_piston_opd_covariance_m2(
                     sensitivity, params.n_modes, arm_index=arm_index,
+                    n_arms=len(arms.weights) if arms is not None else 1,
                 )
                 if arms is not None and arms.arm_az_factors is not None:
                     az_factors = arms.arm_az_factors[arm_index]
@@ -565,6 +601,7 @@ class CharacterizationDetectionCurve(BaseStage):
                     u_az_list = [u_eval]
                     mc_u_stack = u_eval
                     mc_stellar_factors = None
+                arm_disk_stacks[arm_index] = u_az_list
 
                 az_results: list[dict[str, Any]] = []
                 for u_az in u_az_list:
@@ -648,6 +685,32 @@ class CharacterizationDetectionCurve(BaseStage):
                 )
             )
             metrics = _arm_combined_with_index(evaluate, u_stack, arms_curve_combine)
+            anchor_disk_chips.append(
+                (
+                    [arm_disk_stacks[a] for a in sorted(arm_disk_stacks)],
+                    arms_curve_combine,
+                )
+            )
+            opt_grid = _optimizer_grid(
+                result=result,
+                u_stack=u_stack,
+                wavelengths_m=wavelengths_m,
+                broadband_wavelengths_m=broadband_wavelengths_m,
+                broadband_n_wavelengths=params.broadband_n_wavelengths,
+                wl_design_m=wl_design_m,
+                design_index=design_index,
+                chromaticity=_physical_mzi_chromaticity(params),
+                optimization_stellar_weights=optimization_stellar_weights,
+            )
+            anchor_opt_grids.append(opt_grid)
+            anchor_opt_stacks.append(
+                [
+                    opt_grid.stacks_for_arm(arms_curve_combine, a)
+                    for a in sorted(arm_disk_stacks)
+                ]
+            )
+            anchor_opt_arms.append(opt_grid.restrict_arms(arms_curve_combine))
+            candidate_valid_per.append(_candidate_valid(result))
             band_disk_leak_per_wl = metrics["band_disk_leak_per_wl"]
             band_metrics = metrics["band_metrics"]
             realized_spectro_floor, realized_spectro_floor_model, leak_rms = (
@@ -814,6 +877,48 @@ class CharacterizationDetectionCurve(BaseStage):
         band_bandwidth_m = _resolve_band_bandwidth_m(
             wavelengths_m, params.band_bandwidth_um,
         )
+        disk_leak_diameters_mas = _disk_leak_diameter_grid_mas(
+            state.scene.star_angular_diameter_mas, params,
+        )
+        anchor_disk_leak_per_wl_vs_diameter, disk_leak_quadrature = _disk_leak_per_wl_vs_diameter(
+            chips=anchor_disk_chips,
+            diameters_mas=disk_leak_diameters_mas,
+            positions_m=positions_m,
+            base_amplitudes=base_amplitudes,
+            spectro_idx=spectro_idx,
+            wavelengths_m=wavelengths_m,
+            sub_diameters_m=sub_diameters_m,
+            n_radial=params.disk_integral_n_radial,
+            n_pa=params.disk_integral_n_pa,
+            subaperture_shape=subaperture_shape,
+            sector_bisector_angles_rad=sector_bisector_angles_rad,
+            sector_design_wavelength_m=sector_design_wavelength_m,
+            scene_diameter_mas=state.scene.star_angular_diameter_mas,
+        )
+        (
+            anchor_optimizer_disk_leak_vs_diameter,
+            optimizer_quadrature,
+            anchor_null_constraint_leak_vs_diameter,
+        ) = _optimizer_disk_surfaces(
+            opt_grids=anchor_opt_grids,
+            arm_opt_stacks=anchor_opt_stacks,
+            arms_combine=anchor_opt_arms,
+            arms_rows=arms,
+            full_leak=anchor_disk_leak_per_wl_vs_diameter,
+            full_quadrature=disk_leak_quadrature,
+            params=params,
+            disk_weighting=disk_weighting,
+            diameters_mas=disk_leak_diameters_mas,
+            positions_m=positions_m,
+            base_amplitudes=base_amplitudes,
+            spectro_idx=spectro_idx,
+            sub_diameters_m=sub_diameters_m,
+            subaperture_shape=subaperture_shape,
+            sector_bisector_angles_rad=sector_bisector_angles_rad,
+            sector_design_wavelength_m=sector_design_wavelength_m,
+            scene_diameter_mas=state.scene.star_angular_diameter_mas,
+        )
+        opt_grid = anchor_opt_grids[0]
 
         component_name = unique_component_name(
             self.type_name,
@@ -821,6 +926,55 @@ class CharacterizationDetectionCurve(BaseStage):
             self.context.instance_id,
         )
         payload = {
+            # Static spectro leak per wavelength vs stellar diameter, each
+            # anchor on its own retuned chip (not retuned per diameter); see
+            # characterization.spectro's spectro_disk_leak_per_wl_vs_diameter.
+            # At the scene diameter each anchor's row is its
+            # spectro_static_leak_fraction_per_anchor_wavelength row, and its
+            # detected-rate weighted sum is spectro_static_leak_fraction_per_anchor.
+            "disk_leak_diameters_mas": disk_leak_diameters_mas,
+            "anchor_disk_leak_per_wl_vs_diameter": anchor_disk_leak_per_wl_vs_diameter,
+            "disk_leak_vs_diameter_n_radial": disk_leak_quadrature[:, 0].copy(),
+            "disk_leak_vs_diameter_n_pa": disk_leak_quadrature[:, 1].copy(),
+            # Knots between 0 and the scene diameter; 0 means the grid holds
+            # only those two measured endpoints, not a curve to interpolate.
+            "disk_leak_vs_diameter_n_knots": int(params.disk_leak_vs_diameter_n),
+            # Physical disk leak at the optimizer's own wavelengths per
+            # anchor, (n_anchors, n_d, n_opt), row 0 the on-axis null, and its
+            # quadrature; anchor_design_static_leak_vs_diameter reduces it as
+            # characterization.spectro does (d > 0: mean over optimizer bins;
+            # d == 0 exactly: the bin at optimizer_design_position).
+            "optimizer_wavelengths_m": opt_grid.wavelengths_m.copy(),
+            "optimizer_design_position": int(opt_grid.design_position),
+            "anchor_optimizer_disk_leak_vs_diameter": anchor_optimizer_disk_leak_vs_diameter,
+            "optimizer_disk_leak_n_radial": optimizer_quadrature[:, 0].copy(),
+            "optimizer_disk_leak_n_pa": optimizer_quadrature[:, 1].copy(),
+            "anchor_design_static_leak_vs_diameter": np.stack(
+                [
+                    _design_static_vs_diameter(
+                        disk_leak_diameters_mas, anchor_leak, opt_grid.design_position,
+                    )
+                    for anchor_leak in anchor_optimizer_disk_leak_vs_diameter
+                ]
+            ),
+            # What each anchor's null constraint measures for a star of each
+            # diameter, (n_anchors, n_d, n_opt) (see characterization.spectro's
+            # spectro_null_constraint_leak_vs_diameter). Null margin:
+            # null_floor - optimizer_null_weights @ row, binding only when
+            # enforce_null_constraint is true.
+            "optimizer_null_weights": opt_grid.null_weights.copy(),
+            "anchor_null_constraint_leak_vs_diameter": (
+                anchor_null_constraint_leak_vs_diameter
+            ),
+            # Acceptable apart from the null-margin test; None when the
+            # optimizer results do not report it. The null verdict is
+            # margin >= -null_feasibility_tolerance.
+            "spectro_candidate_valid_per_anchor": (
+                None
+                if any(v is None for v in candidate_valid_per)
+                else np.asarray(candidate_valid_per, dtype=bool)
+            ),
+            "null_feasibility_tolerance": _null_feasibility_tolerance(params.null_floor),
             "separations_mas": separations_mas.astype(np.float64, copy=True),
             "contrast_5sigma": contrast_5sigma.astype(np.float64, copy=True),
             "spectro_throughput_per_anchor": throughput_per.astype(

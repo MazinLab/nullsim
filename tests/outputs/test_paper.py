@@ -1009,24 +1009,6 @@ def test_characterization_rates_skipped_curve_cell_yields_nan_snr() -> None:
     assert (pr, lr, snr0) == (2.0, 3.0, 0.0)
 
 
-def test_assumed_star_disk_mas_uses_config_star() -> None:
-    """The disk column reports the simulated reference star (the catalog has no
-    per-host stellar radius), not a per-host angular diameter."""
-
-    from types import SimpleNamespace
-
-    from nullsim.outputs.paper import _assumed_star_disk_mas
-
-    collection = SimpleNamespace(
-        config=SimpleNamespace(
-            scene=SimpleNamespace(star=SimpleNamespace(angular_diameter_mas=1.5))
-        )
-    )
-    assert _assumed_star_disk_mas(collection) == 1.5
-    missing = SimpleNamespace(config=SimpleNamespace(scene=SimpleNamespace(star=None)))
-    assert _assumed_star_disk_mas(missing) == 0.0
-
-
 def _config(extra_stage_types: tuple[str, ...] = ()):
     stages = [{"id": "scene", "type": "scene.point_source"}]
     stages += [{"id": f"extra{i}", "type": kind} for i, kind in enumerate(extra_stage_types)]
@@ -1639,3 +1621,554 @@ def test_pdi_row_uses_matched_record_dark_port_count(tmp_path: Path) -> None:
     )
     assert out is not None
     assert out["pdi_n_dark_ports_per_arm"] == 11
+
+
+
+_AMENDED_SNAPSHOT = (
+    Path(__file__).resolve().parents[2]
+    / "nullsim/data/exoplanet_catalogs/nasa_exoplanet_archive_paperv3_corrected.csv"
+)
+_RAD_PER_MAS = np.pi / 180.0 / 3600.0e3
+
+
+def _host_diameter_mas(hostname: str) -> float:
+    import pandas as pd
+
+    from nullsim.catalogs.exoplanets import host_angular_diameter_mas, host_stars
+
+    rows = pd.read_csv(_AMENDED_SNAPSHOT, comment="#").to_dict("records")
+    return host_angular_diameter_mas(host_stars(rows)[hostname])[0]
+
+
+def _disk_test_throughput(r_rad: np.ndarray) -> np.ndarray:
+    """Dark throughput rising as r^4 off axis, like a third-order kernel null."""
+
+    r_mas = np.asarray(r_rad) / _RAD_PER_MAS
+    return 1.0e-5 + 0.3 * (1.0 - np.exp(-((r_mas / 6.0) ** 4)))
+
+
+def _survey_record(tmp_path: Path, results: Results) -> tuple[RunRecord, RunCollection]:
+    raw = _config().raw_config
+    raw["catalog"] = {
+        "exoplanets": {
+            "snapshot_path": str(_AMENDED_SNAPSHOT),
+            "retrieval_date": "2026-05-13",
+            "classification_rule_version": "kilo_paperv3",
+        }
+    }
+    config = resolve_config(raw)
+    state = _state()
+    record = RunRecord(
+        config=config,
+        result=RunResult(
+            state=replace(
+                state,
+                scene=replace(state.scene, star_angular_diameter_mas=1.0),
+                results=results,
+            ),
+            diagnostics={},
+            timings=(),
+            cache_hit_count=0,
+            config_hash="cfg",
+        ),
+        run_dir=tmp_path,
+        coord_tuple=(("scene.star.jmag", 4.0),),
+    )
+    return record, RunCollection(config=config, records=(record,), output_dir=tmp_path)
+
+
+_PERFORMANCE_PAYLOAD = {
+    "stellar_rate_hz_total": 1.0e8,
+    "dark_detected_fraction": 1.0,
+    "n_dark_ports": 11,
+    "integration_time_s": 14400.0,
+    "eps_systematic_used": 0.0,
+    "servo_bw_hz": 1000.0,
+    "with_fringe_tracking": True,
+    "sky_rate_hz_per_port": 0.0,
+    "dark_rate_hz_per_port": 0.0,
+    "null_depth_residual_effective_fraction": 0.0,
+}
+
+
+def _sensitivity_with_disk_arrays() -> dict:
+    from nullsim.physics.stellar_disk import stellar_disk_null_floor
+
+    seps = np.geomspace(0.2, 400.0, 70)
+    diameters = np.concatenate(([0.0], np.geomspace(0.1, 50.0, 24), [1.0]))
+    diameters = np.unique(diameters)
+    floors = np.array(
+        [stellar_disk_null_floor(_disk_test_throughput, d * _RAD_PER_MAS) for d in diameters]
+    )
+    floor = float(floors[diameters == 1.0][0])
+    return {
+        "separations_mas": seps,
+        "planet_throughputs": _disk_test_throughput(seps * _RAD_PER_MAS),
+        "stellar_diameter_mas": 1.0,
+        "disk_null_floor": floor,
+        "disk_floor_diameters_mas": diameters,
+        "disk_null_floor_vs_diameter": floors,
+        "effective_null_before_residual_starlight": 2.0e-5 + floor,
+        "effective_null_with_disk_by_separation": np.full(seps.shape, 2.0e-5 + floor),
+        "realized_null_depth_kilo": 2.0e-5,
+        "null_instability": 0.0,
+    }
+
+
+def test_survey_resolved_giant_host_loses_its_detection_ranking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """alf Tau (20.5 mas) ranks among the best gas giants only if its disk is
+    priced at the scene star's 1 mas; at its own diameter it drops far down."""
+
+    import nullsim.outputs.paper as paper
+
+    results = Results().add_component(
+        "performance.standard", dict(_PERFORMANCE_PAYLOAD)
+    ).add_component("sensitivity.detection_curve", _sensitivity_with_disk_arrays())
+    _, collection = _survey_record(tmp_path, results)
+
+    def giant_rank(rows: list[dict]) -> int:
+        giants = [r for r in rows if r["category"] == "Gas Giant"]
+        return 1 + [r["name"] for r in giants].index("alf Tau b")
+
+    per_host = paper._survey_rows(collection)
+    tau = next(r for r in per_host if r["name"] == "alf Tau b")
+    assert tau["star_disk_source"] == "archive_st_rad"
+    assert tau["assumed_star_disk_mas"] == pytest.approx(20.5, abs=0.1)
+
+    import nullsim.catalogs.exoplanets as catalog
+
+    monkeypatch.setattr(catalog, "host_angular_diameter_mas", lambda host: None)
+    assumed = paper._survey_rows(collection)
+    assert next(r for r in assumed if r["name"] == "alf Tau b")["star_disk_source"] == (
+        "scene_star: host radius unknown"
+    )
+    # 13th of 250 gas giants at 1 mas, far down at its own 20.5 mas.
+    assert giant_rank(assumed) <= 15
+    assert giant_rank(per_host) > 100
+    assert "per host" in _latex_exoplanet_table({"Gas Giant": per_host[:3]})
+    assert "Stellar disk" not in _latex_exoplanet_table({})
+
+
+def test_survey_characterization_reads_host_disk_from_stage_arrays(tmp_path: Path) -> None:
+    """tau Cet g's characterization leak, band and design disk columns, and
+    feasibility come from the stages' disk-vs-diameter arrays at its own
+    diameter, photon weighted per wavelength, with the realized floor kept."""
+
+    import nullsim.outputs.paper as paper
+
+    host = _host_diameter_mas("tau Cet")
+    diameters = np.array([0.0, 0.5, 1.0, host, 5.0, 50.0])
+    i_scene, i_host = 2, 3
+    n_wl = 4
+    rng = np.random.default_rng(3)
+    spectro_vs_d = np.outer(diameters**2, [1.0, 2.0, 4.0, 8.0]) * 1.0e-6 + 1.0e-7
+    rates = np.array([1.0, 3.0, 5.0, 1.0]) * 1.0e8
+    weights = rates / rates.sum()
+    anchor_seps = np.array([10.0, 30.0, 60.0, 100.0])
+    anchor_vs_d = (
+        np.einsum("a,d,l->adl", [1.0, 0.5, 0.25, 0.1], diameters**2, [1.0, 2.0, 4.0, 8.0])
+        * 1.0e-6
+        + rng.uniform(0.5, 1.5, (4, 1, n_wl)) * 1.0e-7
+    )
+    static = anchor_vs_d[:, i_scene, :] @ weights
+    floor = np.full(4, 2.0e-6)
+    curve = {
+        "separations_mas": anchor_seps,
+        "spectro_throughput_per_anchor": np.full(4, 0.4),
+        "spectro_static_leak_fraction_per_anchor": static,
+        "realized_spectro_floor_per_anchor": floor,
+        "spectro_leak_fraction_per_anchor": static + floor,
+        "optimization_success_per_anchor": np.ones(4, dtype=bool),
+        "enforce_null_constraint": True,
+        "null_floor": 1.0e-4,
+        "full_band_constraint_margin_per_anchor": 1.0e-4 - static,
+        "eps_systematic": 0.0,
+        "detected_stellar_rate_hz": float(rates.sum()),
+        "detected_stellar_rate_by_wavelength_hz": rates,
+        "disk_leak_diameters_mas": diameters,
+        "anchor_disk_leak_per_wl_vs_diameter": anchor_vs_d,
+    }
+    spectro_static = float(spectro_vs_d[i_scene] @ weights)
+    spectro = {
+        "spectro_throughput": 0.4,
+        "realized_spectro_floor": 2.0e-6,
+        "spectro_band_disk_leak": float(spectro_vs_d[i_scene].mean()),
+        "spectro_disk_leak": float(spectro_vs_d[i_scene, [1, 2]].mean()),
+        "spectro_band_static_leak_fraction": spectro_static,
+        "spectro_band_leak_fraction": spectro_static + 2.0e-6,
+        "eps_systematic": 0.0,
+        "servo_bw_hz": 1000.0,
+        "spectro_indices": np.array([1], dtype=np.intp),
+        "D": 0.0,
+        "disk_leak_diameters_mas": diameters,
+        "spectro_disk_leak_per_wl_vs_diameter": spectro_vs_d,
+        "spectro_disk_leak_wavelength_indices": np.array([1, 2]),
+        "spectro_static_leak_wavelength_weights": weights,
+    }
+    results = (
+        Results()
+        .add_component("performance.standard", dict(_PERFORMANCE_PAYLOAD))
+        .add_component("sensitivity.detection_curve", _sensitivity_with_disk_arrays())
+        .add_component("characterization.spectro", spectro)
+        .add_component("characterization.detection_curve", curve)
+    )
+    _, collection = _survey_record(tmp_path, results)
+    row = next(r for r in paper._survey_rows(collection) if r["name"] == "tau Cet g")
+
+    # Independent expectation: each anchor's static leak moves by its own
+    # photon-weighted change; the realized floor stays; linear in separation.
+    host_static = static + (anchor_vs_d[:, i_host, :] - anchor_vs_d[:, i_scene, :]) @ weights
+    leak_at_sep = np.interp(row["ang_sep_mas"], anchor_seps, host_static + floor)
+    scale = 10.0 ** (-0.4 * (row["host_jmag"] - 4.0))
+    # A payload without candidate validity: the legacy verdict is labeled.
+    assert row["star_disk_source"].startswith("archive_st_rad; characterization curve legacy")
+    assert row["char_leakage_rate"] == pytest.approx(scale * rates.sum() * leak_at_sep, rel=1e-9)
+    assert row["char_disk_leak"] == pytest.approx(spectro_vs_d[i_host].mean(), rel=1e-12)
+    assert row["char_design_disk_leak"] == pytest.approx(
+        spectro_vs_d[i_host, [1, 2]].mean(), rel=1e-12
+    )
+    assert row["char_spectro_leak_fraction"] == pytest.approx(
+        spectro_vs_d[i_host] @ weights + 2.0e-6, rel=1e-12
+    )
+
+    # Feasibility is judged at the host: an anchor whose host static leak
+    # exceeds the null floor drops out although it passed for the scene star.
+    tight = dict(curve, null_floor=float(host_static[0]) * 0.5,
+                 full_band_constraint_margin_per_anchor=float(host_static[0]) * 0.5 - static)
+    host_curve, status = paper._char_curve_at_host(tight, host, 1.0)
+    assert status.startswith("corrected")
+    scene_mask = paper._characterization_curve_feasible_mask(tight, (4,))
+    host_mask = paper._characterization_curve_feasible_mask(host_curve, (4,))
+    assert scene_mask[0] and not host_mask[0]
+
+
+def test_interp_disk_vs_diameter_tracks_analytic_two_aperture_null() -> None:
+    """On the stages' default diameter grid the interpolated disk leak of a
+    two-aperture nuller (92 m, 1.25 um) matches the analytic uniform-disk
+    leak between knots and in the unresolved limit, and a pure power law
+    is reproduced exactly."""
+
+    from scipy.special import j1
+
+    from nullsim.outputs.paper import _interp_disk_vs_diameter
+
+    def leak(theta_mas: np.ndarray) -> np.ndarray:
+        x = np.pi * 92.0 * np.asarray(theta_mas) * _RAD_PER_MAS / 1.25e-6
+        safe = np.where(x > 0.0, x, 1.0)
+        return 0.5 * (1.0 - np.where(x > 0.0, 2.0 * j1(safe) / safe, 1.0))
+
+    grid = np.unique(np.concatenate(([0.0, 1.0], np.geomspace(0.1, 50.0, 24))))
+    values = leak(grid)
+    assert _interp_disk_vs_diameter(grid, values, 1.0) == (values[grid == 1.0][0], False)
+    # The old linear segment from 0 to 0.1 mas was 20x high at 0.0049 mas.
+    for d in (0.0049, 0.05):
+        assert _interp_disk_vs_diameter(grid, values, d)[0] == pytest.approx(leak(d), rel=1e-3)
+    mids = np.sqrt(grid[1:-1] * grid[2:])
+    for d in mids[mids < 3.0]:
+        assert _interp_disk_vs_diameter(grid, values, d)[0] == pytest.approx(leak(d), rel=2e-2)
+    quartic = 1.0e-7 * grid**4 + 3.0e-6
+    for d in mids:
+        assert _interp_disk_vs_diameter(grid, quartic, d)[0] == pytest.approx(
+            1.0e-7 * d**4 + 3.0e-6, rel=1e-12
+        )
+    assert _interp_disk_vs_diameter(grid, values, 60.0) == (values[-1], True)
+
+
+@pytest.mark.parametrize("optimizer_arrays", [False, True])
+def test_host_feasibility_uses_candidate_validity_and_host_margin(
+    optimizer_arrays: bool,
+) -> None:
+    """A retune that failed only the scene star's null margin passes for a
+    smaller host that meets it, and a valid retune fails for a larger host
+    that violates it, on the curve and the scalar paths: judged by the host
+    full-band margin, or by the stage's own optimizer margin when the stage
+    publishes its optimizer-grid disk leak against diameter."""
+
+    import nullsim.outputs.paper as paper
+
+    grid = np.array([0.0, 0.5, 1.0, 2.0])
+    leak_vs_d = np.array([1.0e-7, 3.0e-7, 1.2e-6, 4.0e-6])
+    weights = np.array([1.0])
+    static = np.array([1.2e-6, 1.2e-6])
+    curve = {
+        "separations_mas": np.array([10.0, 30.0]),
+        "spectro_static_leak_fraction_per_anchor": static,
+        "realized_spectro_floor_per_anchor": np.zeros(2),
+        "spectro_leak_fraction_per_anchor": static,
+        "enforce_null_constraint": True,
+        "null_floor": 1.0e-6,
+        "full_band_constraint_margin_per_anchor": 1.0e-6 - static,
+        # Scene star failed its null margin; the candidates are otherwise fine.
+        "optimization_success_per_anchor": np.array([False, False]),
+        "spectro_candidate_valid_per_anchor": np.array([True, False]),
+        "detected_stellar_rate_by_wavelength_hz": weights,
+        "disk_leak_diameters_mas": grid,
+        "anchor_disk_leak_per_wl_vs_diameter": np.stack([leak_vs_d[:, None]] * 2),
+    }
+    if optimizer_arrays:
+        curve |= {
+            "anchor_optimizer_disk_leak_vs_diameter": curve["anchor_disk_leak_per_wl_vs_diameter"],
+            "optimizer_null_weights": weights,
+            "optimization_constraint_margin_per_anchor": 1.0e-6 - static,
+            "null_feasibility_tolerance": 1.0e-8,
+        }
+    small, _ = paper._char_curve_at_host(curve, 0.5, 1.0)
+    large, _ = paper._char_curve_at_host(curve, 2.0, 1.0)
+    assert list(paper._characterization_curve_feasible_mask(curve, (2,))) == [False, False]
+    assert list(paper._characterization_curve_feasible_mask(small, (2,))) == [True, False]
+    assert list(paper._characterization_curve_feasible_mask(large, (2,))) == [False, False]
+
+    spectro = {
+        "spectro_band_static_leak_fraction": 0.9e-6,
+        "spectro_band_leak_fraction": 0.9e-6,
+        "realized_spectro_floor": 0.0,
+        "full_band_constraint_margin": 0.1e-6,
+        "optimization_constraint_margin": 0.1e-6,
+        "optimization_success": True,
+        "spectro_candidate_valid": True,
+        "enforce_null_constraint": True,
+        "null_floor": 1.0e-6,
+        "disk_leak_diameters_mas": grid,
+        "spectro_disk_leak_per_wl_vs_diameter": (leak_vs_d * 0.75)[:, None],
+        "spectro_disk_leak_wavelength_indices": np.array([0]),
+        "spectro_static_leak_wavelength_weights": weights,
+    }
+    if optimizer_arrays:
+        spectro |= {
+            "spectro_optimizer_disk_leak_vs_diameter": spectro["spectro_disk_leak_per_wl_vs_diameter"],
+            "spectro_optimizer_null_weights": weights,
+            "spectro_null_feasibility_tolerance": 1.0e-8,
+        }
+    assert paper._characterization_component_converged(spectro)
+    large_spectro, _ = paper._char_spectro_at_host(spectro, 2.0, 1.0)
+    assert not paper._characterization_component_converged(large_spectro)
+    rescued = dict(spectro, optimization_success=False, optimization_constraint_margin=-0.5e-6)
+    small_spectro, _ = paper._char_spectro_at_host(rescued, 0.5, 1.0)
+    assert not paper._characterization_component_converged(rescued)
+    assert paper._characterization_component_converged(small_spectro)
+
+
+def _verdict_spectro(**overrides) -> dict:
+    grid = np.array([0.0, 0.5, 1.0, 2.0])
+    leak_vs_d = np.array([1.0e-7, 3.0e-7, 1.2e-6, 4.0e-6])[:, None]
+    return {
+        "spectro_band_static_leak_fraction": 1.2e-6,
+        "spectro_band_leak_fraction": 1.2e-6,
+        "realized_spectro_floor": 0.0,
+        "full_band_constraint_margin": 1.0e-6 - 1.2e-6,
+        "optimization_constraint_margin": 1.0e-6 - 1.2e-6,
+        "optimization_success": False,
+        "enforce_null_constraint": True,
+        "null_floor": 1.0e-6,
+        "disk_leak_diameters_mas": grid,
+        "spectro_disk_leak_per_wl_vs_diameter": leak_vs_d,
+        "spectro_disk_leak_wavelength_indices": np.array([0]),
+        "spectro_static_leak_wavelength_weights": np.array([1.0]),
+        "spectro_optimizer_disk_leak_vs_diameter": leak_vs_d,
+        "spectro_optimizer_null_weights": np.array([1.0]),
+        "spectro_null_feasibility_tolerance": 1.0e-8,
+        **overrides,
+    }
+
+
+def test_host_null_verdict_follows_the_stage_rule() -> None:
+    """The host verdict is the stage's: candidate valid and, only when the
+    constraint is enforced, the host optimizer margin within tolerance; the
+    margin moves only for a physical-disk constraint; an older payload keeps a
+    scene failure rejected and judges a scene success on the host full-band
+    margin."""
+
+    import nullsim.outputs.paper as paper
+
+    converged = paper._characterization_component_converged
+    # Scene failed only its null test; the 0.5 mas host meets it.
+    small, _ = paper._char_spectro_at_host(_verdict_spectro(spectro_candidate_valid=True), 0.5, 1.0)
+    assert converged(small)
+    # Not enforced: a violated host margin does not reject a valid candidate.
+    free = _verdict_spectro(spectro_candidate_valid=True, enforce_null_constraint=False)
+    large, _ = paper._char_spectro_at_host(free, 2.0, 1.0)
+    assert large["optimization_success"] and large["optimization_constraint_margin"] < -1e-6
+    # On-axis-only constraint: the margin does not move with the disk.
+    onaxis, status = paper._char_spectro_at_host(
+        _verdict_spectro(spectro_candidate_valid=True), 0.5, 1.0,
+        constraint_is_physical_disk=False,
+    )
+    assert not converged(onaxis) and "not the physical disk" in status
+    # The stage's published constraint response wins: flat in diameter for
+    # on-axis rows, so the host margin equals the scene margin.
+    flat, _ = paper._char_spectro_at_host(
+        _verdict_spectro(
+            spectro_candidate_valid=True,
+            spectro_null_constraint_leak_vs_diameter=np.full((4, 1), 1.2e-6),
+        ),
+        0.5,
+        1.0,
+    )
+    assert flat["optimization_constraint_margin"] == pytest.approx(-0.2e-6)
+    assert not converged(flat)
+    # Older payload: a scene failure stays rejected even for a smaller host...
+    legacy_fail, status = paper._char_spectro_at_host(_verdict_spectro(), 0.5, 1.0)
+    assert not converged(legacy_fail) and "validity unrecoverable" in status
+    # ...and a scene success is judged on the host full-band margin.
+    legacy_ok = _verdict_spectro(
+        optimization_success=True,
+        spectro_band_static_leak_fraction=0.9e-6,
+        spectro_band_leak_fraction=0.9e-6,
+        full_band_constraint_margin=0.1e-6,
+        optimization_constraint_margin=0.1e-6,
+    )
+    assert converged(legacy_ok)
+    assert not converged(paper._char_spectro_at_host(legacy_ok, 2.0, 1.0)[0])
+
+
+def test_design_static_leak_interpolates_each_optimizer_bin_first() -> None:
+    """Two optimizer bins with point leaks 1e-6 and 9e-6: a 0.01 mas host's
+    design static leak is their mean, not a pull toward the design bin's
+    point-source entry."""
+
+    import nullsim.outputs.paper as paper
+
+    grid = np.array([0.0, 0.1, 1.0, 2.0])
+    bins = np.array([1.0e-6, 9.0e-6]) + 1.0e-6 * grid[:, None] ** 2
+    design = np.where(grid > 0.0, bins.mean(axis=1), bins[:, 0])
+    spectro = _verdict_spectro(
+        spectro_disk_leak_per_wl_vs_diameter=bins,
+        spectro_disk_leak_wavelength_indices=np.array([0, 1]),
+        spectro_static_leak_wavelength_weights=np.array([0.5, 0.5]),
+        spectro_optimizer_disk_leak_vs_diameter=bins,
+        spectro_optimizer_null_weights=np.array([0.5, 0.5]),
+        spectro_design_static_leak_vs_diameter=design,
+        spectro_design_static_leak_fraction=float(design[2]),
+        disk_leak_diameters_mas=grid,
+    )
+    host, _ = paper._char_spectro_at_host(spectro, 0.01, 1.0)
+    assert host["spectro_design_static_leak_fraction"] == pytest.approx(5.0e-6 + 1.0e-10, rel=1e-6)
+
+
+def test_endpoint_only_disk_grid_is_not_interpolated() -> None:
+    """A surface with only the point source and the scene star applies no
+    correction between them and says so."""
+
+    import nullsim.outputs.paper as paper
+
+    spectro = _verdict_spectro(
+        disk_leak_diameters_mas=np.array([0.0, 1.0]),
+        spectro_disk_leak_per_wl_vs_diameter=np.array([[1.0e-7], [1.2e-6]]),
+    )
+    host, status = paper._char_spectro_at_host(spectro, 0.5, 1.0)
+    assert host is spectro and status == paper._ENDPOINTS_ONLY
+
+
+def test_unavailable_donor_noise_gives_no_characterization_snr() -> None:
+    """A borrowed curve whose eps cannot be split keeps no finite SNR."""
+
+    import nullsim.outputs.paper as paper
+
+    grid = np.array([0.0, 0.5, 1.0, 2.0])
+    curve = {
+        "separations_mas": np.array([10.0, 30.0]),
+        "spectro_throughput_per_anchor": np.full(2, 0.4),
+        "spectro_static_leak_fraction_per_anchor": np.full(2, 1.0e-6),
+        "realized_spectro_floor_per_anchor": np.full(2, 1.0e-6),
+        "spectro_leak_fraction_per_anchor": np.full(2, 2.0e-6),
+        "eps_systematic": 0.1,
+        "servo_bw_hz": 1000.0,
+        "detected_stellar_rate_hz": 1.0e8,
+        "detected_stellar_rate_by_wavelength_hz": np.array([1.0e8]),
+        "disk_leak_diameters_mas": grid,
+        "anchor_disk_leak_per_wl_vs_diameter": np.stack([np.array([1e-7, 3e-7, 1e-6, 4e-6])[:, None]] * 2),
+    }
+    host, status = paper._char_curve_at_host(curve, 2.0, 1.0)
+    assert "noise estimate unavailable" in status
+    _, _, snr, _ = paper._characterization_rates_for_planet(
+        record=None, char=None, char_curve=host, planet_contrast=1.0e-6,
+        planet_separation_mas=20.0, fallback_planet_rate_hz=0.0, fallback_leakage_rate_hz=0.0,
+    )
+    assert np.isnan(snr)
+    _, _, snr_scene, _ = paper._characterization_rates_for_planet(
+        record=None, char=None, char_curve=curve, planet_contrast=1.0e-6,
+        planet_separation_mas=20.0, fallback_planet_rate_hz=0.0, fallback_leakage_rate_hz=0.0,
+    )
+    assert np.isfinite(snr_scene)
+
+
+def _cell(tmp_path: Path, config, jmag: float, disk_mas: float, results: Results) -> RunRecord:
+    state = _state()
+    return RunRecord(
+        config=config,
+        result=RunResult(
+            state=replace(
+                state,
+                scene=replace(state.scene, star_angular_diameter_mas=disk_mas),
+                results=results,
+            ),
+            diagnostics={},
+            timings=(),
+            cache_hit_count=0,
+            config_hash="cfg",
+        ),
+        run_dir=tmp_path,
+        coord_tuple=(("scene.star.jmag", jmag), ("scene.star.angular_diameter_mas", disk_mas)),
+    )
+
+
+def test_survey_picks_the_retuned_cell_nearest_the_host_diameter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With cells retuned for 0.5, 2, and 4 mas stars, tau Cet (2.14 mas) takes
+    the 4 mas cell and GJ 581 (0.45 mas) the 0.5 mas cell (the smallest at or
+    above the host); alf Tau (20.5 mas) takes the largest and is labeled beyond
+    the grid; with one diameter the rows are exactly those of J-only selection."""
+
+    import pandas as pd
+
+    import nullsim.outputs.paper as paper
+
+    record, collection = _survey_record(
+        tmp_path,
+        Results()
+        .add_component("performance.standard", dict(_PERFORMANCE_PAYLOAD))
+        .add_component("sensitivity.detection_curve", _sensitivity_with_disk_arrays()),
+    )
+    config = collection.config
+
+    def results_for(disk_mas: float) -> Results:
+        sens = _sensitivity_with_disk_arrays()
+        sens["stellar_diameter_mas"] = disk_mas
+        return (
+            Results()
+            .add_component("performance.standard", dict(_PERFORMANCE_PAYLOAD))
+            .add_component("sensitivity.detection_curve", sens)
+        )
+
+    two = RunCollection(
+        config=config,
+        records=tuple(
+            _cell(tmp_path, config, 4.0, d, results_for(d)) for d in (0.5, 2.0, 4.0)
+        ),
+        output_dir=tmp_path,
+    )
+    rows = {r["name"]: r for r in paper._survey_rows(two)}
+    assert rows["tau Cet g"]["cell_disk_mas"] == 4.0
+    assert rows["GJ 581 b"]["cell_disk_mas"] == 0.5
+    assert "retuned cell 4 mas" in rows["tau Cet g"]["star_disk_source"]
+    assert rows["alf Tau b"]["cell_disk_mas"] == 4.0
+    assert "beyond the retuned grid" in rows["alf Tau b"]["star_disk_source"]
+    assert "at or above the host's diameter" in _latex_exoplanet_table(
+        {"Rocky": [rows["tau Cet g"]], "Neptune-like": [rows["GJ 581 b"]]}
+    )
+
+    one = RunCollection(
+        config=config,
+        records=tuple(_cell(tmp_path, config, j, 1.0, results_for(1.0)) for j in (4.0, 6.0)),
+        output_dir=tmp_path,
+    )
+    rows_now = pd.DataFrame(paper._survey_rows(one))
+
+    def jmag_only(collection, target_jmag, *, target_disk_mas=None):
+        return min(collection.records, key=lambda r: abs(paper._record_jmag(r) - target_jmag))
+
+    monkeypatch.setattr(paper, "_record_for_jmag", jmag_only)
+    pd.testing.assert_frame_equal(rows_now, pd.DataFrame(paper._survey_rows(one)))

@@ -135,3 +135,21 @@ def test_scipy_honors_n_wl_optimize(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert payload["optimizer_wavelength_grid_um"] == pytest.approx((1.20, 1.30))
     assert payload["optimizer_wavelength_indices"] == (0, 2)
+
+
+def test_serial_target_exit_tests_leakage_not_the_throughput_rewarded_objective() -> None:
+    """A throughput reward larger than the leakage makes the total objective
+    negative; that must not pass the null target. With an unreachable
+    target every restart runs."""
+    from tests.stages.chip_optimization.test_backends_agree import _broadband_kernel_state
+
+    params = ChipOptimizationParams(
+        n_modes=4, n_bright_ports=2, n_dark_ports=2,
+        wl_design_um=1.25, target_null_depth=1e-20,  # unreachable
+        restart_patience=0, n_restarts=3, seed=0, max_iter=10,
+        throughput_penalty_alpha=100.0,
+    )
+    stage = ChipOptimizationScipy(params=params.model_dump(), context=_ctx())
+    payload = next(iter(stage.apply(_broadband_kernel_state()).results.components.values()))
+    assert payload["optimization_loss_final"] < 0.0  # the reward dominates
+    assert payload["n_restarts_completed"] == 3

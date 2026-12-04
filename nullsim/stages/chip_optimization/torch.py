@@ -25,20 +25,30 @@ with scipy ``BFGS`` driving the line search.
 from __future__ import annotations
 
 import math
+import multiprocessing as mp
 import os
 import warnings
+from collections import OrderedDict
+from collections.abc import Callable, Iterator
+from concurrent.futures import ProcessPoolExecutor
 from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.optimize import minimize
+from scipy.optimize import OptimizeResult, minimize
+
+from nullsim.stages.chip_optimization._bfgs import minimize_bfgs
 
 from nullsim.pipeline import BaseStage, SimulationState, register_stage
 from nullsim.stages._utils import (
     mode_origin_positions_m,
     project_aperture_positions_for_pointing,
+    sector_bisector_angles_from_state,
+    sector_coupling_design_wavelength_m,
+    subaperture_shape_from_state,
 )
 from nullsim.stages.chip_optimization import (
+    _RAD_PER_MAS,
     ChipOptimizationParams,
     _canonicalize_clements_params,
     _chip_chromaticity_metadata,
@@ -48,10 +58,16 @@ from nullsim.stages.chip_optimization import (
     _delay_state_fields_from_state,
     _delay_state_metadata,
     _delay_state_uses_design_bin_trim,
+    _disk_coherence_field_stack,
+    _objective_rows_per_state,
+    _arm_wavelength_photon_weights,
+    _band_leak,
+    _converged_disk_coherence_grid,
+    _source_leak_per_wavelength,
+    _stellar_basis_needs_positions,
     _state_n_pol,
     _delay_state_transport_scales_from_state,
     _edge_weighted_spectral_weights_numpy,
-    _loss_meets_target,
     _mode_diameters_m,
     _n_params,
     _normalization_field_array,
@@ -395,6 +411,54 @@ def _chromatic_clements_unitary_ri_batched(
     )
 
 
+class _RestartJobDone(Exception):
+    """Carries one restart's result out of ``apply`` in a restart-pool child."""
+
+    def __init__(self, result: dict[str, Any]) -> None:
+        super().__init__("chip_optimization restart job finished")
+        self.result = result
+
+
+_THREAD_ENV_VARS = (
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+)
+
+
+def _restart_worker_init() -> None:
+    _lazy_import_torch().set_num_threads(1)
+
+
+def _restart_worker(
+    payload: tuple[
+        dict[str, Any], Any, SimulationState, str, NDArray[np.float64],
+        tuple[int, int] | None,
+    ],
+) -> dict[str, Any]:
+    """Run one start of one optimizer phase in a spawn child.
+
+    The child rebuilds the stage's objective from the same params and state
+    (so a compiled objective pays one warm-cache trace per child), with the
+    parent's converged disk grid, runs the BFGS from the parent's ``x0``,
+    and returns the restart result.
+    """
+
+    params, context, state, phase, x0, disk_coherence_grid = payload
+    stage = ChipOptimizationTorch(params, context)
+    stage._restart_job = (phase, np.asarray(x0, dtype=np.float64))
+    stage._disk_coherence_grid = disk_coherence_grid
+    try:
+        stage.apply(state)
+    except _RestartJobDone as done:
+        return done.result
+    raise RuntimeError(
+        f"chip_optimization.torch restart job never reached the {phase} phase."
+    )
+
+
 @register_stage
 class ChipOptimizationTorch(BaseStage):
     """Find Clements params that minimize broadband dark-port leakage (torch backend).
@@ -428,16 +492,74 @@ class ChipOptimizationTorch(BaseStage):
         required = set(self.consumes)
         if (
             _uses_disk_samples(self.params_model)
-            or self.params_model.kernel_basis == "disk_eigenmodes"
+            or self.params_model.kernel_basis != "taylor"
         ):
             required.add("scene")
         if self.params_model.warm_start_source is not None:
             required.add("results")
         return frozenset(required)
 
+    def _restart_results(
+        self,
+        phase: str,
+        x0s: list[NDArray[np.float64]],
+        run_one: Callable[[NDArray[np.float64]], dict[str, Any]],
+        state: SimulationState,
+    ) -> Iterator[dict[str, Any]]:
+        """Restart results in start order, in-process or from a spawn pool.
+
+        Both paths yield in start order and the caller applies the same
+        selection and early exits, so a deterministic objective gives the same
+        chip either way. The pool runs starts ahead of the caller; closing the
+        generator after an early exit cancels the pending ones, and a start's
+        error surfaces only if the caller reaches it, as in the serial path.
+        """
+
+        n_workers = min(int(self.params_model.n_workers), len(x0s))
+        if n_workers <= 1:
+            yield from (run_one(x0) for x0 in x0s)
+            return
+        disk_coherence_grid = getattr(self, "_disk_coherence_grid", None)
+        payloads = [
+            (self.params_model.model_dump(), self.context, state, phase, x0,
+             disk_coherence_grid)
+            for x0 in x0s
+        ]
+        # Children inherit the environment at spawn: one intra-op thread each.
+        saved = {var: os.environ.get(var) for var in _THREAD_ENV_VARS}
+        pool: ProcessPoolExecutor | None = None
+        try:
+            try:
+                os.environ.update({var: "1" for var in _THREAD_ENV_VARS})
+                pool = ProcessPoolExecutor(
+                    max_workers=n_workers,
+                    mp_context=mp.get_context("spawn"),
+                    initializer=_restart_worker_init,
+                )
+                futures = [pool.submit(_restart_worker, payload) for payload in payloads]
+            finally:
+                for var, value in saved.items():
+                    if value is None:
+                        os.environ.pop(var, None)
+                    else:
+                        os.environ[var] = value
+            # In start order, like the serial path: a start the caller's
+            # early exit never reaches cannot abort the run.
+            for future in futures:
+                yield future.result()
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
+
     def apply(self, state: SimulationState) -> SimulationState:
         params: ChipOptimizationParams = self.params_model
         torch_mod = _lazy_import_torch()
+        # A restart-pool child runs one start of one phase and returns it:
+        # its x0 comes from the parent, so it skips the warm-start fit, and
+        # the parent alone scores candidates, so it skips the scorer.
+        restart_job: tuple[str, NDArray[np.float64]] | None = getattr(
+            self, "_restart_job", None
+        )
 
         field_array = _require_field(
             state,
@@ -534,8 +656,7 @@ class ChipOptimizationTorch(BaseStage):
         active_disk_samples = _uses_disk_samples(params) and stellar_radius_rad > 0.0
         active_throughput_penalty = params.throughput_penalty_alpha > 0.0
         if (
-            params.kernel_order > 0
-            or params.kernel_basis == "disk_eigenmodes"
+            _stellar_basis_needs_positions(params, stellar_radius_rad)
             or active_disk_samples
             or active_throughput_penalty
         ) and positions_pupil is None:
@@ -547,23 +668,57 @@ class ChipOptimizationTorch(BaseStage):
                 "upstream. Set kernel_order=0, kernel_basis='taylor', disable "
                 "disk samples, and set throughput_penalty_alpha=0 for on-axis-only."
             )
+        # Every delay-state field on the detector grid, and the one disk
+        # quadrature grid shared by the disk-coherence objective rows and the
+        # deployment score. Without pupil positions or mode diameters a
+        # resolved star's disk cannot be integrated (disk_geometry False).
+        full_source_fields = _delay_state_fields_from_state(
+            state=state,
+            field_array=full_field_array,
+            params=params,
+            wavelength_grid_um=full_wavelength_grid_um,
+        )
+        if full_source_fields is None:
+            full_source_fields = full_field_array[np.newaxis, ...]
+        physical_diameters = _mode_diameters_m(state, params.n_modes)
+        disk_geometry = (
+            stellar_radius_rad > 0.0
+            and positions_pupil is not None
+            and physical_diameters is not None
+        )
+        disk_coherence_grid: tuple[int, int] | None = None
+        if restart_job is not None:
+            # A restart child takes the parent's grid (_restart_worker).
+            disk_coherence_grid = getattr(self, "_disk_coherence_grid", None)
+        elif disk_geometry:
+            disk_coherence_grid = _converged_disk_coherence_grid(
+                full_source_fields,
+                positions_pupil,
+                wavelength_grid_um=full_wavelength_grid_um,
+                sub_diameters_m=physical_diameters,
+                stellar_radius_rad=stellar_radius_rad,
+                n_radial=params.disk_coherence_n_radial,
+                n_pa=params.disk_coherence_n_pa,
+                fixed=params.disk_coherence_fixed_grid,
+                subaperture_shape=subaperture_shape_from_state(state),
+                sector_bisector_angles_rad=sector_bisector_angles_from_state(
+                    state, params.n_modes
+                ),
+                sector_design_wavelength_m=sector_coupling_design_wavelength_m(state),
+            )
+        if restart_job is None:
+            self._disk_coherence_grid = disk_coherence_grid
         if (
             params.kernel_order > 0
-            or params.kernel_basis == "disk_eigenmodes"
+            or params.kernel_basis != "taylor"
             or active_disk_samples
             or delay_state_fields is not None
         ):
             sub_diameters_m = (
-                _mode_diameters_m(state, params.n_modes)
-                if active_disk_samples
+                physical_diameters
+                if active_disk_samples or params.kernel_basis == "disk_coherence"
                 else None
             )
-            from nullsim.stages._utils import (
-                sector_bisector_angles_from_state,
-                sector_coupling_design_wavelength_m,
-                subaperture_shape_from_state,
-            )
-
             field_stack = _optimizer_null_field_stack(
                 on_axis_field=field_array,
                 params=params,
@@ -577,6 +732,7 @@ class ChipOptimizationTorch(BaseStage):
                     state, params.n_modes,
                 ),
                 sector_design_wavelength_m=sector_coupling_design_wavelength_m(state),
+                disk_coherence_grid=disk_coherence_grid,
             )
         else:
             field_stack = field_array[np.newaxis, ...]
@@ -637,10 +793,11 @@ class ChipOptimizationTorch(BaseStage):
         n_delay_states = (
             int(delay_state_fields.shape[0]) if delay_state_fields is not None else 1
         )
+        n_report_rows = _objective_rows_per_state(params, n_rows, n_delay_states)
         target_null_loss = float(params.target_null_depth) * (
             _reported_null_depth_denominator(
                 target_field_array,
-                n_objective_rows=n_rows,
+                n_objective_rows=n_report_rows,
                 n_states=n_delay_states,
             )
         )
@@ -664,6 +821,10 @@ class ChipOptimizationTorch(BaseStage):
         tracker_phase_scales_t = None
         tracker_theta_offsets_t = None
         tracker_kappas_t = None
+        # Set when an active regularizer spans several wavelengths: only the
+        # broadband phase optimizes such a term, so a bootstrap chip may not
+        # end the run early (the same reason broadband_refine=False raises).
+        multichannel_regularizer = False
         if tracker_active:
             tracker_basis = _tracker_piston_basis_from_state(state, params.n_modes)
             use_grouped_channels = bool(
@@ -749,6 +910,7 @@ class ChipOptimizationTorch(BaseStage):
                     int(params.tracker_observability_n_spectral_channels),
                 )
                 tracker_channel_groups = None
+            multichannel_regularizer |= tracker_wave_idx_np.size > 1
             if not params.broadband_refine and tracker_wave_idx_np.size > 1:
                 raise ValueError(
                     "chip_optimization.torch: tracker_observability_n_spectral_channels "
@@ -933,6 +1095,7 @@ class ChipOptimizationTorch(BaseStage):
                 len(wavelength_grid_um),
                 int(params.amplitude_mismatch_n_spectral_channels),
             )
+            multichannel_regularizer |= amplitude_mismatch_wave_idx_np.size > 1
             if not params.broadband_refine and amplitude_mismatch_wave_idx_np.size > 1:
                 raise ValueError(
                     "chip_optimization.torch: amplitude_mismatch_n_spectral_channels "
@@ -1005,6 +1168,7 @@ class ChipOptimizationTorch(BaseStage):
                     int(params.amplitude_observability_n_spectral_channels),
                 )
             )
+            multichannel_regularizer |= amplitude_observability_wave_idx_np.size > 1
             if (
                 not params.broadband_refine
                 and amplitude_observability_wave_idx_np.size > 1
@@ -1086,6 +1250,7 @@ class ChipOptimizationTorch(BaseStage):
                 len(wavelength_grid_um),
                 int(params.joint_observability_n_spectral_channels),
             )
+            multichannel_regularizer |= joint_wave_idx_np.size > 1
             if not params.broadband_refine and joint_wave_idx_np.size > 1:
                 raise ValueError(
                     "chip_optimization.torch: "
@@ -1107,15 +1272,30 @@ class ChipOptimizationTorch(BaseStage):
                 joint_field_source,
                 joint_n_field_states,
             ) = _selected_field_tensors(joint_wave_idx_np)
-            # Rows per delay state: each state is its own response matrix.
-            joint_n_rows = int(joint_idx_np.size) * int(joint_wave_idx_np.size)
+            # Rows per delay state: each state is its own response matrix,
+            # with one row per port, wavelength, and polarization arm.
+            joint_n_rows = (
+                int(joint_idx_np.size)
+                * int(joint_wave_idx_np.size)
+                * int(joint_field_r_sel.shape[2])
+            )
+            # A dark arm contributes zero rows and proportional arms repeat the
+            # same response directions, so the structural rank is bounded by
+            # ports x (linearly independent arm fields, summed over channels).
+            joint_arm_rows, joint_arm_separation = _min_independent_arm_rows(
+                joint_field_r_sel.detach().cpu().numpy(),
+                joint_field_i_sel.detach().cpu().numpy(),
+                n_states=joint_n_field_states,
+            )
+            joint_rank_bound = int(joint_idx_np.size) * joint_arm_rows
             joint_n_columns = 2 * int(amplitude_basis.chip_basis.shape[1])
-            if joint_n_rows < joint_n_columns:
+            if joint_rank_bound < joint_n_columns:
                 raise ValueError(
                     "chip_optimization.torch joint observability is rank-deficient "
-                    "by construction: selected ports × spectral channels gives "
-                    f"{joint_n_rows} rows per delay state for {joint_n_columns} "
-                    "phase+amplitude modes. Increase "
+                    "by construction: selected ports x spectral channels x "
+                    "independent polarization-arm fields bounds the rank at "
+                    f"{joint_rank_bound} per delay state ({joint_n_rows} physical "
+                    f"rows) for {joint_n_columns} phase+amplitude modes. Increase "
                     "joint_observability_n_spectral_channels, select more ports, "
                     "or disable the joint observability regularizer."
                 )
@@ -1160,6 +1340,16 @@ class ChipOptimizationTorch(BaseStage):
                 "joint_observability_field_source": joint_field_source,
                 "joint_observability_n_field_states": joint_n_field_states,
                 "joint_observability_n_rows": joint_n_rows,
+                "joint_observability_structural_rank_bound": joint_rank_bound,
+                # Smallest orthogonal component between two arm fields counted
+                # as distinct (unit norm; inf with one arm). Small values mean
+                # the rank bound holds only through ill-conditioned rows.
+                "joint_observability_min_arm_field_separation": float(
+                    joint_arm_separation
+                ),
+                "joint_observability_power_floor_fraction": float(
+                    params.joint_observability_power_floor_fraction
+                ),
                 "joint_observability_n_columns": joint_n_columns,
                 "joint_observability_model": (
                     "Count-free Poisson Fisher topology proxy: stack "
@@ -1341,6 +1531,9 @@ class ChipOptimizationTorch(BaseStage):
                         params.amplitude_observability_min_singular_per_fractional_intensity
                     ),
                     eps=float(params.amplitude_observability_eps),
+                    power_floor_fraction=float(
+                        params.amplitude_observability_power_floor_fraction
+                    ),
                     torch_mod=torch_mod,
                 )
             joint_observability_loss = torch_mod.zeros(
@@ -1376,6 +1569,9 @@ class ChipOptimizationTorch(BaseStage):
                                 params.joint_observability_min_singular_per_scaled_mode
                             ),
                             eps=float(params.joint_observability_eps),
+                            power_floor_fraction=float(
+                                params.joint_observability_power_floor_fraction
+                            ),
                             torch_mod=torch_mod,
                         )
                     )
@@ -1399,6 +1595,9 @@ class ChipOptimizationTorch(BaseStage):
                                 params.joint_observability_crlb_target_per_scaled_mode
                             ),
                             eps=float(params.joint_observability_eps),
+                            power_floor_fraction=float(
+                                params.joint_observability_power_floor_fraction
+                            ),
                             torch_mod=torch_mod,
                         )
                     )
@@ -1458,7 +1657,7 @@ class ChipOptimizationTorch(BaseStage):
                 _joint_observability_crlb_loss,
                 _joint_science_guard_loss,
             ) = _objective_components(params_t)
-            return total
+            return total, _leakage_loss
 
         # KILO chip_torch.py L352-358: torch.compile fuses the per-column
         # Clements loop + per-wavelength sum into one graph. KILO benched
@@ -1477,7 +1676,7 @@ class ChipOptimizationTorch(BaseStage):
         def _obj_np(x: NDArray[np.float64]) -> float:
             with torch_mod.no_grad():
                 p_t = torch_mod.from_numpy(np.asarray(x, dtype=np.float64)).to(device)
-                return float(_obj_fn(p_t).item())
+                return float(_obj_fn(p_t)[0].item())
 
         def _objective_components_np(x: NDArray[np.float64]) -> dict[str, float]:
             with torch_mod.no_grad():
@@ -1528,16 +1727,40 @@ class ChipOptimizationTorch(BaseStage):
             # (loss, grad) from ONE forward+backward saves the duplicate
             # forward — ~33% of the dominant cost at ~35k grad evals/cell
             # (review 2026-06-10 Issue 31).
-            p_t = (
-                torch_mod.from_numpy(np.asarray(x, dtype=np.float64))
-                .to(device)
-                .requires_grad_(True)
-            )
-            loss = _obj_fn(p_t)
+            x = np.asarray(x, dtype=np.float64)
+            p_t = torch_mod.from_numpy(x).to(device).requires_grad_(True)
+            loss, leakage_loss = _obj_fn(p_t)
             loss.backward()
+            # The convergence-history callback reads the leakage at the
+            # accepted iterate from here instead of re-running the eager
+            # objective components every iteration.
+            if params.capture_convergence_history:
+                _leakage_by_x[x.tobytes()] = float(leakage_loss.detach().item())
+                while len(_leakage_by_x) > 8:
+                    _leakage_by_x.popitem(last=False)
             return (
                 float(loss.item()),
                 p_t.grad.detach().cpu().numpy().astype(np.float64),
+            )
+
+        _leakage_by_x: OrderedDict[bytes, float] = OrderedDict()
+
+        def _run_bfgs(
+            fun: Callable[[NDArray[np.float64]], tuple[float, NDArray[np.float64]]],
+            x0: NDArray[np.float64],
+            maxiter: int,
+            callback: Callable[..., Any] | None = None,
+        ) -> OptimizeResult:
+            # KILO uses full-Hessian BFGS (kilo/chip.py:1180,1212); the
+            # L-BFGS-B low-memory approximation lands the 576-dim multi-modal
+            # kernel-null basin selection in a different place from the same
+            # init (Tier 3.2).
+            return minimize_bfgs(
+                fun,
+                x0,
+                maxiter=int(maxiter),
+                callback=callback,
+                implementation=params.bfgs_implementation,
             )
 
         def _tracker_singular_values_for_params_np(
@@ -1576,43 +1799,174 @@ class ChipOptimizationTorch(BaseStage):
                 )
                 return singular_t.detach().cpu().numpy().astype(np.float64, copy=False)
 
-        def _candidate_selection_key(
-            x: NDArray[np.float64],
-            objective_loss: float,
-            leakage_loss: float,
-            null_field_array: NDArray[np.complex128],
-            n_objective_rows: int,
-        ) -> tuple[float, ...]:
-            if not params.tracker_observability_rank_priority or not tracker_active:
-                return (float(objective_loss),)
-            singular_values = _tracker_singular_values_for_params_np(x)
-            floor = float(params.tracker_observability_min_singular_per_nm)
-            n_dof = int(tracker_basis.chip_basis.shape[1])
-            if not np.all(np.isfinite(singular_values)):
-                return (
-                    float(n_dof),
-                    1.0,
-                    float("inf"),
-                    float("inf"),
-                    float(objective_loss),
-                    float("inf"),
-                    float("inf"),
-                )
-            reported_null = _reported_null_depth_for_target(
-                leakage_loss,
-                null_field_array,
-                n_objective_rows=n_objective_rows,
-                n_states=n_delay_states,
+        # Deployment score, built in the selecting process only. A candidate
+        # is scored as deployed: DAC-quantized (unwrapped, as published),
+        # on every detector-grid bin, with sensitivity.detection_curve's
+        # reduction. Per delay state, arm, and bin the leak is the source's
+        # power in a port set over the transported on-axis stellar power;
+        # states average, and arms combine per bin by photon share. Sources
+        # are the on-axis field and the scene star's disk-coherence rows.
+        # The selection null is the band disk-integrated null on the dark
+        # ports, or the on-axis null, named as such, when a resolved star's
+        # disk cannot be integrated. Restart selection, both target exits,
+        # and the published target flag all use it.
+        rank_priority = bool(params.tracker_observability_rank_priority and tracker_active)
+        if restart_job is None:
+            n_pol_full = int(full_field_array.shape[2])
+            full_on_axis_sources = full_source_fields[:, np.newaxis, ...]
+            full_reference_power = np.sum(np.abs(full_source_fields) ** 2, axis=1)
+            arm_wl_weights = _arm_wavelength_photon_weights(
+                state, full_wavelength_grid_um, n_pol_full
             )
+            full_disk_sources: NDArray[np.complex128] | None = None
+            if disk_geometry:
+                disk_rows = [
+                    _disk_coherence_field_stack(
+                        source,
+                        positions_pupil,
+                        wavelength_grid_um=full_wavelength_grid_um,
+                        sub_diameters_m=physical_diameters,
+                        stellar_radius_rad=stellar_radius_rad,
+                        n_radial=disk_coherence_grid[0],
+                        n_pa=disk_coherence_grid[1],
+                        grid_checked=True,
+                        subaperture_shape=subaperture_shape_from_state(state),
+                        sector_bisector_angles_rad=sector_bisector_angles_from_state(
+                            state, params.n_modes
+                        ),
+                        sector_design_wavelength_m=sector_coupling_design_wavelength_m(
+                            state
+                        ),
+                    )
+                    for source in full_source_fields
+                ]
+                full_disk_sources = np.zeros(
+                    (len(disk_rows), max(rows.shape[0] for rows in disk_rows))
+                    + full_field_array.shape,
+                    dtype=np.complex128,
+                )
+                for index, rows in enumerate(disk_rows):
+                    full_disk_sources[index, : rows.shape[0]] = rows
+            disk_available = disk_geometry or stellar_radius_rad <= 0.0
+            selection_null_metric = (
+                "disk_integrated" if disk_available else "on_axis_fallback"
+            )
+            full_scales_t = torch_mod.from_numpy(
+                _phase_scale_factors_numpy(
+                    wavelength_grid_um=full_wavelength_grid_um,
+                    wl_design_um=params.wl_design_um,
+                    chromaticity_params=params,
+                    rescale_per_wavelength=True,
+                )
+            ).to(device)
+            full_theta_offsets_t = torch_mod.from_numpy(
+                _theta_offsets_numpy(
+                    wavelength_grid_um=full_wavelength_grid_um,
+                    wl_design_um=params.wl_design_um,
+                    chromaticity_params=params,
+                    apply_chromaticity=True,
+                )
+            ).to(device)
+            full_kappas_np = _coupler_kappa_numpy(
+                wavelength_grid_um=full_wavelength_grid_um,
+                wl_design_um=params.wl_design_um,
+                chromaticity_params=params,
+                apply_chromaticity=True,
+            )
+            full_kappas_t = (
+                None
+                if full_kappas_np is None
+                else torch_mod.from_numpy(full_kappas_np).to(device)
+            )
+
+        def _deployed_score(x: NDArray[np.float64]) -> dict[str, Any]:
+            """Score of the chip ``x`` deploys as (per-bin leaks and the
+            selection null); see the comment above."""
+
+            deployed_x = _quantize_phases(np.asarray(x, dtype=np.float64), params.dac_bits)
+            with torch_mod.no_grad():
+                u_r_f, u_i_f = _chromatic_clements_unitary_ri_batched(
+                    torch_mod.from_numpy(deployed_x).to(device),
+                    params.n_modes,
+                    phase_scales_t=full_scales_t,
+                    theta_offsets_t=full_theta_offsets_t,
+                    kappa_t=full_kappas_t,
+                    torch_mod=torch_mod,
+                )
+            u_full = (u_r_f.cpu().numpy() + 1j * u_i_f.cpu().numpy()).transpose(1, 2, 0)
+            port_sets = (dark_idx, null_idx)
+            on_axis, constrained_on_axis = _source_leak_per_wavelength(
+                u_full, full_on_axis_sources, full_reference_power, arm_wl_weights, port_sets
+            )
+            if full_disk_sources is not None:
+                disk, constrained_disk = _source_leak_per_wavelength(
+                    u_full, full_disk_sources, full_reference_power, arm_wl_weights,
+                    port_sets,
+                )
+            elif disk_available:  # point source: the disk is the on-axis field
+                disk, constrained_disk = on_axis, constrained_on_axis
+            else:
+                disk = constrained_disk = None
+            return {
+                "deployed_x": deployed_x,
+                "on_axis": on_axis,
+                "disk": disk,
+                "constrained_on_axis": constrained_on_axis,
+                "constrained_disk": constrained_disk,
+                "selection_null": _band_leak(
+                    on_axis if disk is None else disk, arm_wl_weights
+                ),
+            }
+
+        def _candidate_selection_key(
+            score: dict[str, Any],
+            objective_loss: float,
+        ) -> tuple[float, ...]:
+            """Restart ordering, one rule for both restart loops: the deployed
+            selection null meets the target; then, with tracker rank priority,
+            the tracker criteria (rank deficit, CRLB miss and excess); then the
+            deployed selection null; then the objective loss."""
+
+            physical_null = float(score["selection_null"])
+            null_miss = 0.0 if physical_null <= float(params.target_null_depth) else 1.0
+            if not rank_priority:
+                return (null_miss, physical_null, float(objective_loss))
             return _tracker_rank_priority_selection_key(
-                singular_values_per_nm=singular_values,
-                n_dof=n_dof,
-                min_singular_per_nm=floor,
+                singular_values_per_nm=_tracker_singular_values_for_params_np(
+                    score["deployed_x"]
+                ),
+                n_dof=int(tracker_basis.chip_basis.shape[1]),
+                min_singular_per_nm=float(params.tracker_observability_min_singular_per_nm),
                 crlb_target_nm=float(params.tracker_observability_crlb_target_nm),
                 objective_loss=objective_loss,
-                normalized_null=reported_null,
+                normalized_null=physical_null,
                 target_null_depth=float(params.target_null_depth),
                 eps=float(params.tracker_observability_eps),
+            )
+
+        # Positions in the selection key of its discrete flags and of the
+        # deployed null (``_tracker_rank_priority_selection_key`` layout).
+        # Discrete flags lead the key: the null-target miss and, with rank
+        # priority, the rank deficit and CRLB miss.
+        key_n_flags = 3 if rank_priority else 1
+        selection_key_fields = (
+            ("null_miss", "rank_deficit", "crlb_miss", "crlb_excess",
+             "selection_null", "solver_objective", "crlb_rms_nm")
+            if rank_priority
+            else ("null_miss", "selection_null", "solver_objective")
+        )
+
+        def _key_meets_exit(key: tuple[float, ...]) -> bool:
+            """Stop restarting: the deployed null meets the target and, with
+            rank priority, the tracker has full rank."""
+
+            return key[0] == 0.0 and (not rank_priority or key[1] == 0.0)
+
+        def _key_resets_patience(
+            key: tuple[float, ...], best: tuple[float, ...] | None
+        ) -> bool:
+            return _selection_key_resets_patience(
+                key, best, n_flags=key_n_flags, reltol=params.restart_patience_reltol
             )
 
         # KILO chip.py L1100-1160 restart-loop pattern (now also used by
@@ -1656,13 +2010,16 @@ class ChipOptimizationTorch(BaseStage):
             tp_field_i_t = None
             tp_alpha = 0.0
 
-        warm_start_arr, warm_start_metadata = _resolve_external_warm_start(
-            state=state,
-            params=params,
-            wavelength_grid_um=wavelength_grid_um,
-            torch_mod=torch_mod,
-            device=device,
-        )
+        if restart_job is None:
+            warm_start_arr, warm_start_metadata = _resolve_external_warm_start(
+                state=state,
+                params=params,
+                wavelength_grid_um=wavelength_grid_um,
+                torch_mod=torch_mod,
+                device=device,
+            )
+        else:
+            warm_start_arr, warm_start_metadata = None, {}
 
         # Single-lambda bootstrap (KILO natural_design.py L555-585).
         # At M=24 with kernel-null rows, BFGS-from-Haar lands in shallow
@@ -1672,7 +2029,11 @@ class ChipOptimizationTorch(BaseStage):
         # at wl_design alone (no per-wavelength rescaling), then uses
         # those params as the warm-start so the broadband solve only has
         # to refine the band edges.
-        if params.single_lambda_bootstrap and n_wl > 1:
+        if (
+            params.single_lambda_bootstrap
+            and n_wl > 1
+            and (restart_job is None or restart_job[0] == "bootstrap")
+        ):
             # Build a SINGLE-wavelength version of the objective: same
             # field stack, same dark indices, scale=1 (no rescaling).
             bs_inv_norm = 1.0
@@ -1685,7 +2046,7 @@ class ChipOptimizationTorch(BaseStage):
             bs_target_null_loss = float(params.target_null_depth) * float(
                 _reported_null_depth_denominator(
                     bs_target_field_array,
-                    n_objective_rows=n_rows,
+                    n_objective_rows=n_report_rows,
                     n_states=n_delay_states,
                 )
             )
@@ -1880,6 +2241,9 @@ class ChipOptimizationTorch(BaseStage):
                                 params.amplitude_observability_min_singular_per_fractional_intensity
                             ),
                             eps=float(params.amplitude_observability_eps),
+                            power_floor_fraction=float(
+                                params.amplitude_observability_power_floor_fraction
+                            ),
                             torch_mod=torch_mod,
                         )
                     )
@@ -1922,6 +2286,9 @@ class ChipOptimizationTorch(BaseStage):
                                     params.joint_observability_min_singular_per_scaled_mode
                                 ),
                                 eps=float(params.joint_observability_eps),
+                                power_floor_fraction=float(
+                                    params.joint_observability_power_floor_fraction
+                                ),
                                 torch_mod=torch_mod,
                             )
                         )
@@ -1953,6 +2320,9 @@ class ChipOptimizationTorch(BaseStage):
                                     params.joint_observability_crlb_target_per_scaled_mode
                                 ),
                                 eps=float(params.joint_observability_eps),
+                                power_floor_fraction=float(
+                                    params.joint_observability_power_floor_fraction
+                                ),
                                 torch_mod=torch_mod,
                             )
                         )
@@ -2091,93 +2461,119 @@ class ChipOptimizationTorch(BaseStage):
                 int(master_rng.integers(0, 2**31 - 1))
                 for _ in range(params.bootstrap_n_restarts)
             ]
+            bs_x0s = [
+                warm_start_arr
+                if bs_index == 0 and warm_start_arr is not None
+                else _sample_initial_params(
+                    np.random.default_rng(bs_seed),
+                    n_modes=params.n_modes,
+                    minimal_branch_init=bool(params.minimal_branch_init),
+                )
+                for bs_index, bs_seed in enumerate(bs_seeds)
+            ]
+
+            def _bootstrap_restart(x0: NDArray[np.float64]) -> dict[str, Any]:
+                # With capture_convergence_history, record (nfev, objective)
+                # and (nfev, null) per iteration as the broadband phase does,
+                # on the bootstrap's single-wavelength objective, so a
+                # bootstrap delivery can publish them.
+                history: list[tuple[int, float]] | None = None
+                null_history: list[tuple[int, float]] | None = None
+                callback = None
+                fun = _bs_obj_and_grad_np
+                if params.capture_convergence_history:
+                    nfev_counter = [0]
+                    history, null_history = [], []
+
+                    def fun(
+                        x: NDArray[np.float64],
+                    ) -> tuple[float, NDArray[np.float64]]:
+                        nfev_counter[0] += 1
+                        return _bs_obj_and_grad_np(x)
+
+                    def record(x: NDArray[np.float64], objective: float | None) -> None:
+                        components = _bs_components_np(x)
+                        if objective is None:
+                            objective = components["optimization_objective_final"]
+                        history.append((nfev_counter[0], float(objective)))
+                        null_history.append((
+                            nfev_counter[0],
+                            _reported_null_depth_for_target(
+                                components["optimization_leakage_loss_final"],
+                                bs_target_field_array,
+                                n_objective_rows=n_report_rows,
+                                n_states=n_delay_states,
+                            ),
+                        ))
+
+                    def callback(intermediate_result: OptimizeResult) -> None:
+                        record(intermediate_result.x, intermediate_result.fun)
+
+                    record(x0, None)
+                res = _run_bfgs(fun, x0, params.bootstrap_max_iter, callback)
+                return {
+                    "x": np.asarray(res.x, dtype=np.float64),
+                    "fun": float(res.fun),
+                    "nit": int(getattr(res, "nit", 0)),
+                    "success": bool(getattr(res, "success", False)),
+                    "message": str(getattr(res, "message", "")),
+                    "history": history,
+                    "null_history": null_history,
+                }
+
+            if restart_job is not None:
+                raise _RestartJobDone(_bootstrap_restart(restart_job[1]))
             bs_best_loss = math.inf
-            bs_best_leakage_loss = math.inf
             bs_best_x: NDArray[np.float64] | None = None
+            bs_best_out: dict[str, Any] | None = None
             bs_best_selection_key: tuple[float, ...] | None = None
             bs_n_no_improve = 0
-            for bs_index, bs_seed in enumerate(bs_seeds):
-                if bs_index == 0 and warm_start_arr is not None:
-                    x0 = warm_start_arr
-                else:
-                    x0 = _sample_initial_params(
-                        np.random.default_rng(bs_seed),
-                        n_modes=params.n_modes,
-                        minimal_branch_init=bool(params.minimal_branch_init),
-                    )
-                bs_res = minimize(
-                    _bs_obj_and_grad_np,
-                    x0,
-                    jac=True,
-                    # KILO uses full-Hessian BFGS (kilo/chip.py:1180,1212);
-                    # the L-BFGS-B low-memory approximation lands the
-                    # 576-dim multi-modal kernel-null basin selection
-                    # in a different place from the same init, which is
-                    # the dominant cause of "same algorithm, different
-                    # null floor" runs. Switched in Tier 3.2.
-                    method="BFGS",
-                    options={"maxiter": params.bootstrap_max_iter},
-                )
-                loss = float(bs_res.fun)
-                candidate_x = np.asarray(bs_res.x, dtype=np.float64)
-                if not np.isfinite(loss) or not np.all(np.isfinite(candidate_x)):
-                    continue
-                candidate_components = _bs_components_np(candidate_x)
-                candidate_leakage_loss = float(
-                    candidate_components["optimization_leakage_loss_final"]
-                )
-                if not np.isfinite(candidate_leakage_loss):
-                    continue
-                candidate_key = _candidate_selection_key(
-                    candidate_x,
-                    loss,
-                    candidate_leakage_loss,
-                    bs_target_field_array,
-                    n_rows,
-                )
-                patience_improved = (
-                    bs_best_selection_key is None
-                    or loss < bs_best_loss * (1.0 - params.restart_patience_reltol)
-                )
-                # KILO-style patience: bail the restart loop when the deep
-                # basin has been found and subsequent restarts aren't
-                # meaningfully improving (matches the broadband-refine
-                # check below and KILO chip.py L1257-1269). Without this,
-                # bootstrap_n_restarts=5 always runs all 5 even after
-                # restart 1 has landed the deep basin.
-                improved = (
-                    bs_best_selection_key is None
-                    or candidate_key < bs_best_selection_key
-                )
-                if improved:
-                    bs_best_selection_key = candidate_key
-                    bs_best_loss = loss
-                    bs_best_x = candidate_x
-                    bs_best_leakage_loss = _bs_components_np(bs_best_x)[
-                        "optimization_leakage_loss_final"
-                    ]
-                bs_n_no_improve = (
-                    0
-                    if (patience_improved or params.tracker_observability_rank_priority and improved)
-                    else bs_n_no_improve + 1
-                )
-                if _loss_meets_target(
-                    bs_best_leakage_loss,
-                    bs_target_field_array,
-                    params.target_null_depth,
-                    n_objective_rows=n_rows,
-                    n_states=n_delay_states,
-                ) and (
-                    not params.tracker_observability_rank_priority
-                    or bs_best_selection_key is None
-                    or bs_best_selection_key[0] == 0.0
-                ):
-                    break
-                if (
-                    params.restart_patience > 0
-                    and bs_n_no_improve >= params.restart_patience
-                ):
-                    break
+            bs_results = self._restart_results(
+                "bootstrap", bs_x0s, _bootstrap_restart, state
+            )
+            try:
+                for bs_out in bs_results:
+                    loss = bs_out["fun"]
+                    candidate_x = bs_out["x"]
+                    finite = np.isfinite(loss) and np.all(np.isfinite(candidate_x))
+                    if finite:
+                        finite = np.isfinite(float(
+                            _bs_components_np(candidate_x)["optimization_leakage_loss_final"]
+                        ))
+                    if finite:
+                        candidate_key = _candidate_selection_key(
+                            _deployed_score(candidate_x), loss
+                        )
+                        # KILO-style patience: bail the restart loop when the
+                        # deep basin has been found and subsequent restarts
+                        # aren't meaningfully improving (matches the
+                        # broadband-refine check below and KILO chip.py
+                        # L1257-1269).
+                        bs_n_no_improve = (
+                            0
+                            if _key_resets_patience(candidate_key, bs_best_selection_key)
+                            else bs_n_no_improve + 1
+                        )
+                        if (
+                            bs_best_selection_key is None
+                            or candidate_key < bs_best_selection_key
+                        ):
+                            bs_best_selection_key = candidate_key
+                            bs_best_loss = loss
+                            bs_best_x = candidate_x
+                            bs_best_out = bs_out
+                        if _key_meets_exit(bs_best_selection_key):
+                            break
+                    else:
+                        bs_n_no_improve += 1
+                    if (
+                        params.restart_patience > 0
+                        and bs_best_selection_key is not None
+                        and bs_n_no_improve >= params.restart_patience
+                    ):
+                        break
+            finally:
+                bs_results.close()  # cancel pending starts, shut the pool down
             warm_start_arr = bs_best_x
 
         # Validation: broadband_refine=False only makes sense when
@@ -2202,159 +2598,170 @@ class ChipOptimizationTorch(BaseStage):
         best_convergence_history: tuple[tuple[int, float], ...] | None = None
         best_null_history: tuple[tuple[int, float], ...] | None = None
         n_restarts_completed = 0
-        if not params.broadband_refine:
+        delivered_phase = "broadband"
+        # A bootstrap winner that already satisfies the exit rule is deployed
+        # as is: the broadband loop would only compare post-BFGS endpoints and
+        # could replace it with a worse one. It is not otherwise carried into
+        # the broadband comparison: with rank priority the tracker flags rank
+        # ahead of the null, so a chip tuned at one wavelength with better
+        # flags but a poor band null could win there.
+        bootstrap_meets_exit = (
+            not multichannel_regularizer
+            and "bs_best_selection_key" in locals()
+            and bs_best_selection_key is not None
+            and _key_meets_exit(bs_best_selection_key)
+        )
+        if not params.broadband_refine or bootstrap_meets_exit:
             best_x = warm_start_arr
-            if "bs_best_loss" in locals():
+            if "bs_best_out" in locals() and bs_best_out is not None:
+                delivered_phase = "bootstrap"
                 best_loss = float(bs_best_loss)
-                best_iterations = params.bootstrap_max_iter
+                best_selection_key = bs_best_selection_key
+                best_iterations = int(bs_best_out["nit"])
+                best_success = bool(bs_best_out["success"])
+                best_message = bs_best_out["message"]
+                if bs_best_out["history"] is not None:
+                    best_convergence_history = tuple(bs_best_out["history"])
+                    best_null_history = tuple(bs_best_out["null_history"])
             else:
+                delivered_phase = "external_warm_start"
                 best_loss = _obj_np(warm_start_arr)
                 best_iterations = 0
-            best_success = True
-            best_message = "bootstrap_warm_start"
+                best_success = True
+                best_message = "external warm start, no solve"
         else:
             best_x = None
             best_loss = math.inf
-            best_leakage_loss = math.inf
             best_iterations = 0
             n_no_improve = 0
             # DAC quantization is applied at the design wavelength only; the torch
             # autograd path skips it inside the loss (non-differentiable). We
             # quantize the final iterate post-hoc, matching the kernel-stage rule.
-            for k, seed in enumerate(restart_seeds):
-                if k == 0 and warm_start_arr is not None:
-                    x0 = warm_start_arr
-                else:
-                    x0 = _sample_initial_params(
-                        np.random.default_rng(seed),
-                        n_modes=params.n_modes,
-                        minimal_branch_init=bool(params.minimal_branch_init),
-                    )
+            x0s = [
+                warm_start_arr
+                if k == 0 and warm_start_arr is not None
+                else _sample_initial_params(
+                    np.random.default_rng(seed),
+                    n_modes=params.n_modes,
+                    minimal_branch_init=bool(params.minimal_branch_init),
+                )
+                for k, seed in enumerate(restart_seeds)
+            ]
+
+            def _broadband_restart(x0: NDArray[np.float64]) -> dict[str, Any]:
                 # capture_convergence_history: record (nfev, loss) per BFGS
-                # iteration. Pre-fix the torch backend silently ignored the
-                # flag and the debug-report panel always claimed "history
-                # not captured" (review 2026-06-10 Issue 9).
-                # The objective is dimensional and goes negative with the
-                # throughput reward, so the published null (leakage only,
-                # reported convention) is recorded beside it (Issue 23).
-                restart_history: list[tuple[int, float]] | None = None
-                restart_null_history: list[tuple[int, float]] | None = None
-                restart_callback = None
-                restart_obj = _obj_and_grad_np
+                # iteration (review 2026-06-10 Issue 9). The objective is
+                # dimensional and goes negative with the throughput reward,
+                # so the published null (leakage only, reported convention)
+                # is recorded beside it (Issue 23). Both come from the
+                # evaluation the optimizer already made at the accepted
+                # iterate; the eager components are recomputed only when
+                # that evaluation is not cached.
+                history: list[tuple[int, float]] | None = None
+                null_history: list[tuple[int, float]] | None = None
+                callback = None
+                fun = _obj_and_grad_np
                 if params.capture_convergence_history:
                     nfev_counter = [0]
-                    restart_history = []
-                    restart_null_history = []
+                    history = []
+                    null_history = []
 
-                    def restart_obj(
+                    def fun(
                         x: NDArray[np.float64],
-                        _counter: list[int] = nfev_counter,
                     ) -> tuple[float, NDArray[np.float64]]:
-                        _counter[0] += 1
+                        nfev_counter[0] += 1
                         return _obj_and_grad_np(x)
 
-                    def restart_callback(
-                        xk: NDArray[np.float64],
-                        _h: list[tuple[int, float]] = restart_history,
-                        _hn: list[tuple[int, float]] = restart_null_history,
-                        _counter: list[int] = nfev_counter,
-                    ) -> None:
-                        components = _objective_components_np(xk)
-                        _h.append(
-                            (_counter[0], components["optimization_objective_final"])
+                    def record(x: NDArray[np.float64], objective: float | None) -> None:
+                        leakage = _leakage_by_x.get(
+                            np.asarray(x, dtype=np.float64).tobytes()
                         )
-                        _hn.append((
-                            _counter[0],
+                        if objective is None or leakage is None:
+                            components = _objective_components_np(x)
+                            objective = components["optimization_objective_final"]
+                            leakage = components["optimization_leakage_loss_final"]
+                        history.append((nfev_counter[0], float(objective)))
+                        null_history.append((
+                            nfev_counter[0],
                             _reported_null_depth_for_target(
-                                components["optimization_leakage_loss_final"],
+                                leakage,
                                 target_field_array,
-                                n_objective_rows=n_rows,
+                                n_objective_rows=n_report_rows,
                                 n_states=n_delay_states,
                             ),
                         ))
 
-                    restart_callback(x0)
+                    def callback(intermediate_result: OptimizeResult) -> None:
+                        record(intermediate_result.x, intermediate_result.fun)
 
-                result = minimize(
-                    restart_obj,
-                    x0,
-                    jac=True,
-                    # See bootstrap call above — Tier 3.2 BFGS switch.
-                    method="BFGS",
-                    options={"maxiter": params.max_iter},
-                    callback=restart_callback,
-                )
-                loss = float(result.fun)
-                candidate_x = np.asarray(result.x, dtype=np.float64)
-                n_restarts_completed = k + 1
-                if not math.isfinite(loss) or not np.all(np.isfinite(candidate_x)):
-                    n_no_improve += 1
-                    continue
-                candidate_components = _objective_components_np(candidate_x)
-                candidate_leakage_loss = float(
-                    candidate_components["optimization_leakage_loss_final"]
-                )
-                if not math.isfinite(candidate_leakage_loss):
-                    n_no_improve += 1
-                    continue
-                candidate_key = _candidate_selection_key(
-                    candidate_x,
-                    loss,
-                    candidate_leakage_loss,
-                    target_field_array,
-                    n_rows,
-                )
-                patience_improved = (
-                    best_selection_key is None
-                    or loss < best_loss * (1.0 - params.restart_patience_reltol)
-                )
-                improved = (
-                    best_selection_key is None or candidate_key < best_selection_key
-                )
-                if improved:
-                    best_selection_key = candidate_key
-                    best_loss = loss
-                    best_x = candidate_x
-                    best_leakage_loss = candidate_leakage_loss
-                    best_iterations = int(getattr(result, "nit", 0))
-                    best_success = bool(getattr(result, "success", False))
-                    best_convergence_history = (
-                        tuple(restart_history)
-                        if restart_history is not None
-                        else None
-                    )
-                    best_null_history = (
-                        tuple(restart_null_history)
-                        if restart_null_history is not None
-                        else None
-                    )
-                    best_message = str(getattr(result, "message", ""))
-                n_no_improve = (
-                    0
+                    record(x0, None)
+
+                result = _run_bfgs(fun, x0, params.max_iter, callback)
+                return {
+                    "x": np.asarray(result.x, dtype=np.float64),
+                    "fun": float(result.fun),
+                    "nit": int(getattr(result, "nit", 0)),
+                    "success": bool(getattr(result, "success", False)),
+                    "message": str(getattr(result, "message", "")),
+                    "history": history,
+                    "null_history": null_history,
+                }
+
+            if restart_job is not None:
+                raise _RestartJobDone(_broadband_restart(restart_job[1]))
+            restart_results = self._restart_results(
+                "broadband", x0s, _broadband_restart, state
+            )
+            try:
+                for k, restart_out in enumerate(restart_results):
+                    loss = restart_out["fun"]
+                    candidate_x = restart_out["x"]
+                    n_restarts_completed = k + 1
+                    finite = math.isfinite(loss) and np.all(np.isfinite(candidate_x))
+                    if finite:
+                        finite = math.isfinite(float(
+                            _objective_components_np(candidate_x)[
+                                "optimization_leakage_loss_final"
+                            ]
+                        ))
+                    if finite:
+                        candidate_key = _candidate_selection_key(
+                            _deployed_score(candidate_x), loss
+                        )
+                        n_no_improve = (
+                            0
+                            if _key_resets_patience(candidate_key, best_selection_key)
+                            else n_no_improve + 1
+                        )
+                        if best_selection_key is None or candidate_key < best_selection_key:
+                            best_selection_key = candidate_key
+                            best_loss = loss
+                            best_x = candidate_x
+                            best_iterations = restart_out["nit"]
+                            best_success = restart_out["success"]
+                            best_convergence_history = (
+                                tuple(restart_out["history"])
+                                if restart_out["history"] is not None
+                                else None
+                            )
+                            best_null_history = (
+                                tuple(restart_out["null_history"])
+                                if restart_out["null_history"] is not None
+                                else None
+                            )
+                            best_message = restart_out["message"]
+                        if _key_meets_exit(best_selection_key):
+                            break
+                    else:
+                        n_no_improve += 1
                     if (
-                        patience_improved
-                        or params.tracker_observability_rank_priority
-                        and improved
-                    )
-                    else n_no_improve + 1
-                )
-                if _loss_meets_target(
-                    best_leakage_loss,
-                    target_field_array,
-                    params.target_null_depth,
-                    n_objective_rows=n_rows,
-                    n_states=n_delay_states,
-                ) and (
-                    not params.tracker_observability_rank_priority
-                    or best_selection_key is None
-                    or best_selection_key[0] == 0.0
-                ):
-                    break
-                if (
-                    params.restart_patience > 0
-                    and n_no_improve >= params.restart_patience
-                ):
-                    break
+                        params.restart_patience > 0
+                        and best_selection_key is not None
+                        and n_no_improve >= params.restart_patience
+                    ):
+                        break
+            finally:
+                restart_results.close()  # cancel pending starts, shut the pool down
 
         if best_x is None:
             raise RuntimeError(
@@ -2371,36 +2778,57 @@ class ChipOptimizationTorch(BaseStage):
             objective_component_metadata["optimization_leakage_loss_final"],
             target_field_array,
         )
-        reported_null_final = _reported_null_depth_for_target(
+        objective_null_final = _reported_null_depth_for_target(
             objective_component_metadata["optimization_leakage_loss_final"],
             target_field_array,
-            n_objective_rows=n_rows,
+            n_objective_rows=n_report_rows,
             n_states=n_delay_states,
         )
-        target_met_final = reported_null_final <= float(params.target_null_depth)
+        final_score = _deployed_score(best_x)
+        selection_null_final = float(final_score["selection_null"])
+        target_met_final = selection_null_final <= float(params.target_null_depth)
         objective_component_metadata.update(
             {
                 "optimization_target_null_depth": float(params.target_null_depth),
                 "optimization_normalized_null_legacy_final": float(
                     legacy_normalized_null_final
                 ),
-                "optimization_reported_null_depth_final": float(reported_null_final),
-                "optimization_reported_null_depth_model": (
-                    "spectrally reduced leakage divided by mean input power per "
-                    "wavelength and objective row count"
+                "optimization_objective_null_depth_final": float(objective_null_final),
+                "optimization_objective_null_depth_model": (
+                    "Objective diagnostic, not the deployed null: the leakage "
+                    "term of the objective (stacked row leakage into the dark "
+                    "and spectro ports on the optimizer bins, reduced over bins "
+                    "by spectral_loss_mode) divided by mean input power per "
+                    "wavelength and objective rows per delay state. A row "
+                    "average for the Taylor and eigenmode bases. For "
+                    "kernel_basis='disk_coherence' the rows sum to the star's "
+                    "disk-integrated leak, but the bin reduction (a p-norm, an "
+                    "edge-weighted mean) and the mean-power denominator are the "
+                    "objective's, so it is a physical null only for a plain "
+                    "mean over bins of equal input power; the deployed physical "
+                    "nulls are the optimization_*_null_depth_* entries."
                 ),
+                "optimization_selection_null_depth_final": selection_null_final,
+                "optimization_selection_null_metric": selection_null_metric,
                 "optimization_null_target_met_final": bool(target_met_final),
                 "optimization_selection_key_final": (
                     None if best_selection_key is None else tuple(best_selection_key)
                 ),
+                # The key's flags and nulls describe the deployed (quantized)
+                # chip; solver_objective is the BFGS objective at the
+                # continuous endpoint of the delivered phase (single-wavelength
+                # for a bootstrap delivery), used only to break exact ties.
+                "optimization_selection_key_fields": selection_key_fields,
+                "optimization_delivered_phase": delivered_phase,
                 "optimization_best_result_success": bool(best_success),
                 "optimization_best_result_message": best_message,
             }
         )
         if not target_met_final:
             warnings.warn(
-                "chip_optimization.torch deployed a chip whose reported null "
-                f"{reported_null_final:.6g} exceeds target_null_depth="
+                "chip_optimization.torch deployed a chip whose "
+                f"{selection_null_metric} null {selection_null_final:.6g} (dark "
+                "ports, photon-weighted band) exceeds target_null_depth="
                 f"{float(params.target_null_depth):.6g}.",
                 RuntimeWarning,
                 stacklevel=2,
@@ -2558,6 +2986,9 @@ class ChipOptimizationTorch(BaseStage):
                     port_indices=amplitude_observability_idx_t,
                     amplitude_basis=amplitude_basis_t,
                     eps=float(params.amplitude_observability_eps),
+                    power_floor_fraction=float(
+                        params.amplitude_observability_power_floor_fraction
+                    ),
                     torch_mod=torch_mod,
                 )
                 amp_singular_np = (
@@ -2599,6 +3030,9 @@ class ChipOptimizationTorch(BaseStage):
                     amplitude_basis=amplitude_basis_t,
                     amplitude_scale=float(params.joint_observability_amplitude_scale),
                     eps=float(params.joint_observability_eps),
+                    power_floor_fraction=float(
+                        params.joint_observability_power_floor_fraction
+                    ),
                     torch_mod=torch_mod,
                 )
                 joint_singular_np = (
@@ -2722,6 +3156,77 @@ class ChipOptimizationTorch(BaseStage):
             u_stack = (
                 u_r_full.cpu().numpy() + 1j * u_i_full.cpu().numpy()
             ).transpose(1, 2, 0).astype(np.complex128, copy=False)
+        def _per_bin(values: NDArray[np.float64] | None) -> tuple[float, ...] | None:
+            return None if values is None else tuple(float(v) for v in values)
+
+        def _band(values: NDArray[np.float64] | None) -> float | None:
+            return None if values is None else _band_leak(values, arm_wl_weights)
+
+        disk_null_wl = final_score["disk"]
+        physical_null_metadata = {
+            "optimization_on_axis_null_depth_per_wavelength": _per_bin(
+                final_score["on_axis"]
+            ),
+            "optimization_on_axis_null_depth_final": _band(final_score["on_axis"]),
+            "optimization_on_axis_null_depth_worst_bin": float(
+                np.max(final_score["on_axis"])
+            ),
+            "optimization_disk_integrated_null_depth_per_wavelength": _per_bin(
+                disk_null_wl
+            ),
+            "optimization_disk_integrated_null_depth_final": _band(disk_null_wl),
+            "optimization_disk_null_floor_final": (
+                None
+                if disk_null_wl is None
+                else _band(disk_null_wl) - _band(final_score["on_axis"])
+            ),
+            "optimization_disk_integrated_null_star_diameter_mas": float(
+                2.0 * stellar_radius_rad / _RAD_PER_MAS
+            ),
+            "optimization_constrained_port_on_axis_null_depth_final": _band(
+                final_score["constrained_on_axis"]
+            ),
+            "optimization_constrained_port_disk_integrated_null_depth_per_wavelength": (
+                _per_bin(final_score["constrained_disk"])
+            ),
+            "optimization_constrained_port_disk_integrated_null_depth_final": _band(
+                final_score["constrained_disk"]
+            ),
+            "optimization_physical_null_arm_wavelength_weights": tuple(
+                tuple(float(v) for v in row) for row in arm_wl_weights
+            ),
+            "optimization_disk_coherence_grid": (
+                None if disk_coherence_grid is None else tuple(disk_coherence_grid)
+            ),
+            "optimization_physical_null_model": (
+                "Deployed (DAC-quantized) u_stack on every detector-grid bin, "
+                "reduced as sensitivity.detection_curve reduces it. Numerator: "
+                "the source's power in the dark ports (detection null), or in the "
+                "dark plus spectro ports the objective constrains (constrained_"
+                "port_*). Sources: the on-axis stellar field (on_axis) and the "
+                "scene star's uniform-disk coherence rows (disk_integrated, on "
+                "axis included; equal to on_axis for a point source; None when "
+                "pupil positions or mode diameters are missing). Denominator: the "
+                "transported on-axis stellar power of the same delay state, arm, "
+                "and bin. States average; arms combine per bin by photon share "
+                "(optimization_physical_null_arm_wavelength_weights: bin width x "
+                "upstream transmission x arm share of field power, sensitivity's "
+                "detector-free weights); band values weight bins by the same "
+                "photons. The chip stage runs before the detector, so these "
+                "weights omit what a detector-equipped sensitivity run weights "
+                "by (the stellar photon spectrum and QE): for two equal-width J "
+                "bins at 1.20 and 1.30 um with flat transmission and QE the "
+                "chip uses (0.50, 0.50) and an MKID run (0.48, 0.52), so bin "
+                "leaks (0, 2e-6) read 1.00e-6 here and 1.04e-6 in sensitivity, "
+                "and two chips close in band null can swap order. Per-bin values "
+                "are the physical ratio whenever the bin's reference power is "
+                "positive, whatever its weight. disk_null_floor = disk_integrated - on_axis, the "
+                "static-limit counterpart of sensitivity's disk_null_floor. "
+                "optimization_selection_null_depth_final (named by optimization_"
+                "selection_null_metric) is the score restart selection, the "
+                "target exits, and optimization_null_target_met_final use."
+            ),
+        }
         if n_wl_full > 1:
             u_stack_edge_delta_max = float(
                 np.max(np.abs(u_stack[:, :, 0] - u_stack[:, :, -1]))
@@ -2744,7 +3249,7 @@ class ChipOptimizationTorch(BaseStage):
             # rescale my canonical params".
             kernel_rescales_per_wavelength=False,
             n_restarts_completed=n_restarts_completed,
-            normalized_loss_final=reported_null_final,
+            normalized_loss_final=objective_null_final,
             convergence_history=best_convergence_history,
             convergence_history_normalized_null=best_null_history,
             optimal_params_unquantized=canonical_params_unquantized,
@@ -2775,6 +3280,7 @@ class ChipOptimizationTorch(BaseStage):
                 **joint_metadata,
                 **joint_final_metadata,
                 **objective_component_metadata,
+                **physical_null_metadata,
             },
         )
 
@@ -3431,6 +3937,96 @@ def _regularized_singular_values_torch(
     return torch_mod.sqrt(torch_mod.clamp(evals, min=tiny))
 
 
+def _min_independent_arm_rows(
+    field_r: NDArray[np.float64],
+    field_i: NDArray[np.float64],
+    *,
+    n_states: int,
+) -> tuple[int, float]:
+    """Smallest per-delay-state count of structurally distinct arm fields,
+    and the conditioning of the arms counted as distinct.
+
+    ``field_r``/``field_i`` are ``(W * n_states, M, P)`` with states
+    innermost. An arm's response rows depend on its field only through the
+    intensity projector ``f f^H``, so an exactly dark arm adds no rows and
+    an arm exactly proportional to another repeats its rows; every other
+    arm can add a full set, however ill-conditioned (and with three or more
+    arms the projectors can outnumber the field rank). Two unit fields are
+    the same arm when the component of one orthogonal to the other is within
+    floating-point backward error, ``16 M eps``: what rounding of one
+    proportional field could produce. Anything larger is a distinct, possibly
+    ill-conditioned, arm. Summed over a state's wavelength rows, the count
+    times the port count bounds the rank of that state's observability
+    matrix. The second value is the smallest such orthogonal component among
+    arms counted as distinct (``inf`` with fewer than two), the conditioning
+    the hard rank check does not judge.
+    """
+
+    field = np.asarray(field_r) + 1j * np.asarray(field_i)
+    tolerance = 16.0 * field.shape[1] * float(np.finfo(np.float64).eps)
+    separation = math.inf
+    counts = []
+    for state in range(int(n_states)):
+        total = 0
+        for block in field[state :: int(n_states)]:
+            distinct: list[NDArray[np.complex128]] = []
+            for arm in block.T:
+                norm = float(np.linalg.norm(arm))
+                if norm == 0.0:
+                    continue
+                unit = arm / norm
+                residuals = [
+                    float(np.linalg.norm(unit - np.vdot(other, unit) * other))
+                    for other in distinct
+                ]
+                if all(r > tolerance for r in residuals):
+                    separation = min([separation, *residuals])
+                    distinct.append(unit)
+            total += len(distinct)
+        counts.append(total)
+    return (min(counts) if counts else 0), separation
+
+
+def _whitening_norm_torch(
+    reference_power: Any,
+    *,
+    field_r_by_wl: Any,
+    field_i_by_wl: Any,
+    power_floor_fraction: float | None,
+    eps: float,
+    torch_mod: Any,
+) -> Any:
+    """Return ``sqrt(P + b)`` of shape ``(W, ports, P, 1)`` for row whitening.
+
+    ``reference_power`` is ``(W, ports, P)``. With ``power_floor_fraction``
+    set, ``b`` is that fraction of each arm's total input power at the row's
+    wavelength and delay state, a Poisson background floor under every
+    output, and ``P + b`` is used as is for any illuminated arm, however dim.
+    An arm with exactly zero input power has zero response rows, so its
+    denominator is set to one rather than to a clamp. Without a floor the
+    legacy model applies: ``P`` clamped at ``eps``.
+    """
+
+    if power_floor_fraction is None:
+        tiny = torch_mod.tensor(
+            float(eps),
+            device=reference_power.device,
+            dtype=reference_power.dtype,
+        )
+        return torch_mod.sqrt(torch_mod.clamp(reference_power, min=tiny)).unsqueeze(3)
+    arm_power = torch_mod.sum(
+        field_r_by_wl**2 + field_i_by_wl**2,
+        dim=1,
+        keepdim=True,
+    )  # (W, 1, P)
+    denominator = torch_mod.where(
+        arm_power > 0.0,
+        reference_power + float(power_floor_fraction) * arm_power,
+        torch_mod.ones_like(reference_power),
+    )
+    return torch_mod.sqrt(denominator).unsqueeze(3)
+
+
 def _tracker_observability_matrix_torch(
     *,
     u_r: Any,
@@ -3442,6 +4038,7 @@ def _tracker_observability_matrix_torch(
     piston_basis: Any,
     eps: float,
     channel_groups: tuple[Any, ...] | None = None,
+    power_floor_fraction: float | None = None,
     torch_mod: Any,
 ) -> Any:
     """Reference-power-weighted bright-port piston response per nm.
@@ -3512,16 +4109,13 @@ def _tracker_observability_matrix_torch(
         out_r.unsqueeze(3) * d_out_r + out_i.unsqueeze(3) * d_out_i
     )  # (W, B, P, C)
     reference_power = out_r**2 + out_i**2  # (W, B, P)
-    tiny = torch_mod.tensor(
-        float(eps),
-        device=reference_power.device,
-        dtype=reference_power.dtype,
-    )
-    response_per_nm = response_power_per_m / torch_mod.sqrt(
-        torch_mod.clamp(
-            reference_power.unsqueeze(3),
-            min=tiny,
-        )
+    response_per_nm = response_power_per_m / _whitening_norm_torch(
+        reference_power,
+        field_r_by_wl=field_r_by_wl,
+        field_i_by_wl=field_i_by_wl,
+        power_floor_fraction=power_floor_fraction,
+        eps=eps,
+        torch_mod=torch_mod,
     )
     response_per_nm = response_per_nm * 1.0e-9
     return response_per_nm.reshape(-1, piston_basis.shape[1])
@@ -3546,6 +4140,29 @@ def _tracker_crlb_rms_nm_from_singular_values(
     return float(np.sqrt(np.mean(1.0 / (values * values))))
 
 
+def _selection_key_resets_patience(
+    key: tuple[float, ...],
+    best: tuple[float, ...] | None,
+    *,
+    n_flags: int,
+    reltol: float,
+) -> bool:
+    """Whether a restart's selection key resets the patience count: a better
+    prefix of the ``n_flags`` discrete flags, or the same flags and, at the
+    first continuous entry that differs, an improvement larger than
+    ``reltol`` of its magnitude (any finite value improves on an infinite
+    one, such as the CRLB excess of a rank-deficient chip)."""
+
+    if best is None or key[:n_flags] != best[:n_flags]:
+        return best is None or key[:n_flags] < best[:n_flags]
+    for new, old in zip(key[n_flags:], best[n_flags:]):
+        if new != old:
+            if not math.isfinite(old):  # an infinite entry made finite
+                return new < old
+            return new < old - reltol * abs(old)
+    return False
+
+
 def _tracker_rank_priority_selection_key(
     *,
     singular_values_per_nm: NDArray[np.float64],
@@ -3559,6 +4176,9 @@ def _tracker_rank_priority_selection_key(
 ) -> tuple[float, ...]:
     """Rank restart candidates with tracker observability as a constraint.
 
+    The key is ``(null_miss, rank_deficit, crlb_miss, crlb_excess,
+    normalized_null, objective_loss, crlb_rms_nm)``: the null target first,
+    then the tracker criteria, then the null itself, then the objective.
     ``singular_values_per_nm`` is ``(n_dof,)`` for one pointing or
     ``(n_states, n_dof)`` per delay state. Rank and CRLB are judged on the
     worst state, since the tracker sees one pointing at a time (Issue 21).
@@ -3567,14 +4187,15 @@ def _tracker_rank_priority_selection_key(
     singular_values = np.atleast_2d(
         np.asarray(singular_values_per_nm, dtype=np.float64)
     )
+    null_miss = 0.0 if float(normalized_null) <= float(target_null_depth) else 1.0
     if not np.all(np.isfinite(singular_values)):
         return (
+            null_miss,
             float(n_dof),
             1.0,
             float("inf"),
-            float("inf"),
+            float(normalized_null),
             float(objective_loss),
-            float("inf"),
             float("inf"),
         )
     rank_at_floor = int(
@@ -3583,7 +4204,6 @@ def _tracker_rank_priority_selection_key(
         )
     )
     rank_deficit = max(int(n_dof) - rank_at_floor, 0)
-    null_miss = 0.0 if float(normalized_null) <= float(target_null_depth) else 1.0
     crlb_rms_nm = max(
         _tracker_crlb_rms_nm_from_singular_values(values, eps=float(eps))
         for values in singular_values
@@ -3591,15 +4211,12 @@ def _tracker_rank_priority_selection_key(
     crlb_excess = max(crlb_rms_nm / float(crlb_target_nm) - 1.0, 0.0)
     crlb_miss = 1.0 if crlb_excess > 0.0 else 0.0
     return (
-        float(rank_deficit),
         float(null_miss),
+        float(rank_deficit),
         float(crlb_miss),
         float(crlb_excess),
-        # Once the candidate has enough rank and meets the CRLB target, let the
-        # science objective choose the basin. The objective already carries the
-        # leakage-vs-throughput trade.
-        float(objective_loss),
         float(normalized_null),
+        float(objective_loss),
         float(crlb_rms_nm),
     )
 
@@ -3614,6 +4231,7 @@ def _amplitude_observability_loss_torch(
     amplitude_basis: Any,
     min_singular_per_fractional_intensity: float,
     eps: float,
+    power_floor_fraction: float | None = None,
     torch_mod: Any,
 ) -> Any:
     """Hinge penalty for weak selected-port amplitude Fisher modes."""
@@ -3626,6 +4244,7 @@ def _amplitude_observability_loss_torch(
         port_indices=port_indices,
         amplitude_basis=amplitude_basis,
         eps=eps,
+        power_floor_fraction=power_floor_fraction,
         torch_mod=torch_mod,
     )
     singular_values = _regularized_singular_values_torch(
@@ -3664,6 +4283,7 @@ def _amplitude_observability_singular_values_torch(
     port_indices: Any,
     amplitude_basis: Any,
     eps: float,
+    power_floor_fraction: float | None = None,
     torch_mod: Any,
 ) -> Any:
     """Singular values for selected-port differential-amplitude response."""
@@ -3676,6 +4296,7 @@ def _amplitude_observability_singular_values_torch(
         port_indices=port_indices,
         amplitude_basis=amplitude_basis,
         eps=eps,
+        power_floor_fraction=power_floor_fraction,
         torch_mod=torch_mod,
     )
     svals = torch_mod.linalg.svdvals(matrix)
@@ -3699,6 +4320,7 @@ def _amplitude_observability_matrix_torch(
     port_indices: Any,
     amplitude_basis: Any,
     eps: float,
+    power_floor_fraction: float | None = None,
     torch_mod: Any,
 ) -> Any:
     """Reference-power-weighted selected-port amplitude response.
@@ -3740,13 +4362,13 @@ def _amplitude_observability_matrix_torch(
         out_r.unsqueeze(3) * d_out_r + out_i.unsqueeze(3) * d_out_i
     )  # (W, O, P, C)
     reference_power = out_r**2 + out_i**2  # (W, O, P)
-    tiny = torch_mod.tensor(
-        float(eps),
-        device=reference_power.device,
-        dtype=reference_power.dtype,
-    )
-    response_per_fraction = response_per_fraction / torch_mod.sqrt(
-        torch_mod.clamp(reference_power.unsqueeze(3), min=tiny)
+    response_per_fraction = response_per_fraction / _whitening_norm_torch(
+        reference_power,
+        field_r_by_wl=field_r_by_wl,
+        field_i_by_wl=field_i_by_wl,
+        power_floor_fraction=power_floor_fraction,
+        eps=eps,
+        torch_mod=torch_mod,
     )
     return response_per_fraction.reshape(-1, amplitude_basis.shape[1])
 
@@ -3764,6 +4386,7 @@ def _joint_phase_amplitude_observability_loss_torch(
     amplitude_scale: float,
     min_singular_per_scaled_mode: float,
     eps: float,
+    power_floor_fraction: float | None = None,
     torch_mod: Any,
 ) -> Any:
     """Hinge penalty for weak joint piston+amplitude Fisher modes."""
@@ -3779,6 +4402,7 @@ def _joint_phase_amplitude_observability_loss_torch(
         amplitude_basis=amplitude_basis,
         amplitude_scale=amplitude_scale,
         eps=eps,
+        power_floor_fraction=power_floor_fraction,
         torch_mod=torch_mod,
     )
     singular_values = _regularized_singular_values_torch(
@@ -3821,6 +4445,7 @@ def _joint_phase_amplitude_observability_crlb_loss_torch(
     amplitude_scale: float,
     target_per_scaled_mode: float,
     eps: float,
+    power_floor_fraction: float | None = None,
     torch_mod: Any,
 ) -> Any:
     """CRLB-style penalty for weak joint phase+amplitude Fisher modes."""
@@ -3836,6 +4461,7 @@ def _joint_phase_amplitude_observability_crlb_loss_torch(
         amplitude_basis=amplitude_basis,
         amplitude_scale=amplitude_scale,
         eps=eps,
+        power_floor_fraction=power_floor_fraction,
         torch_mod=torch_mod,
     )
     singular_values = _regularized_singular_values_torch(
@@ -3879,6 +4505,7 @@ def _joint_phase_amplitude_observability_singular_values_torch(
     amplitude_basis: Any,
     amplitude_scale: float,
     eps: float,
+    power_floor_fraction: float | None = None,
     torch_mod: Any,
 ) -> Any:
     """Singular values for the joint selected-port phase+amplitude proxy."""
@@ -3894,6 +4521,7 @@ def _joint_phase_amplitude_observability_singular_values_torch(
         amplitude_basis=amplitude_basis,
         amplitude_scale=amplitude_scale,
         eps=eps,
+        power_floor_fraction=power_floor_fraction,
         torch_mod=torch_mod,
     )
     svals = torch_mod.linalg.svdvals(matrix)
@@ -3920,9 +4548,18 @@ def _joint_phase_amplitude_observability_matrix_torch(
     amplitude_basis: Any,
     amplitude_scale: float,
     eps: float,
+    power_floor_fraction: float | None = None,
     torch_mod: Any,
 ) -> Any:
-    """Reference-power-weighted matrix for mixed piston and amplitude modes."""
+    """Reference-power-weighted matrix for mixed piston and amplitude modes.
+
+    Rows stay per polarization arm (KILO deploys one independent chip per
+    PBS arm). Each row is whitened by ``sqrt(P + b)``, with the floor
+    ``b = power_floor_fraction * sum_m |E_in,m|^2`` of that arm, so a dark
+    output carries Fisher weight ``(dP)^2 / (P + b)``: smooth through a
+    perfect null and zero there, instead of the direction-dependent finite
+    limit that ``(dP)^2 / P`` has as ``P -> 0``.
+    """
 
     piston_matrix = _tracker_observability_matrix_torch(
         u_r=u_r,
@@ -3933,6 +4570,7 @@ def _joint_phase_amplitude_observability_matrix_torch(
         bright_indices=port_indices,
         piston_basis=piston_basis,
         eps=eps,
+        power_floor_fraction=power_floor_fraction,
         torch_mod=torch_mod,
     )
     amplitude_matrix = _amplitude_observability_matrix_torch(
@@ -3943,6 +4581,7 @@ def _joint_phase_amplitude_observability_matrix_torch(
         port_indices=port_indices,
         amplitude_basis=amplitude_basis,
         eps=eps,
+        power_floor_fraction=power_floor_fraction,
         torch_mod=torch_mod,
     )
     scale = torch_mod.tensor(

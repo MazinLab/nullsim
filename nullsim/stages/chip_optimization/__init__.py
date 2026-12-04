@@ -167,8 +167,15 @@ class ChipOptimizationParams(BaseModel):
     restart_patience_reltol: float = PydanticField(default=0.01, gt=0.0)
     # Chip-restart process-pool fan-out. Composes with [run].n_workers
     # (outer sweep-cell pool). Total cores in flight ~= outer * inner.
-    # Default 1 = sequential (current behavior).
+    # Default 1 = sequential (current behavior). The torch backend runs the
+    # bootstrap and broadband restarts in a spawn pool of this size, one
+    # intra-op thread per child, and selects among them exactly as the
+    # serial loop does.
     n_workers: int = PydanticField(default=1, ge=1)
+    # Torch backend BFGS: "blas" is scipy's BFGS with the inverse-Hessian
+    # update as an O(n^2) BLAS rank-two update (_bfgs.py); "scipy" calls
+    # scipy.optimize.minimize, for comparison.
+    bfgs_implementation: Literal["blas", "scipy"] = "blas"
     # Single-lambda bootstrap (KILO_BB_SINGLE_LAMBDA_BOOTSTRAP=1
     # convention, kilo/studies/natural_design.py L555-585). At M=24 with
     # kernel-null rows, BFGS-from-Haar-init lands in shallow basins
@@ -273,10 +280,13 @@ class ChipOptimizationParams(BaseModel):
         default=5.0,
         gt=0.0,
     )
-    # When enabled, restart selection first prefers candidates with fewer
-    # tracker modes below the singular-value floor, then lower CRLB loss,
-    # then the usual scalar objective. This prevents a good science-null
-    # basin from silently shipping an under-ranked fringe-tracker subspace.
+    # When enabled, restart selection ranks candidates by: the deployed null
+    # meets target_null_depth; then fewer tracker modes below the
+    # singular-value floor; then CRLB target met, then smaller CRLB excess;
+    # then the deployed null; then the solver objective. A candidate that
+    # meets the null target therefore wins over one that misses it whatever
+    # their tracker rank, and among misses the tracker decides before the
+    # null (the CRLB excess, a continuous value, orders them).
     tracker_observability_rank_priority: bool = False
     # Number of independent tracker count channels to enforce in the regularizer.
     # 0 uses every optimizer wavelength; 1 enforces single-channel sensitivity.
@@ -289,12 +299,34 @@ class ChipOptimizationParams(BaseModel):
     # total optical power across channels) instead of sampling unnormalized bins.
     tracker_observability_grouped_channels: bool = False
     tracker_observability_eps: float = PydanticField(default=1.0e-12, gt=0.0)
-    # Kernel-null subspace basis: ``"taylor"`` uses polynomial pupil moments
-    # (order 0/2/3/4); ``"disk_eigenmodes"`` retains exact on-axis nulling plus
-    # the top ``disk_eigenmode_count - 1`` orthogonal uniform-disk coherence
-    # eigenmodes.
-    kernel_basis: Literal["taylor", "disk_eigenmodes"] = "taylor"
+    # Stellar row basis of the leakage objective:
+    # - ``"taylor"``: the on-axis field plus unit-weight polynomial pupil-moment
+    #   rows (kernel_order 0/2/3/4). The objective is a row average, not a null.
+    # - ``"disk_eigenmodes"``: exact on-axis nulling plus the top
+    #   ``disk_eigenmode_count - 1`` disk coherence eigenmodes, equal weights.
+    # - ``"disk_coherence"``: an exact factor of the scene star's uniform-disk
+    #   coherence matrix C at every optimizer wavelength and arm, with each
+    #   row's physical weight, so the summed leak into the dark and spectro
+    #   ports is the star's disk-integrated leak (on axis included). The
+    #   objective null reduces those per-bin leaks with spectral_loss_mode and
+    #   the mean input power, so it is a physical null only for a plain mean
+    #   over bins of equal input power; the deployed physical nulls are
+    #   published separately (optimization_*_null_depth_*). A point source
+    #   (zero diameter) gives the on-axis row alone. kernel_order and
+    #   disk_eigenmode_count are unused.
+    kernel_basis: Literal["taylor", "disk_eigenmodes", "disk_coherence"] = "taylor"
     disk_eigenmode_count: int = PydanticField(default=4, ge=1)
+    # Disk-integral quadrature for ``kernel_basis = "disk_coherence"`` and for
+    # the deployment score (radial trapezoid x position angles, the same grid
+    # as the characterization stages' disk_integral_*). These are the starting
+    # grid: the stage refines it once per run until the fringe aliasing bound
+    # and one further refinement pass at every wavelength in use, and the
+    # objective rows and the score share the result. ``disk_coherence_fixed_
+    # grid = true`` keeps the configured grid and only warns when it has not
+    # converged.
+    disk_coherence_n_radial: int = PydanticField(default=41, ge=2)
+    disk_coherence_n_pa: int = PydanticField(default=16, ge=1)
+    disk_coherence_fixed_grid: bool = False
     # Minimal-branch random initialization for physical_mzi: draws theta in
     # [0, pi/2] (delta = 2*theta in [0, pi]) and phi, alpha in [-pi/2, pi/2]
     # instead of [0, 2*pi], avoiding multi-wave wrap inflation without
@@ -332,6 +364,12 @@ class ChipOptimizationParams(BaseModel):
     )
     amplitude_observability_n_spectral_channels: int = PydanticField(default=0, ge=0)
     amplitude_observability_eps: float = PydanticField(default=1.0e-12, gt=0.0)
+    # Same background floor as joint_observability_power_floor_fraction, for
+    # the standalone amplitude term, whose port set can include dark outputs.
+    amplitude_observability_power_floor_fraction: float = PydanticField(
+        default=1.0e-8,
+        gt=0.0,
+    )
     # Torch backend only: joint small-signal Fisher regularizer for phase and
     # amplitude observability. Rows use the same reference-power Poisson proxy
     # as the separate tracker/amplitude terms; columns combine piston-per-nm
@@ -364,6 +402,21 @@ class ChipOptimizationParams(BaseModel):
         gt=0.0,
     )
     joint_observability_eps: float = PydanticField(default=1.0e-12, gt=0.0)
+    # Poisson background floor under every joint-observability row, as a
+    # fraction of that polarization arm's total input power. Each row's Fisher
+    # weight becomes (dP)^2 / (P + b): smooth through a perfect null and zero
+    # there, which (dP)^2 / P is not. The floor is real physics with a cost:
+    # a row's Fisher weight falls as its output drops below b (an output at
+    # P = b keeps half its zero-background weight), so the CRLB term rewards
+    # holding dark outputs near or above b. At 1e-6 (the target null per output) that
+    # held kilo_keck_6's on-axis null at 1.8-2.7e-5 (three seeds) against
+    # 1.1e-5 at 80e529a; at 1e-8 it is 1.3-1.6e-5 with the 5-sigma contrast
+    # within 0-7% of 80e529a. 1e-8 is the sky per dark output relative to
+    # the arm's stellar power at J = 4 (~6e-9); fainter stars have more.
+    joint_observability_power_floor_fraction: float = PydanticField(
+        default=1.0e-8,
+        gt=0.0,
+    )
     # Shared chip chromaticity model used by the optimizer and deployment
     # stages. ``legacy`` preserves the KILO/nullsim convention exactly:
     # theta is achromatic and phi/alpha scale as wl_design / wl. ``parametric``
@@ -405,6 +458,16 @@ class ChipOptimizationParams(BaseModel):
         # semantics are unchanged.
         if not self.compile_objective and _torch_compile_env_enabled():
             object.__setattr__(self, "compile_objective", True)
+        return self
+
+    @model_validator(mode="after")
+    def _check_disk_coherence_basis(self) -> ChipOptimizationParams:
+        if self.kernel_basis == "disk_coherence" and _uses_disk_samples(self):
+            raise ValueError(
+                "kernel_basis='disk_coherence' already integrates the stellar "
+                "disk; disable the disk samples (disk_weight, disk_n_rings, or "
+                "disk_n_azimuths = 0)."
+            )
         return self
 
     @model_validator(mode="after")
@@ -1345,7 +1408,7 @@ def _loss_numpy(
     active_delay_states = delay_state_fields is not None
     if (
         params.kernel_order == 0
-        and params.kernel_basis != "disk_eigenmodes"
+        and params.kernel_basis == "taylor"
         and not active_disk_samples
         and not active_delay_states
     ):
@@ -1369,8 +1432,7 @@ def _loss_numpy(
         field_stack = precomputed_null_field_stack
     else:
         if (
-            params.kernel_order > 0
-            or params.kernel_basis == "disk_eigenmodes"
+            _stellar_basis_needs_positions(params, stellar_radius_rad)
             or active_disk_samples
         ) and aperture_positions_pupil_m is None:
             raise ValueError(
@@ -1718,6 +1780,314 @@ def _disk_eigenmode_field_stack(
             continue
         rows.append(row * (on_axis_norm / norm))
     return np.stack(rows, axis=0)
+
+
+def _disk_coherence_field_stack(
+    on_axis_field: NDArray[np.complex128],
+    aperture_positions_pupil_m: NDArray[np.float64],
+    *,
+    wavelength_grid_um: tuple[float, ...],
+    sub_diameters_m: NDArray[np.floating] | None,
+    stellar_radius_rad: float,
+    n_radial: int,
+    n_pa: int,
+    subaperture_shape: Literal["circle", "sector"] = "circle",
+    sector_bisector_angles_rad: NDArray[np.float64] | None = None,
+    sector_design_wavelength_m: float | None = None,
+    grid_checked: bool = False,
+) -> NDArray[np.complex128]:
+    """Stellar rows whose summed leak is the star's disk-integrated leak.
+
+    ``on_axis_field`` is ``(M, n_wl, n_pol)``. At each wavelength and arm the
+    field is ``a_m exp(i phi_m)``; ``physics.characterization``'s physical disk
+    rows factor the uniform-disk coherence of the real amplitudes ``a``
+    (``sum_k r_k r_k^H = sum(a^2) C``, the disk average of ``s s^H`` on the
+    stage's radial x PA grid), and multiplying them by ``exp(i phi)`` carries
+    the static field phases. So ``sum_k |u . row_k|^2`` is the disk-averaged
+    power ``u`` receives in the same units as the on-axis row, and at zero
+    diameter the rows are the on-axis field. The physics factor has already
+    dropped coherence eigenmodes at or below ``_DISK_EIGEN_TOL`` (1e-13 of
+    the normalized coherence, so up to that fraction of the on-axis power per
+    unit output row is not represented); rows below 1e-14 of the remaining
+    total are dropped here too. Arms and wavelengths with fewer rows are
+    padded with zero rows. ``grid_checked`` says the grid came from
+    ``_converged_disk_coherence_grid``, which has already warned if needed,
+    so the physics convergence warning is silenced; otherwise it is kept.
+    Returns ``(n_rows, M, n_wl, n_pol)``.
+    """
+
+    import warnings
+
+    from nullsim.physics.characterization import disk_sample_stellar_stack
+
+    on_axis = np.asarray(on_axis_field, dtype=np.complex128)
+    n_modes, n_wl, n_pol = on_axis.shape
+    if stellar_radius_rad <= 0.0:
+        return on_axis[np.newaxis].copy()
+    if sub_diameters_m is None:
+        raise ValueError(
+            "kernel_basis='disk_coherence' needs per-mode subaperture diameters "
+            "for the off-axis coupling of a resolved star."
+        )
+    diameters = (
+        np.asarray(sub_diameters_m, dtype=np.float64)
+        if sub_diameters_m is not None
+        else np.ones(n_modes, dtype=np.float64)
+    )
+    cells: dict[tuple[int, int], NDArray[np.complex128]] = {}
+    for w, wl_um in enumerate(wavelength_grid_um):
+        for p in range(n_pol):
+            field = on_axis[:, w, p]
+            base = np.abs(field)
+            if not np.any(base > 0.0):
+                cells[(w, p)] = np.zeros((0, n_modes), dtype=np.complex128)
+                continue
+            phase = np.where(base > 0.0, field / np.where(base > 0.0, base, 1.0), 1.0)
+            with warnings.catch_warnings():
+                if grid_checked:
+                    warnings.filterwarnings("ignore", message="Disk integral on")
+                rows = disk_sample_stellar_stack(
+                    positions_m=aperture_positions_pupil_m[:, :2],
+                    base_amplitudes=base,
+                    wavelength_m=float(wl_um) * 1.0e-6,
+                    sub_diameters_m=diameters,
+                    stellar_radius_rad=float(stellar_radius_rad),
+                    n_rings=1,
+                    n_azimuths=1,
+                    disk_weighting="physical",
+                    subaperture_shape=subaperture_shape,
+                    sector_bisector_angles_rad=sector_bisector_angles_rad,
+                    sector_design_wavelength_m=sector_design_wavelength_m,
+                    n_radial=n_radial,
+                    n_pa=n_pa,
+                )
+            power = np.sum(np.abs(rows) ** 2, axis=1)
+            keep = power > 1.0e-14 * float(np.sum(power))
+            cells[(w, p)] = rows[keep] * phase[np.newaxis, :]
+    n_rows = max(1, max(len(rows) for rows in cells.values()))
+    stack = np.zeros((n_rows, n_modes, n_wl, n_pol), dtype=np.complex128)
+    for (w, p), rows in cells.items():
+        stack[: len(rows), :, w, p] = rows
+    return stack
+
+
+def _objective_rows_per_state(params: ChipOptimizationParams, n_rows: int, n_states: int) -> int:
+    """Row count the objective null divides the stacked leakage by.
+
+    The Taylor and eigenmode bases average equally weighted rows, so the
+    objective null is a row average. The disk-coherence rows of one state sum
+    to one star's disk-integrated leak, so they count as one row; the
+    objective null is then that leak after the objective's spectral
+    reduction and mean-power normalization, not the deployed physical null.
+    """
+
+    return int(n_states) if params.kernel_basis == "disk_coherence" else int(n_rows)
+
+
+def _converged_disk_coherence_grid(
+    source_fields: NDArray[np.complex128],
+    aperture_positions_pupil_m: NDArray[np.float64],
+    *,
+    wavelength_grid_um: tuple[float, ...],
+    sub_diameters_m: NDArray[np.floating],
+    stellar_radius_rad: float,
+    n_radial: int,
+    n_pa: int,
+    fixed: bool = False,
+    subaperture_shape: Literal["circle", "sector"] = "circle",
+    sector_bisector_angles_rad: NDArray[np.float64] | None = None,
+    sector_design_wavelength_m: float | None = None,
+) -> tuple[int, int]:
+    """One disk quadrature grid for every disk-coherence row of a run.
+
+    ``source_fields`` is ``(n_states, M, n_wl, n_pol)``: every field whose
+    disk the run integrates. Following ``physics.characterization``, the
+    angle count is first doubled until ``disk_pa_aliasing_bound`` is within
+    tolerance at the shortest wavelength, then ``disk_quadrature_for_tolerance``
+    runs at every wavelength and field amplitude, and the largest counts are
+    kept until a full pass changes nothing. ``fixed`` keeps ``(n_radial,
+    n_pa)`` and warns if that grid fails either check.
+    """
+
+    import warnings
+
+    from nullsim.physics.characterization import (
+        _DISK_PA_ALIAS_TOL,
+        disk_pa_aliasing_bound,
+        disk_quadrature_for_tolerance,
+    )
+
+    n_r, n_p = int(n_radial), int(n_pa)
+    if stellar_radius_rad <= 0.0:
+        return n_r, n_p
+    positions = np.asarray(aperture_positions_pupil_m, dtype=np.float64)[:, :2]
+    diameters = np.asarray(sub_diameters_m, dtype=np.float64)
+    max_baseline_m = float(np.max(np.hypot(
+        positions[:, np.newaxis, 0] - positions[np.newaxis, :, 0],
+        positions[:, np.newaxis, 1] - positions[np.newaxis, :, 1],
+    )))
+    bases = np.abs(np.asarray(source_fields, dtype=np.complex128))
+    cells = [
+        (float(wl_um) * 1.0e-6, bases[s, :, w, p])
+        for w, wl_um in enumerate(wavelength_grid_um)
+        for s in range(bases.shape[0])
+        for p in range(bases.shape[3])
+        if np.any(bases[s, :, w, p] > 0.0)
+    ]
+    common = dict(
+        positions_m=positions,
+        sub_diameters_m=diameters,
+        stellar_radius_mas=float(stellar_radius_rad) / _RAD_PER_MAS,
+        subaperture_shape=subaperture_shape,
+        sector_bisector_angles_rad=sector_bisector_angles_rad,
+        sector_design_wavelength_m=sector_design_wavelength_m,
+    )
+
+    def fringe_bound(n_angles: int) -> float:
+        return disk_pa_aliasing_bound(
+            n_pa=n_angles,
+            max_baseline_m=max_baseline_m,
+            stellar_radius_rad=float(stellar_radius_rad),
+            wavelength_m=min(float(w) for w in wavelength_grid_um) * 1.0e-6,
+            n_modes=positions.shape[0],
+        )
+
+    if fixed:
+        try:
+            if fringe_bound(n_p) > _DISK_PA_ALIAS_TOL:
+                raise ValueError("fringe aliasing bound exceeded")
+            for wavelength_m, base in cells:
+                disk_quadrature_for_tolerance(
+                    base_amplitudes=base, wavelength_m=wavelength_m,
+                    n_radial=n_r, n_pa=n_p, max_refinements=0, **common,
+                )
+        except ValueError:
+            warnings.warn(
+                f"chip_optimization: the disk quadrature on disk_coherence_n_radial="
+                f"{n_r} x disk_coherence_n_pa={n_p} has not converged, and "
+                "disk_coherence_fixed_grid = true keeps it. The objective rows and "
+                "the deployment score integrate the disk on this grid as is.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return n_r, n_p
+
+    while fringe_bound(n_p) > _DISK_PA_ALIAS_TOL:
+        n_p *= 2
+    while True:
+        grid = (n_r, n_p)
+        for wavelength_m, base in cells:
+            r, p = disk_quadrature_for_tolerance(
+                base_amplitudes=base, wavelength_m=wavelength_m,
+                n_radial=n_r, n_pa=n_p, **common,
+            )
+            n_r, n_p = max(n_r, r), max(n_p, p)
+        if (n_r, n_p) == grid:
+            return grid
+
+
+def _arm_wavelength_photon_weights(
+    state: SimulationState,
+    wavelength_grid_um: tuple[float, ...],
+    n_pol: int,
+) -> NDArray[np.float64]:
+    """Per-(arm, bin) stellar photon weights, ``(n_pol, n_wl)``, summing to one.
+
+    The detector-free weighting of ``sensitivity.detection_curve``
+    (``_resolve_arm_wl_weights`` with ``_residual_starlight_wavelength_weights``):
+    bin width times upstream transmission per bin, split between arms by
+    their share of the transported field power in that bin. With a detector,
+    sensitivity weights bins by detected rate instead, which adds the stellar
+    spectrum and the QE slope that the chip stage cannot see.
+    """
+
+    wavelengths = np.asarray(wavelength_grid_um, dtype=np.float64)
+    widths = np.abs(np.gradient(wavelengths)) if wavelengths.size > 1 else np.ones(1)
+    if not np.all(np.isfinite(widths)) or np.any(widths <= 0.0):
+        widths = np.ones(wavelengths.size, dtype=np.float64)
+    transmission = state.throughput.transmission_fraction
+    if transmission and len(transmission) == wavelengths.size:
+        t = np.asarray(transmission, dtype=np.float64)
+        widths = widths * np.where(np.isfinite(t) & (t >= 0.0), t, 0.0)
+    if not float(np.sum(widths)) > 0.0:
+        widths = np.ones(wavelengths.size, dtype=np.float64)
+    arm_power = np.sum(np.abs(np.asarray(state.field.amplitudes)) ** 2, axis=0).T
+    if arm_power.shape != (n_pol, wavelengths.size):
+        arm_power = np.ones((n_pol, wavelengths.size), dtype=np.float64)
+    bin_power = np.sum(arm_power, axis=0, keepdims=True)
+    share = np.where(
+        bin_power > 0.0,
+        arm_power / np.where(bin_power > 0.0, bin_power, 1.0),
+        1.0 / n_pol,
+    )
+    weights = share * widths[np.newaxis, :]
+    return weights / float(np.sum(weights))
+
+
+def _source_leak_per_wavelength(
+    u_stack: NDArray[np.complex128],
+    source_stacks: NDArray[np.complex128],
+    reference_power: NDArray[np.float64],
+    arm_wl_weights: NDArray[np.float64],
+    port_sets: tuple[NDArray[np.intp], ...],
+) -> tuple[NDArray[np.float64], ...]:
+    """Per-bin leak of a source into each port set, in sensitivity's reduction.
+
+    ``u_stack`` is ``(M, M, n_wl)``; ``source_stacks`` is ``(n_states,
+    n_rows, M, n_wl, n_pol)`` (the on-axis field alone, or disk-coherence
+    rows); ``reference_power`` is ``(n_states, n_wl, n_pol)``, the transported
+    on-axis stellar power. Per state, arm, and bin, the leak is the rows'
+    summed power in the port set over that reference, the normalization of
+    ``compute_planet_throughput_vs_separation``. It is averaged over delay
+    states, then arms combine in each bin by their photon share
+    ``arm_wl_weights`` (``(n_pol, n_wl)``). A bin with zero photon weight
+    (a masked band edge) still reports its physical leak: the port power
+    summed over states and arms over the reference power summed the same
+    way. It drops out of the band value ``_band_leak(per_bin,
+    arm_wl_weights)`` through its zero weight.
+    """
+
+    out = np.einsum("ijw,srjwp->sriwp", u_stack, source_stacks)
+    power = np.sum(np.abs(out) ** 2, axis=1)  # (S, ports, W, P)
+    weights = np.asarray(arm_wl_weights, dtype=np.float64).T  # (W, P)
+    reference = np.asarray(reference_power, dtype=np.float64)
+    bin_weight = np.sum(weights, axis=1)
+    bin_reference = np.sum(reference, axis=(0, 2))
+    results = []
+    for ports in port_sets:
+        leak = np.sum(power[:, ports], axis=1)
+        ratio = np.divide(leak, reference, out=np.zeros_like(leak), where=reference > 0.0)
+        per_arm = np.mean(ratio, axis=0)  # (W, P)
+        per_bin = np.divide(
+            np.sum(weights * per_arm, axis=1),
+            bin_weight,
+            out=np.zeros_like(bin_weight),
+            where=bin_weight > 0.0,
+        )
+        masked = (bin_weight <= 0.0) & (bin_reference > 0.0)
+        per_bin[masked] = (
+            np.sum(leak, axis=(0, 2))[masked] / bin_reference[masked]
+        )
+        results.append(per_bin)
+    return tuple(results)
+
+
+def _band_leak(per_bin: NDArray[np.float64], arm_wl_weights: NDArray[np.float64]) -> float:
+    """Photon-weighted band value of a per-bin leak (weights sum to one)."""
+
+    return float(np.sum(arm_wl_weights, axis=0) @ np.asarray(per_bin, dtype=np.float64))
+
+
+def _stellar_basis_needs_positions(
+    params: ChipOptimizationParams, stellar_radius_rad: float
+) -> bool:
+    """Whether the stellar row basis needs pupil positions: Taylor rows of
+    order above zero, disk eigenmodes, or the disk coherence of a resolved
+    star. A point source under ``disk_coherence`` is its on-axis row alone."""
+
+    if params.kernel_basis == "disk_coherence":
+        return stellar_radius_rad > 0.0
+    return params.kernel_basis == "disk_eigenmodes" or params.kernel_order > 0
 
 
 def _uses_disk_samples(params: ChipOptimizationParams) -> bool:
@@ -2417,8 +2787,13 @@ def _optimizer_null_field_stack(
     subaperture_shape: Literal["circle", "sector"] = "circle",
     sector_bisector_angles_rad: NDArray[np.float64] | None = None,
     sector_design_wavelength_m: float | None = None,
+    disk_coherence_grid: tuple[int, int] | None = None,
 ) -> NDArray[np.complex128]:
-    """Return derivative and finite-disk stellar rows for det-mode nulling."""
+    """Return derivative and finite-disk stellar rows for det-mode nulling.
+
+    ``disk_coherence_grid`` is the run's ``(n_radial, n_pa)`` from
+    ``_converged_disk_coherence_grid``; ``None`` uses the configured grid.
+    """
 
     on_axis = np.asarray(on_axis_field, dtype=np.complex128)
     if delay_state_fields is None:
@@ -2447,6 +2822,7 @@ def _optimizer_null_field_stack(
             subaperture_shape=subaperture_shape,
             sector_bisector_angles_rad=sector_bisector_angles_rad,
             sector_design_wavelength_m=sector_design_wavelength_m,
+            disk_coherence_grid=disk_coherence_grid,
         )
         * state_weight
         for source_field in source_fields
@@ -2465,11 +2841,11 @@ def _single_optimizer_null_field_stack(
     subaperture_shape: Literal["circle", "sector"] = "circle",
     sector_bisector_angles_rad: NDArray[np.float64] | None = None,
     sector_design_wavelength_m: float | None = None,
+    disk_coherence_grid: tuple[int, int] | None = None,
 ) -> NDArray[np.complex128]:
     active_disk_samples = _uses_disk_samples(params) and stellar_radius_rad > 0.0
     needs_positions = (
-        params.kernel_order > 0
-        or params.kernel_basis == "disk_eigenmodes"
+        _stellar_basis_needs_positions(params, stellar_radius_rad)
         or active_disk_samples
     )
     if needs_positions and aperture_positions_pupil_m is None:
@@ -2479,6 +2855,23 @@ def _single_optimizer_null_field_stack(
             "state.geometry.aperture_positions_pupil_m to be populated by an "
             "upstream stage (e.g. ao.pyramid_wfs). Set kernel_order=0 to "
             "fall back to on-axis-only nulling and disable disk samples."
+        )
+    if params.kernel_basis == "disk_coherence":
+        n_radial, n_pa = disk_coherence_grid or (
+            params.disk_coherence_n_radial, params.disk_coherence_n_pa
+        )
+        return _disk_coherence_field_stack(
+            on_axis_field,
+            np.asarray(aperture_positions_pupil_m, dtype=np.float64),
+            wavelength_grid_um=wavelength_grid_um,
+            sub_diameters_m=sub_diameters_m,
+            stellar_radius_rad=stellar_radius_rad,
+            n_radial=int(n_radial),
+            n_pa=int(n_pa),
+            grid_checked=disk_coherence_grid is not None,
+            subaperture_shape=subaperture_shape,
+            sector_bisector_angles_rad=sector_bisector_angles_rad,
+            sector_design_wavelength_m=sector_design_wavelength_m,
         )
     if params.kernel_basis == "disk_eigenmodes":
         wl_ref_m = float(params.wl_design_um) * 1.0e-6

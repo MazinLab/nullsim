@@ -1011,3 +1011,228 @@ def test_delay_state_replay_and_chained_splitters_preserve_aperture_map() -> Non
     )
     assert fac is not None
     np.testing.assert_allclose(fac[0, 0, :], [1.0, 1.0, 1.0, 2.0, 3.0, 4.0])
+
+
+def test_disk_coherence_rows_sum_to_the_disk_averaged_leak() -> None:
+    """The disk-coherence rows' summed port power equals a brute-force
+    Cartesian average over the stellar disk of |u . s(alpha)|^2, with static
+    per-mode phases carried, for each wavelength and arm; a point source
+    gives the on-axis row alone."""
+
+    from nullsim.physics.ruilier_cassaing import angular_coupling_amplitude
+    from nullsim.stages.chip_optimization import _disk_coherence_field_stack
+
+    rng = np.random.default_rng(3)
+    n_modes = 4
+    positions = np.array([[-40.0, -1.0], [-38.0, 1.5], [41.0, 0.5], [39.0, -2.0]])
+    diameters = np.full(n_modes, 3.0)
+    wavelengths_um = (1.2, 1.3)
+    field = (rng.uniform(0.5, 1.0, (n_modes, 2, 2)) * np.exp(1j * rng.uniform(0, 6, (n_modes, 2, 2))))
+    radius_rad = 1.2e-3 / 206265.0
+    stack = _disk_coherence_field_stack(
+        field,
+        positions,
+        wavelength_grid_um=wavelengths_um,
+        sub_diameters_m=diameters,
+        stellar_radius_rad=radius_rad,
+        n_radial=81,
+        n_pa=64,
+    )
+    q, _ = np.linalg.qr(rng.normal(size=(n_modes, n_modes)) + 1j * rng.normal(size=(n_modes, n_modes)))
+    port = q[1]
+
+    grid = np.linspace(-1.0, 1.0, 301)
+    gx, gy = np.meshgrid(grid, grid)
+    inside = gx**2 + gy**2 <= 1.0
+    ax, by = gx[inside] * radius_rad, gy[inside] * radius_rad
+    for w, wl_um in enumerate(wavelengths_um):
+        wl = wl_um * 1.0e-6
+        envelope = np.asarray(
+            angular_coupling_amplitude(np.hypot(ax, by)[:, None], diameters[None, :], wl)
+        )
+        phase = np.exp(2j * np.pi * (np.outer(ax, positions[:, 0]) + np.outer(by, positions[:, 1])) / wl)
+        for p in range(2):
+            samples = field[:, w, p][None, :] * envelope * phase
+            brute = np.mean(np.abs(samples @ port) ** 2)
+            rows = stack[:, :, w, p] @ port
+            np.testing.assert_allclose(np.sum(np.abs(rows) ** 2), brute, rtol=2.0e-3)
+
+    point = _disk_coherence_field_stack(
+        field, positions, wavelength_grid_um=wavelengths_um, sub_diameters_m=diameters,
+        stellar_radius_rad=0.0, n_radial=21, n_pa=16,
+    )
+    np.testing.assert_allclose(point, field[np.newaxis], rtol=0.0, atol=1.0e-15)
+
+
+def test_deployed_null_matches_sensitivity_reduction_for_unequal_arms() -> None:
+    """Static limit, two arms at 9:1 power with different static phases: the
+    chip stage's deployed on-axis null equals sensitivity's ideal chip null,
+    and its disk-integrated minus on-axis null equals sensitivity's disk
+    floor. Equal arm votes or a disk denominator of the disk's own surviving
+    power would both break the equalities."""
+
+    from nullsim.physics.planet_throughput import compute_planet_throughput_vs_separation
+    from nullsim.physics.stellar_disk import disk_radial_quadrature
+    from nullsim.stages.chip_optimization import (
+        _band_leak,
+        _converged_disk_coherence_grid,
+        _disk_coherence_field_stack,
+        _source_leak_per_wavelength,
+    )
+    from nullsim.stages.sensitivity.detection_curve import (
+        _combine_realized_null_results,
+        _ideal_realized_null_for_stack,
+    )
+
+    rng = np.random.default_rng(11)
+    n_modes, wavelengths_um = 4, (1.15, 1.25, 1.35)
+    n_wl = len(wavelengths_um)
+    wavelengths_m = np.asarray(wavelengths_um) * 1.0e-6
+    positions = np.array([[-10.0, 0.0], [10.0, 0.0], [0.0, 7.0], [0.0, -7.0]])
+    diameters = np.full(n_modes, 8.0)
+    coupling = np.array([0.80, 0.78, 0.82, 0.79])
+    areas = np.full(n_modes, 50.0)
+    base = np.sqrt(coupling * areas)
+    diameter_rad = 10.0 / 206264806.2
+    dark = np.array([2, 3])
+    # Static arm factors (n_wl, M): 9:1 power, phases 0.05 rad apart.
+    factors = [
+        np.sqrt(share) * rng.uniform(0.95, 1.05, (n_wl, n_modes))
+        * np.exp(1j * (offset + 0.05 * rng.normal(size=(n_wl, n_modes))))
+        for share, offset in ((0.9, 0.0), (0.1, 0.4))
+    ]
+    field = np.stack([base[None, :] * f for f in factors], axis=-1).transpose(1, 0, 2)
+    # A chip that nulls arm 0 exactly at every bin; arm 1 leaks.
+    u_stack = np.empty((n_modes, n_modes, n_wl), dtype=np.complex128)
+    for w in range(n_wl):
+        v = field[:, w, 0] / np.linalg.norm(field[:, w, 0])
+        q, _ = np.linalg.qr(np.column_stack([v, rng.normal(size=(n_modes, 3))]))
+        u_stack[:, :, w] = q.conj().T
+    arm_wl_weights = np.array([[0.30, 0.32, 0.28], [0.03, 0.04, 0.03]])
+    arm_wl_weights /= arm_wl_weights.sum()
+
+    per_arm = tuple(
+        _ideal_realized_null_for_stack(
+            u_stack=u_stack,
+            stellar_field=(base[None, :] * factors[a])[np.newaxis],
+            dark_indices=dark,
+            wavelength_weights=arm_wl_weights[a] / arm_wl_weights[a].sum(),
+        )
+        for a in range(2)
+    )
+    ideal = _combine_realized_null_results(
+        per_arm, arm_wl_weights.sum(axis=1), arm_wl_weights.sum(axis=0),
+        arm_wl_weights=arm_wl_weights,
+    ).ideal_null_depth
+    nodes, node_weights = disk_radial_quadrature(diameter_rad, 32)
+    floor = 0.0
+    for a in range(2):
+        throughput = compute_planet_throughput_vs_separation(
+            u_stack=u_stack, wavelengths_m=wavelengths_m, positions_m=positions,
+            dark_indices=dark, coupling_per_sub=coupling, sub_areas_m2=areas,
+            sub_diameters_m=diameters, separations_rad=np.concatenate([[0.0], nodes]),
+            n_pa_samples=128, input_transport_scales=factors[a][np.newaxis],
+            wavelength_weights=arm_wl_weights[a],
+        )
+        floor += arm_wl_weights[a].sum() * (node_weights @ throughput[1:] - throughput[0])
+
+    grid = _converged_disk_coherence_grid(
+        field[np.newaxis], positions, wavelength_grid_um=wavelengths_um,
+        sub_diameters_m=diameters, stellar_radius_rad=0.5 * diameter_rad,
+        n_radial=41, n_pa=16,
+    )
+    disk_rows = _disk_coherence_field_stack(
+        field, positions, wavelength_grid_um=wavelengths_um, sub_diameters_m=diameters,
+        stellar_radius_rad=0.5 * diameter_rad, n_radial=grid[0], n_pa=grid[1],
+    )
+    reference = np.sum(np.abs(field) ** 2, axis=0)[np.newaxis]
+    (on_axis,) = _source_leak_per_wavelength(
+        u_stack, field[np.newaxis, np.newaxis], reference, arm_wl_weights, (dark,)
+    )
+    (disk,) = _source_leak_per_wavelength(
+        u_stack, disk_rows[np.newaxis], reference, arm_wl_weights, (dark,)
+    )
+    assert 1.0e-4 < ideal < 1.0e-2  # arm 1 leaks; arm 0 is nulled
+    assert _band_leak(on_axis, arm_wl_weights) == pytest.approx(ideal, rel=1.0e-12)
+    # The radial trapezoid and sensitivity's Gauss-Legendre nodes agree to
+    # the trapezoid's O(n^-2) error.
+    assert floor > 1.0e-2
+    assert _band_leak(disk, arm_wl_weights) - _band_leak(on_axis, arm_wl_weights) == (
+        pytest.approx(floor, rel=2.0e-3)
+    )
+
+
+def test_converged_disk_grid_refines_an_aliased_angle_count() -> None:
+    """A 38 mas star on a 90 m pair at 1.2 um aliases at 16 angles (leak
+    0.451 against a converged 0.4996). The run's grid refines it; keeping the
+    grid fixed warns under the stage's parameter names."""
+
+    from nullsim.stages.chip_optimization import (
+        _converged_disk_coherence_grid,
+        _disk_coherence_field_stack,
+    )
+
+    positions = np.array([[-45.0, 0.0], [45.0, 0.0]])
+    field = np.ones((2, 1, 1), dtype=np.complex128)
+    kwargs = dict(
+        wavelength_grid_um=(1.2,), sub_diameters_m=np.full(2, 1.0),
+        stellar_radius_rad=19.0 / 206264806.2,
+    )
+    port = np.array([1.0, -1.0]) / np.sqrt(2.0)
+
+    def leak(n_radial: int, n_pa: int) -> float:
+        rows = _disk_coherence_field_stack(
+            field, positions, n_radial=n_radial, n_pa=n_pa, **kwargs
+        )
+        return float(np.sum(np.abs(rows[:, :, 0, 0] @ port) ** 2) / 2.0)
+
+    n_radial, n_pa = _converged_disk_coherence_grid(
+        field[np.newaxis], positions, n_radial=41, n_pa=16, **kwargs
+    )
+    assert leak(41, 16) == pytest.approx(0.451, abs=1.0e-3)
+    assert n_pa > 16
+    assert leak(n_radial, n_pa) == pytest.approx(0.4996, abs=1.0e-3)
+    with pytest.warns(UserWarning, match="disk_coherence_n_pa=16"):
+        assert _converged_disk_coherence_grid(
+            field[np.newaxis], positions, n_radial=41, n_pa=16, fixed=True, **kwargs
+        ) == (41, 16)
+
+
+def test_zero_weight_bin_reports_its_physical_leak() -> None:
+    """A bin with zero photon weight (a masked band edge) still publishes its
+    physical leak per bin; only the band value drops it."""
+
+    from nullsim.stages.chip_optimization import _band_leak, _source_leak_per_wavelength
+
+    u = np.repeat(np.eye(2, dtype=np.complex128)[:, :, None], 2, axis=2)
+    field = np.zeros((2, 2, 1), dtype=np.complex128)
+    field[0, 0, 0] = 1.0  # bin 0: all power to the bright port
+    field[1, 1, 0] = 1.0  # bin 1: all power to the dark port
+    reference = np.sum(np.abs(field) ** 2, axis=0)[np.newaxis]
+    weights = np.array([[1.0, 0.0]])
+    (per_bin,) = _source_leak_per_wavelength(
+        u, field[np.newaxis, np.newaxis], reference, weights, (np.array([1]),)
+    )
+    np.testing.assert_array_equal(per_bin, [0.0, 1.0])
+    assert _band_leak(per_bin, weights) == 0.0
+
+
+def test_zero_weight_bin_pools_power_across_states_and_arms() -> None:
+    """A masked bin's leak is the summed port power over the summed reference
+    power: here half the reference power leaks in each delay state, with
+    unequal arms and states, so the bin reads 0.5 (a mean power times a mean
+    fractional leak reads 0.5625)."""
+
+    from nullsim.stages.chip_optimization import _source_leak_per_wavelength
+
+    u = np.eye(2, dtype=np.complex128)[:, :, None]
+    field = np.zeros((2, 1, 2, 1, 2), dtype=np.complex128)  # (S, R, M, W, P)
+    field[0, 0, :, 0, 0] = (0.0, 1.0)  # state 0: arm 0 all dark, P = 1
+    field[0, 0, :, 0, 1] = (1.0, 0.0)  #          arm 1 all bright, P = 1
+    field[1, 0, :, 0, 0] = (np.sqrt(2.0), np.sqrt(2.0))  # state 1: P = 4, half dark
+    field[1, 0, :, 0, 1] = (1.0, 1.0)  #                  P = 2, half dark
+    reference = np.sum(np.abs(field[:, 0]) ** 2, axis=1)
+    (per_bin,) = _source_leak_per_wavelength(
+        u, field, reference, np.zeros((2, 1)), (np.array([1]),)
+    )
+    assert per_bin[0] == pytest.approx(0.5, rel=1.0e-14)

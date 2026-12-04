@@ -160,7 +160,7 @@ def test_worst_delay_state_exposes_pointing_unobservable_alone() -> None:
         target_null_depth=1.0,
         eps=_EPS,
     )
-    assert key[0] == 1.0  # rank deficit of the blind state, not of the stack
+    assert key[1] == 1.0  # rank deficit of the blind state, not of the stack
 
 
 def _amplitude_joint_kwargs(inputs: dict) -> tuple[dict, dict]:

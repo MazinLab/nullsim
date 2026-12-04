@@ -9,9 +9,11 @@ same deployed mesh model.
 
 from __future__ import annotations
 
+import multiprocessing as mp
+import os
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from concurrent.futures import ProcessPoolExecutor
+from typing import Any, NamedTuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -31,6 +33,141 @@ from nullsim.stages.chip_optimization.torch import (
 )
 
 _TWO_PI = 2.0 * np.pi
+
+
+class _ObjectiveAndLeak:
+    """SLSQP objective, null constraint, and both Jacobians from one forward.
+
+    ``fn(params_t)`` returns ``(objective, stellar_leak)`` and the constraint
+    is ``null_floor - stellar_leak``. SLSQP asks for these four quantities
+    through separate callbacks, mostly at the same point, so the last forward
+    is memoized on ``x``: values are read from it, and the first Jacobian
+    request for each output runs one backward pass on its graph, so a solver
+    that never asks for the constraint Jacobian never pays for it. Values come from
+    the grad-mode forward even when no Jacobian follows because, compiled,
+    the ``no_grad`` graph of this objective measured 3.7x slower than the
+    forward half of the grad-mode graph (3.2 against 0.87 ms at 24 modes and
+    20 wavelengths) and gives the same value.
+    """
+
+    def __init__(self, fn: Any, null_floor: float, torch_mod: Any) -> None:
+        self._fn = fn
+        self._null_floor = float(null_floor)
+        self._torch = torch_mod
+        self._x: NDArray[np.float64] | None = None
+
+    def _forward(self, x: NDArray[np.float64]) -> None:
+        x = np.asarray(x, dtype=np.float64)
+        if self._x is not None and np.array_equal(x, self._x):
+            return
+        p = self._torch.from_numpy(x.copy()).requires_grad_(True)
+        objective, leak = self._fn(p)
+        # Publish the key only with a successful forward's tensors.
+        self._x, self._p, self._outputs = x.copy(), p, (objective, leak)
+        self._grads: list[NDArray[np.float64] | None] = [None, None]
+
+    def objective(self, x: NDArray[np.float64]) -> float:
+        self._forward(x)
+        return float(self._outputs[0].detach())
+
+    def constraint(self, x: NDArray[np.float64]) -> float:
+        self._forward(x)
+        return self._null_floor - float(self._outputs[1].detach())
+
+    def _gradient(self, x: NDArray[np.float64], output: int) -> NDArray[np.float64]:
+        self._forward(x)
+        if self._grads[output] is None:
+            (g,) = self._torch.autograd.grad(
+                self._outputs[output], self._p, retain_graph=True
+            )
+            self._grads[output] = g.numpy().copy()
+        return self._grads[output].copy()
+
+    def objective_grad(self, x: NDArray[np.float64]) -> NDArray[np.float64]:
+        return self._gradient(x, 0)
+
+    def constraint_grad(self, x: NDArray[np.float64]) -> NDArray[np.float64]:
+        return -self._gradient(x, 1)
+
+
+class _Candidate(NamedTuple):
+    """A deployed (DAC-quantized) start and how the selection rule scores it."""
+
+    x: NDArray[np.float64]
+    objective: float
+    null_margin: float
+    tracker_margin: float
+    science_score: float
+    feasible: bool
+    key: tuple[int, float, float, float, float]
+
+
+_START_POOL: tuple[int, ProcessPoolExecutor] | None = None
+
+
+def _start_pool(n_workers: int) -> ProcessPoolExecutor:
+    """Persistent spawn pool for SLSQP starts, reused across calls.
+
+    Reuse keeps each worker's torch import and compiled graphs warm from one
+    detection-curve anchor to the next. Workers run one intra-op thread: the
+    24-mode objective is far too small for threaded kernels, and the sweep
+    already runs one process per cell, so five cells fanning out five starts
+    each stay at 25 busy cores.
+    """
+
+    global _START_POOL
+    if _START_POOL is None or _START_POOL[0] != n_workers:
+        if _START_POOL is not None:
+            _START_POOL[1].shutdown()
+        _START_POOL = (
+            n_workers,
+            ProcessPoolExecutor(
+                max_workers=n_workers,
+                mp_context=mp.get_context("spawn"),
+                initializer=_init_start_worker,
+            ),
+        )
+    return _START_POOL[1]
+
+
+def _discard_start_pool() -> None:
+    global _START_POOL
+    if _START_POOL is not None:
+        pool, _START_POOL = _START_POOL[1], None
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _map_starts(
+    n_workers: int,
+    call_kwargs: dict[str, Any],
+    starts: Sequence[NDArray[np.float64]],
+) -> list[Any]:
+    """Run starts in the pool; on any failure drop the pool and re-raise.
+
+    A crashed worker leaves the executor broken, and a start that raises would
+    otherwise leave the rest of the batch running in a pool the next call
+    reuses. Outstanding futures are cancelled and the pool is shut down; a
+    start already running finishes in its worker, which then exits.
+    """
+
+    futures: list[Any] = []
+    try:
+        pool = _start_pool(n_workers)
+        futures = [pool.submit(_run_single_start, call_kwargs, x0) for x0 in starts]
+        return [future.result() for future in futures]
+    except BaseException:
+        for future in futures:
+            future.cancel()
+        _discard_start_pool()
+        raise
+
+
+def _init_start_worker() -> None:
+    _lazy_import_torch().set_num_threads(1)
+
+
+def _run_single_start(call_kwargs: dict[str, Any], x0: NDArray[np.float64]) -> Any:
+    return optimize_torch(**{**call_kwargs, "_single_start": x0})
 
 
 def optimize_torch(
@@ -82,6 +219,7 @@ def optimize_torch(
     compile_objective: bool = False,
     chromaticity: PhysicalMZIChromaticity | None = None,
     stellar_reference_power: float | None = None,
+    _single_start: NDArray[np.float64] | None = None,
 ) -> Any:
     """Drive scipy SLSQP with torch-autograd objective/constraint Jacobians.
 
@@ -94,7 +232,14 @@ def optimize_torch(
     ``total_power_fn``, ``result_cls`` are injected so this module does not
     need to reach back into ``characterization.py`` and create a circular
     import.
+
+    With ``n_workers > 1`` the independent SLSQP starts run in a pool of
+    single-threaded spawned processes (``_start_pool``); each worker rebuilds
+    this call with ``_single_start`` set and returns that start's deployed
+    candidate, and the parent selects among them exactly as the serial loop
+    does.
     """
+    call_kwargs = dict(locals())
     if n_workers < 1:
         raise ValueError("n_workers must be >= 1.")
 
@@ -328,11 +473,15 @@ def optimize_torch(
                 "tracker_piston_basis must have shape "
                 f"({n_modes}, n_differential_modes)."
             )
-        field_np = (
-            np.asarray(tracker_field, dtype=np.complex128)
-            if tracker_field is not None
-            else np.asarray(star_fields[0], dtype=np.complex128)
-        )
+        if tracker_field is None:
+            # Same rule as optimize_characterization: no row of the stellar
+            # field is reliably the on-axis star, since a physical disk stack
+            # holds coherence eigenmodes and even a one-row stack can be an
+            # off-axis disk mode.
+            raise ValueError(
+                "tracker_field is required when tracker observability is enabled."
+            )
+        field_np = np.asarray(tracker_field, dtype=np.complex128)
         if field_np.ndim == 1 and field_np.shape[0] == n_modes:
             field_3d = field_np[np.newaxis, np.newaxis, :]
         elif field_np.ndim == 2 and field_np.shape[0] == n_modes:
@@ -483,42 +632,15 @@ def optimize_torch(
                         )
                         / n_az_tracker
                     )
-        return (
+        # The stellar leak is also the null constraint (null_floor - leak).
+        objective = (
             -(throughput_weight * t_planet + bright_weight * f_bright)
             - float(snr_proxy_weight)
             * _t_snr_proxy(t_planet, stellar_leak, null_floor, torch_mod=torch)
             + float(tracker_observability_weight) * tracker_loss
             + float(tracker_observability_crlb_weight) * tracker_crlb_loss
         )
-
-    def _constraint_t(params_t):
-        if broadband_mode:
-            u_r_wl, u_i_wl = _native_clements_unitary_stack_ri(
-                params_t,
-                n_modes,
-                wl_scales_t,
-                torch_mod=torch,
-                kappa_t=wl_kappas_t,
-            )
-            null = _t_weighted_throughput_stack(
-                u_r_wl,
-                u_i_wl,
-                star_r_wl_t,
-                star_i_wl_t,
-                spectro_t,
-                total_stellar_wl_t,
-                stellar_weights_t,
-            )
-        else:
-            U_r, U_i = _clements_unitary_ri(
-                params_t,
-                n_modes,
-                torch_mod=torch,
-            )
-            null = _t_throughput(
-                U_r, U_i, star_r_t, star_i_t, spectro_t, total_stellar_t,
-            )
-        return null_floor - null
+        return objective, stellar_leak
 
     def _objective_design_t(params_t):
         U_r, U_i = _clements_unitary_ri(
@@ -575,24 +697,14 @@ def optimize_torch(
                         )
                         / n_az_tracker
                     )
-        return (
+        objective = (
             -(throughput_weight * t_planet + bright_weight * f_bright)
             - float(snr_proxy_weight)
             * _t_snr_proxy(t_planet, stellar_leak, null_floor, torch_mod=torch)
             + float(tracker_observability_weight) * tracker_loss
             + float(tracker_observability_crlb_weight) * tracker_crlb_loss
         )
-
-    def _constraint_design_t(params_t):
-        U_r, U_i = _clements_unitary_ri(
-            params_t,
-            n_modes,
-            torch_mod=torch,
-        )
-        null = _t_throughput(
-            U_r, U_i, star_r_t, star_i_t, spectro_t, total_stellar_t,
-        )
-        return null_floor - null
+        return objective, stellar_leak
 
     def _tracker_constraint_state_t(params_t, az_idx: int):
         if tracker_observability_crlb_constraint_nm is None:
@@ -631,12 +743,9 @@ def optimize_torch(
     # power sum into one graph (chip_optimization.torch does the same: ~15x
     # faster per grad-eval at M=24 on Mac CPU, one-time ~30-55s compile). Gated
     # by compile_objective or NULLSIM_TORCH_COMPILE; default off so small runs
-    # and existing tests are unchanged. Compiling also moves the per-step work
-    # into a fused graph that releases the GIL, so restart parallelism can scale
-    # once enabled. The two warm-start objectives are compiled separately,
-    # mirroring chip_opt's bootstrap/broadband split.
-    _compile_enabled = compile_objective or _torch_compile_enabled()
-    if _compile_enabled:
+    # and existing tests are unchanged. The two warm-start objectives are
+    # compiled separately, mirroring chip_opt's bootstrap/broadband split.
+    if compile_objective or _torch_compile_enabled():
         _obj_fn = torch.compile(_objective_t, mode="reduce-overhead", dynamic=False)
         _design_obj_fn = torch.compile(
             _objective_design_t, mode="reduce-overhead", dynamic=False
@@ -644,50 +753,10 @@ def optimize_torch(
     else:
         _obj_fn = _objective_t
         _design_obj_fn = _objective_design_t
-
-    def _obj_np(x: NDArray[np.float64]) -> float:
-        with torch.no_grad():
-            p_t = torch.from_numpy(np.asarray(x, dtype=np.float64))
-            return float(_obj_fn(p_t).item())
-
-    def _obj_jac_np(x: NDArray[np.float64]) -> NDArray[np.float64]:
-        p_t = torch.from_numpy(np.asarray(x, dtype=np.float64)).requires_grad_(True)
-        loss = _obj_fn(p_t)
-        loss.backward()
-        return p_t.grad.detach().numpy().astype(np.float64)
-
-    def _cons_np(x: NDArray[np.float64]) -> float:
-        with torch.no_grad():
-            p_t = torch.from_numpy(np.asarray(x, dtype=np.float64))
-            return float(_constraint_t(p_t).item())
-
-    def _cons_jac_np(x: NDArray[np.float64]) -> NDArray[np.float64]:
-        p_t = torch.from_numpy(np.asarray(x, dtype=np.float64)).requires_grad_(True)
-        val = _constraint_t(p_t)
-        val.backward()
-        return p_t.grad.detach().numpy().astype(np.float64)
-
-    def _design_obj_np(x: NDArray[np.float64]) -> float:
-        with torch.no_grad():
-            p_t = torch.from_numpy(np.asarray(x, dtype=np.float64))
-            return float(_design_obj_fn(p_t).item())
-
-    def _design_obj_jac_np(x: NDArray[np.float64]) -> NDArray[np.float64]:
-        p_t = torch.from_numpy(np.asarray(x, dtype=np.float64)).requires_grad_(True)
-        loss = _design_obj_fn(p_t)
-        loss.backward()
-        return p_t.grad.detach().numpy().astype(np.float64)
-
-    def _design_cons_np(x: NDArray[np.float64]) -> float:
-        with torch.no_grad():
-            p_t = torch.from_numpy(np.asarray(x, dtype=np.float64))
-            return float(_constraint_design_t(p_t).item())
-
-    def _design_cons_jac_np(x: NDArray[np.float64]) -> NDArray[np.float64]:
-        p_t = torch.from_numpy(np.asarray(x, dtype=np.float64)).requires_grad_(True)
-        val = _constraint_design_t(p_t)
-        val.backward()
-        return p_t.grad.detach().numpy().astype(np.float64)
+    full_eval = _ObjectiveAndLeak(_obj_fn, null_floor, torch)
+    design_eval = _ObjectiveAndLeak(_design_obj_fn, null_floor, torch)
+    _obj_np = full_eval.objective
+    _cons_np = full_eval.constraint
 
     def _make_tracker_state_constraint_pair(az_idx: int):
         def _fun(x: NDArray[np.float64]) -> float:
@@ -864,6 +933,153 @@ def optimize_torch(
                 )
         return float(t_planet.item()), float(stellar_leak.item())
 
+    n_completed = 0
+    feasibility_tol = 0.01 * null_floor
+    tracker_feasibility_tol = 1.0e-6
+
+    def _constraint_margins(
+        p_np: NDArray[np.float64],
+    ) -> tuple[float, float]:
+        null_margin = float(_cons_np(p_np))
+        tracker_margin = (
+            float(_tracker_cons_np(p_np))
+            if tracker_observability_crlb_constraint_nm is not None
+            else float("inf")
+        )
+        return null_margin, tracker_margin
+
+    def _is_feasible(null_margin: float, tracker_margin: float) -> bool:
+        null_ok = (not enforce_null_constraint) or null_margin >= -feasibility_tol
+        tracker_ok = (
+            tracker_observability_crlb_constraint_nm is None
+            or tracker_margin >= -tracker_feasibility_tol
+        )
+        return bool(null_ok and tracker_ok)
+
+    def _candidate_science_score(p_np: NDArray[np.float64]) -> float:
+        throughput, leak = _science_metrics_np(p_np)
+        return _systematic_snr_proxy_numpy(throughput, leak, null_floor)
+
+    def _selection_key(
+        *,
+        objective_value: float,
+        null_margin: float,
+        tracker_margin: float,
+        science_score: float,
+    ) -> tuple[int, float, float, float, float]:
+        score = float(science_score) if np.isfinite(science_score) else 0.0
+        if _is_feasible(null_margin, tracker_margin):
+            if selection_mode:
+                return (0, -score, float(objective_value), 0.0, 0.0)
+            return (0, float(objective_value), -score, 0.0, 0.0)
+        null_deficit = (
+            max(0.0, -float(null_margin))
+            if enforce_null_constraint
+            else 0.0
+        )
+        tracker_deficit = (
+            max(0.0, -float(tracker_margin))
+            if tracker_observability_crlb_constraint_nm is not None
+            else 0.0
+        )
+        # If the spectro null floor is not reachable, deploy the best
+        # systematic-leak-aware science candidate among tracker-valid solutions.
+        # The normal objective's sqrt(leak) proxy can over-reward very bright but
+        # leaky rows when bright-star systematic leakage dominates the final SNR.
+        # Tracker failure remains higher priority because piston sensing is a hard
+        # requirement for the KILO quadrature mesh.
+        return (
+            1,
+            float(tracker_deficit),
+            -score,
+            float(null_deficit),
+            float(objective_value),
+        )
+
+    def _deployed_candidate(raw_x: NDArray[np.float64]) -> _Candidate:
+        eval_x = (
+            _quantize_native_params(raw_x, dac_bits)
+            if dac_bits is not None
+            else np.asarray(raw_x, dtype=np.float64).copy()
+        )
+        fun_val = float(_obj_np(eval_x))
+        null_m, trk_m = _constraint_margins(eval_x)
+        sci_val = _candidate_science_score(eval_x)
+        is_feas = _is_feasible(null_m, trk_m)
+        key = _selection_key(
+            objective_value=fun_val,
+            null_margin=null_m,
+            tracker_margin=trk_m,
+            science_score=sci_val,
+        )
+        return _Candidate(eval_x, fun_val, null_m, trk_m, sci_val, is_feas, key)
+
+    constraints_list = []
+    if enforce_null_constraint:
+        constraints_list.append(
+            {"type": "ineq", "fun": _cons_np, "jac": full_eval.constraint_grad}
+        )
+    if tracker_observability_crlb_constraint_nm is not None:
+        for az_idx in range(len(tracker_field_r_by_az)):
+            _t_fun, _t_jac = _make_tracker_state_constraint_pair(az_idx)
+            constraints_list.append(
+                {"type": "ineq", "fun": _t_fun, "jac": _t_jac}
+            )
+    design_constraints_list = []
+    if enforce_null_constraint:
+        design_constraints_list.append(
+            {
+                "type": "ineq",
+                "fun": design_eval.constraint,
+                "jac": design_eval.constraint_grad,
+            }
+        )
+    if tracker_observability_crlb_constraint_nm is not None:
+        for az_idx in range(len(tracker_field_r_by_az)):
+            _t_fun, _t_jac = _make_tracker_state_constraint_pair(az_idx)
+            design_constraints_list.append(
+                {"type": "ineq", "fun": _t_fun, "jac": _t_jac}
+            )
+    continuation_max_iter = min(max_iter, max(40, max_iter // 2))
+
+    def _run_start(x0: NDArray[np.float64]) -> _Candidate | None:
+        candidate = np.asarray(x0, dtype=np.float64).copy()
+        if broadband_mode:
+            design_result = minimize(
+                design_eval.objective,
+                candidate,
+                jac=design_eval.objective_grad,
+                method="SLSQP",
+                constraints=design_constraints_list,
+                options={"maxiter": continuation_max_iter, "ftol": 1.0e-9},
+            )
+            design_x = np.asarray(design_result.x, dtype=np.float64)
+            if np.all(np.isfinite(design_x)):
+                candidate = design_x
+        result = minimize(
+            _obj_np,
+            candidate,
+            jac=full_eval.objective_grad,
+            method="SLSQP",
+            constraints=constraints_list,
+            options={"maxiter": max_iter, "ftol": 1.0e-9},
+        )
+        candidate = _deployed_candidate(np.asarray(result.x, dtype=np.float64))
+        if (
+            not np.isfinite(candidate.objective)
+            or not np.isfinite(candidate.null_margin)
+            or not np.isfinite(candidate.science_score)
+            or (
+                tracker_observability_crlb_constraint_nm is not None
+                and not np.isfinite(candidate.tracker_margin)
+            )
+        ):
+            return None
+        return candidate
+
+    if _single_start is not None:
+        return _run_start(_single_start)
+
     rng = np.random.default_rng(seed)
     provided_starts: list[NDArray[np.float64]] = [
         np.asarray(p, dtype=np.float64).copy() for p in initial_params
@@ -934,247 +1150,22 @@ def optimize_torch(
     if not initial_candidates:
         initial_candidates.append(starting_points[0])
 
-    n_completed = 0
-    feasibility_tol = 0.01 * null_floor
-    tracker_feasibility_tol = 1.0e-6
 
-    def _constraint_margins(
-        p_np: NDArray[np.float64],
-    ) -> tuple[float, float]:
-        null_margin = float(_cons_np(p_np))
-        tracker_margin = (
-            float(_tracker_cons_np(p_np))
-            if tracker_observability_crlb_constraint_nm is not None
-            else float("inf")
-        )
-        return null_margin, tracker_margin
-
-    def _is_feasible(null_margin: float, tracker_margin: float) -> bool:
-        null_ok = (not enforce_null_constraint) or null_margin >= -feasibility_tol
-        tracker_ok = (
-            tracker_observability_crlb_constraint_nm is None
-            or tracker_margin >= -tracker_feasibility_tol
-        )
-        return bool(null_ok and tracker_ok)
-
-    def _candidate_science_score(p_np: NDArray[np.float64]) -> float:
-        throughput, leak = _science_metrics_np(p_np)
-        return _systematic_snr_proxy_numpy(throughput, leak, null_floor)
-
-    def _selection_key(
-        *,
-        objective_value: float,
-        null_margin: float,
-        tracker_margin: float,
-        science_score: float,
-    ) -> tuple[int, float, float, float, float]:
-        score = float(science_score) if np.isfinite(science_score) else 0.0
-        if _is_feasible(null_margin, tracker_margin):
-            if selection_mode:
-                return (0, -score, float(objective_value), 0.0, 0.0)
-            return (0, float(objective_value), -score, 0.0, 0.0)
-        null_deficit = (
-            max(0.0, -float(null_margin))
-            if enforce_null_constraint
-            else 0.0
-        )
-        tracker_deficit = (
-            max(0.0, -float(tracker_margin))
-            if tracker_observability_crlb_constraint_nm is not None
-            else 0.0
-        )
-        # If the spectro null floor is not reachable, deploy the best
-        # systematic-leak-aware science candidate among tracker-valid solutions.
-        # The normal objective's sqrt(leak) proxy can over-reward very bright but
-        # leaky rows when bright-star systematic leakage dominates the final SNR.
-        # Tracker failure remains higher priority because piston sensing is a hard
-        # requirement for the KILO quadrature mesh.
-        return (
-            1,
-            float(tracker_deficit),
-            -score,
-            float(null_deficit),
-            float(objective_value),
-        )
-
-    def _deployed_candidate(
-        raw_x: NDArray[np.float64],
-    ) -> tuple[
-        NDArray[np.float64],
-        float,
-        float,
-        float,
-        float,
-        bool,
-        tuple[int, float, float, float, float],
-    ]:
-        eval_x = (
-            _quantize_native_params(raw_x, dac_bits)
-            if dac_bits is not None
-            else np.asarray(raw_x, dtype=np.float64).copy()
-        )
-        fun_val = float(_obj_np(eval_x))
-        null_m, trk_m = _constraint_margins(eval_x)
-        sci_val = _candidate_science_score(eval_x)
-        is_feas = _is_feasible(null_m, trk_m)
-        key = _selection_key(
-            objective_value=fun_val,
-            null_margin=null_m,
-            tracker_margin=trk_m,
-            science_score=sci_val,
-        )
-        return eval_x, fun_val, null_m, trk_m, sci_val, is_feas, key
-
-    (
-        best_params,
-        best_objective,
-        best_margin,
-        _best_tracker_margin,
-        _best_science_score,
-        best_is_feasible,
-        best_key,
-    ) = _deployed_candidate(initial_candidates[0])
-    n_feasible = 1 if best_is_feasible else 0
-    for init_x in initial_candidates[1:]:
-        (
-            cand_x,
-            cand_fun,
-            cand_margin,
-            _cand_tracker_margin,
-            _cand_science_score,
-            cand_is_feasible,
-            cand_key,
-        ) = _deployed_candidate(init_x)
-        if cand_is_feasible:
-            n_feasible += 1
-        if cand_key < best_key:
-            best_key = cand_key
-            best_objective = cand_fun
-            best_margin = cand_margin
-            best_params = cand_x
-            best_is_feasible = cand_is_feasible
-    constraints_list = []
-    if enforce_null_constraint:
-        constraints_list.append(
-            {"type": "ineq", "fun": _cons_np, "jac": _cons_jac_np}
-        )
-    if tracker_observability_crlb_constraint_nm is not None:
-        for az_idx in range(len(tracker_field_r_by_az)):
-            _t_fun, _t_jac = _make_tracker_state_constraint_pair(az_idx)
-            constraints_list.append(
-                {"type": "ineq", "fun": _t_fun, "jac": _t_jac}
-            )
-    design_constraints_list = []
-    if enforce_null_constraint:
-        design_constraints_list.append(
-            {
-                "type": "ineq",
-                "fun": _design_cons_np,
-                "jac": _design_cons_jac_np,
-            }
-        )
-    if tracker_observability_crlb_constraint_nm is not None:
-        for az_idx in range(len(tracker_field_r_by_az)):
-            _t_fun, _t_jac = _make_tracker_state_constraint_pair(az_idx)
-            design_constraints_list.append(
-                {"type": "ineq", "fun": _t_fun, "jac": _t_jac}
-            )
-    continuation_max_iter = min(max_iter, max(40, max_iter // 2))
-
-    def _run_start(
-        x0: NDArray[np.float64],
-    ) -> tuple[
-        NDArray[np.float64],
-        float,
-        float,
-        float,
-        float,
-        bool,
-        tuple[int, float, float, float, float],
-    ] | None:
-        candidate = np.asarray(x0, dtype=np.float64).copy()
-        if broadband_mode:
-            design_result = minimize(
-                _design_obj_np,
-                candidate,
-                jac=_design_obj_jac_np,
-                method="SLSQP",
-                constraints=design_constraints_list,
-                options={"maxiter": continuation_max_iter, "ftol": 1.0e-9},
-            )
-            design_x = np.asarray(design_result.x, dtype=np.float64)
-            if np.all(np.isfinite(design_x)):
-                candidate = design_x
-        result = minimize(
-            _obj_np,
-            candidate,
-            jac=_obj_jac_np,
-            method="SLSQP",
-            constraints=constraints_list,
-            options={"maxiter": max_iter, "ftol": 1.0e-9},
-        )
-        result_x_raw = np.asarray(result.x, dtype=np.float64)
-        (
-            result_x,
-            result_fun,
-            result_margin,
-            result_tracker_margin,
-            result_science_score,
-            result_is_feasible,
-            result_key,
-        ) = _deployed_candidate(result_x_raw)
-        if (
-            not np.isfinite(result_fun)
-            or not np.isfinite(result_margin)
-            or not np.isfinite(result_science_score)
-            or (
-                tracker_observability_crlb_constraint_nm is not None
-                and not np.isfinite(result_tracker_margin)
-            )
-        ):
-            return None
-        return (
-            result_x,
-            result_fun,
-            result_margin,
-            result_tracker_margin,
-            result_science_score,
-            result_is_feasible,
-            result_key,
-        )
-
-    # torch.compile'd objectives crash when called concurrently from restart
-    # threads (torch._dynamo MetricsContext is not thread safe), and restart
-    # parallelism is GIL bound for this optimizer anyway, so run restarts
-    # serially whenever the objective is compiled.
-    restart_workers = min(int(n_workers), len(starting_points))
-    if restart_workers > 1 and not _compile_enabled:
-        with ThreadPoolExecutor(max_workers=restart_workers) as executor:
-            restart_results = list(executor.map(_run_start, starting_points))
+    candidates = [_deployed_candidate(init_x) for init_x in initial_candidates]
+    # Starts are independent, so with n_workers > 1 they run in single-threaded
+    # spawned processes; each worker repeats this call with _single_start and
+    # returns the same tuple _run_start returns here.
+    restart_workers = min(int(n_workers), len(starting_points), os.cpu_count() or 1)
+    if restart_workers > 1:
+        restart_results = _map_starts(restart_workers, call_kwargs, starting_points)
     else:
         restart_results = [_run_start(x0) for x0 in starting_points]
+    candidates.extend(r for r in restart_results if r is not None)
 
     n_completed = len(starting_points)
-    for restart_result in restart_results:
-        if restart_result is None:
-            continue
-        (
-            result_x,
-            result_fun,
-            result_margin,
-            _result_tracker_margin,
-            _result_science_score,
-            result_is_feasible,
-            result_key,
-        ) = restart_result
-        if result_is_feasible:
-            n_feasible += 1
-        if result_key < best_key:
-            best_key = result_key
-            best_objective = result_fun
-            best_margin = result_margin
-            best_params = result_x
-            best_is_feasible = result_is_feasible
+    n_feasible = sum(c.feasible for c in candidates)
+    best = min(candidates, key=lambda c: c.key)  # first of equal keys, as before
+    best_params = best.x
 
     native_unitary = _native_unitary_numpy(best_params, n_modes, torch_mod=torch)
     canonical_params = _canonicalize_clements_params(
@@ -1228,6 +1219,19 @@ def optimize_torch(
         enforce_null_constraint
         or tracker_observability_crlb_constraint_nm is not None
     )
+    # Everything optimization_success checks except the null margin, which a
+    # caller may re-judge for another stellar diameter: finite deployed
+    # candidate and stack, and the tracker constraint met when configured.
+    candidate_valid = bool(
+        np.all(np.isfinite(best.x))
+        and np.isfinite(best.objective)
+        and np.isfinite(best.science_score)
+        and np.all(np.isfinite(optimal_u_stack))
+        and (
+            tracker_observability_crlb_constraint_nm is None
+            or best.tracker_margin >= -tracker_feasibility_tol
+        )
+    )
 
     return result_cls(
         params=canonical_params,
@@ -1238,16 +1242,17 @@ def optimize_torch(
         objective_value=float(final_objective),
         n_restarts_completed=n_completed,
         optimization_success=bool(
-            not has_active_constraints or (n_feasible > 0 and best_is_feasible)
+            not has_active_constraints or (n_feasible > 0 and best.feasible)
         ),
-        constraint_margin=float(best_margin),
+        constraint_margin=float(best.null_margin),
+        candidate_valid=candidate_valid,
         tracker_singular_values_per_nm=tracker_singular_values,
         tracker_crlb_rms_nm=tracker_crlb_rms_nm,
         tracker_loss=tracker_loss,
         tracker_crlb_loss=tracker_crlb_loss,
         optimal_u_stack=optimal_u_stack,
         optimal_u_stack_wavelengths_m=stack_wavelengths,
-        optimizer_objective_value=float(best_objective),
+        optimizer_objective_value=float(best.objective),
     )
 
 
@@ -1389,21 +1394,16 @@ def _fit_native_params_to_canonical_start(
         row_error = (u_r - target_r) ** 2 + (u_i - target_i) ** 2
         return torch_mod.sum(weights_t * row_error) / norm_t
 
-    def _fit_obj_np(x: NDArray[np.float64]) -> float:
-        with torch_mod.no_grad():
-            p_t = torch_mod.from_numpy(np.asarray(x, dtype=np.float64))
-            return float(_fit_objective(p_t).item())
-
-    def _fit_jac_np(x: NDArray[np.float64]) -> NDArray[np.float64]:
+    def _fit_obj_and_grad_np(x: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
         p_t = torch_mod.from_numpy(np.asarray(x, dtype=np.float64)).requires_grad_(True)
         loss = _fit_objective(p_t)
         loss.backward()
-        return p_t.grad.detach().numpy().astype(np.float64)
+        return float(loss.item()), p_t.grad.detach().numpy().astype(np.float64)
 
     result = minimize(
-        _fit_obj_np,
+        _fit_obj_and_grad_np,
         np.asarray(canonical_params, dtype=np.float64),
-        jac=_fit_jac_np,
+        jac=True,
         method="BFGS",
         options={"maxiter": 500, "gtol": 1.0e-10},
     )
@@ -1565,8 +1565,13 @@ def _right_nullspace(matrix: NDArray[np.complex128]) -> NDArray[np.complex128]:
     if matrix.size == 0:
         return np.eye(matrix.shape[1], dtype=np.complex128)
     _, singular, vh = np.linalg.svd(matrix, full_matrices=True)
-    scale = float(singular[0]) if singular.size else 1.0
-    tol = max(matrix.shape) * np.finfo(np.float64).eps * max(scale, 1.0)
+    # Stellar rows can be a square-root factor of a disk coherence matrix,
+    # whose eigenvalues carry roundoff of order n*eps of the largest; the
+    # square root turns that into rows of relative amplitude ~sqrt(n*eps).
+    # Counted as rank, they erase the exact nullspace that coherent splitter
+    # copies leave (kilo_keck_6 at J = 4: physical modes down to 1.1e-5 of the
+    # largest, roundoff at 5e-9), and this warm start silently disappears.
+    tol = np.sqrt(matrix.shape[1] * np.finfo(np.float64).eps) * float(singular[0])
     rank = int(np.sum(singular > tol))
     return vh[rank:].conjugate().T.astype(np.complex128, copy=False)
 

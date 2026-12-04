@@ -240,6 +240,63 @@ piston (whose measurement noise is booked to the common mode under the
 "slow, small per-mode piston" assumption). A 50 nm, 10 ms fiber drift is not
 slow or small, so that assumption does not carry over.
 
+## Tracking a Laser-Metrology Residual
+
+`fiber_metrology_residual_nm` asserts the fiber OPD left after laser
+metrology, independent per fiber per PBS arm, with averaging bandwidth
+`f_m = fiber_metrology_bandwidth_hz`. By default starlight does not act on it:
+the arm-local covariance is `sigma_m^2 I` at `f_m`, and the inter-telescope
+fiber term leaves the common loop.
+
+With `fiber_metrology_starlight_tracking = true` the residual replaces the raw
+drift as the disturbance the starlight fiber tracker follows. It is real path
+error at the science wavelength, including metrology non-common-path error, so
+starlight sees it. It is modeled as an OU process with RMS `sigma_m` and
+
+```text
+tau_m = 1 / (4 f_m),
+```
+
+the inverse of the open-loop OU bandwidth `f = 1/(4 tau)` used above, so a
+residual the tracker cannot follow keeps exactly the asserted `f_m`
+(25 ms at 10 Hz; Lorentzian corner `1/(2 pi tau_m) = 6.4 Hz`). The raw
+`fiber_opd_rms_nm` no longer enters. The option is modeled for two telescopes,
+`projected` covariance, and the `chip_fisher` CRLB, with matching detector and
+chip PBS arm counts. The stage rejects any other configuration.
+
+Each arm's fiber space (two telescopes, `N` fibers each) is spanned by three
+groups of modes, each filtered by the delayed Kalman-Bucy model with prior
+`sigma_m^2` and `tau_m`:
+
+- the `2(N-1)` intra-telescope modes, with CRLBs from the joint chip Fisher
+  matrix (common piston marginalized), as for the raw drift;
+- the telescope-mean differential `u = (+1, ..., -1, ...)/sqrt(2N)`. Its CRLB
+  is that arm's own CRLB for `delta = mean_0 - mean_1` (intra offsets
+  marginalized) times `sqrt(2N)/2`, since `delta = (2/sqrt(2N)) y`. Its
+  estimation noise is that arm's common-piston noise. It is filtered beside
+  the common loop, not inside it: the common loop is the asserted path's.
+  Adding the errors of separate optimal filters on one measurement
+  bounds the joint filter's error for the sum from above, because the Wiener
+  error `int S N/(S + N) df` is subadditive in `S`. A dark arm leaves the other
+  arm's mode observed, and its own at the prior;
+- the arm's global piston, invisible to every port, left at its prior.
+
+For the delayed Kalman-Bucy filter in the photon-limited regime
+
+```text
+P = sqrt(2 a) sigma_m c + 2 a sigma_m^2 d,   a = 1/tau_m = 4 f_m,
+```
+
+so 3 nm at 10 Hz with `c = 0.04 nm sqrt(s)` and `d = 50 us` tracks to about
+1.0 nm per mode. Each mode's variance is capped at its prior, so the
+post-tracker covariance never exceeds `sigma_m^2 I` (PSD order). As the CRLBs
+grow it returns to exactly `sigma_m^2 I`. Every mode then has OU parameters
+`p0 = sigma_m^2` and `a_cl = a`, so the published joint eigenmodes average at
+`f_m` (linear) and `2 f_m` (quadratic), as on the asserted path. The global
+piston keeps the scalar per-fiber marginal at `sigma_m^2` in that limit. At
+high flux it adds `sigma_m^2 / (2N)` per fiber to that scalar, and that share
+leaks nowhere.
+
 ## Citations
 
 - Absil, O. et al. 2006, A&A 448, 787.

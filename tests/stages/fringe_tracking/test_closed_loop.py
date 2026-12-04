@@ -1919,6 +1919,176 @@ def test_closed_loop_metrology_keeps_post_pbs_fibers_arm_local(tmp_path: Path) -
     np.testing.assert_allclose(cov, (1.0e-9) ** 2 * np.eye(12), rtol=1.0e-12, atol=0.0)
 
 
+_METROLOGY_TRACKED = dict(
+    n_apertures=2,
+    n_subapertures=2,
+    dual_pol=True,
+    fiber_opd_rms_nm=50.0,
+    fiber_metrology_residual_nm=3.0,
+    fiber_metrology_bandwidth_hz=10.0,
+    fiber_estimator_model="kalman_bucy",
+    fiber_covariance_model="projected",
+    fiber_crlb_model="chip_fisher",
+)
+
+
+def _metrology_payload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    arm_scales: tuple[float, float],
+    tracked: bool,
+    **overrides: object,
+) -> dict[str, object]:
+    """Two-arm, two-telescope, two-fiber state whose joint chip Fisher comes from
+    fixed random bright-port Jacobians scaled per arm (0 = dark arm)."""
+
+    from nullsim.stages.fringe_tracking import closed_loop as cl_mod
+
+    rng = np.random.default_rng(7)
+    jacobians = [s * rng.standard_normal((6, 4)) for s in arm_scales]
+    rates = [np.full(6, 1.0e6), np.full(6, 1.0e6)]
+
+    def _fisher(*, params, **_kwargs):
+        return cl_mod._fisher_for_params(
+            params, arm_jacobians=jacobians, arm_rates=rates, n_apertures=2, n_fibers=2
+        )
+
+    monkeypatch.setattr(cl_mod, "_chip_fisher_result", _fisher)
+    return _fiber_drift_payload(
+        tmp_path,
+        **{**_METROLOGY_TRACKED, "fiber_metrology_starlight_tracking": tracked, **overrides},
+    )
+
+
+def test_closed_loop_starlight_tracks_metrology_residual_below_asserted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tracking the 3 nm residual lowers every arm's fiber covariance below the
+    asserted sigma_m^2 I, ignores the raw drift, and leaves the common loop
+    exactly as on the asserted path (no fiber share is counted there)."""
+
+    sigma_m = 3.0e-9
+    asserted = _metrology_payload(
+        tmp_path, monkeypatch, arm_scales=(1.0e13, 1.0e13), tracked=False
+    )
+    tracked = _metrology_payload(
+        tmp_path, monkeypatch, arm_scales=(1.0e13, 1.0e13), tracked=True
+    )
+    assert tracked["fiber_correlation_time_s"] == pytest.approx(0.025, rel=1.0e-12)
+    # Every port-visible direction (all but each arm's global piston) tracks
+    # well below the prior; nothing exceeds the asserted sigma_m^2 I.
+    visible = np.eye(4) - np.full((4, 4), 0.25)
+    for cov in tracked["arm_local_fiber_covariance_m2_per_arm"]:
+        assert np.linalg.eigvalsh(sigma_m**2 * np.eye(4) - cov).min() >= -1.0e-30
+        assert np.linalg.eigvalsh(visible @ cov @ visible).max() < 0.5 * sigma_m**2
+    for key in ("residual_common_differential_nm", "f_3db_hz", "crlb_m_sqrt_s"):
+        assert tracked[key] == asserted[key]
+    raw_500 = _metrology_payload(
+        tmp_path, monkeypatch, arm_scales=(1.0e13, 1.0e13), tracked=True,
+        fiber_opd_rms_nm=500.0,
+    )
+    assert raw_500["fiber_per_mode_residual_nm"] == tracked["fiber_per_mode_residual_nm"]
+
+
+def test_closed_loop_metrology_tracking_blind_limit_matches_asserted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a nearly blind tracker the full joint covariance is the asserted
+    sigma_m^2 I, the scalar OPD budget is the asserted one, and every fiber
+    mode averages like the 10 Hz prior (linear 10 Hz, quadratic 20 Hz)."""
+
+    from nullsim.physics.fringe_tracking import delayed_ou_quadratic_bandwidth_matrix_hz
+
+    asserted = _metrology_payload(
+        tmp_path, monkeypatch, arm_scales=(1.0e5, 1.0e5), tracked=False
+    )
+    blind = _metrology_payload(
+        tmp_path, monkeypatch, arm_scales=(1.0e5, 1.0e5), tracked=True
+    )
+    joint = np.asarray(blind["arm_local_fiber_covariance_m2_joint"])
+    np.testing.assert_allclose(joint, (3.0e-9) ** 2 * np.eye(8), rtol=0.0, atol=1.0e-24)
+    for key in ("sigma2_iid_per_mode_rad2", "residual_rms_opd_nm"):
+        assert blind[key] == pytest.approx(asserted[key], rel=1.0e-6)
+    modes = blind["arm_local_fiber_eigenmodes_joint"]
+    np.testing.assert_allclose(modes["bandwidths_hz"], 10.0, rtol=1.0e-6)
+    quadratic = delayed_ou_quadratic_bandwidth_matrix_hz(
+        sigma2_m2=modes["sigma2_m2"],
+        p0_m2=modes["p0_m2"],
+        a_s_inv=modes["a_s_inv"],
+        a_cl_s_inv=modes["a_cl_s_inv"],
+        latency_s=modes["latency_s"],
+    )
+    np.testing.assert_allclose(np.diag(quadratic), 20.0, rtol=1.0e-4)
+    for entry in asserted["arm_local_fiber_eigenmodes_per_arm"]:
+        np.testing.assert_allclose(entry["bandwidths_hz"], 10.0, rtol=0.0)
+
+
+def test_closed_loop_metrology_tracking_dark_arm_keeps_lit_arm_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dark PBS arm stays at the asserted residual; the lit arm still tracks
+    every fiber mode, including its telescope-mean differential."""
+
+    sigma2 = (3.0e-9) ** 2
+    payload = _metrology_payload(
+        tmp_path, monkeypatch, arm_scales=(1.0e13, 0.0), tracked=True
+    )
+    lit, dark = payload["arm_local_fiber_covariance_m2_per_arm"]
+    u_diff = np.array([1.0, 1.0, -1.0, -1.0]) / 2.0
+    u_mean = np.full(4, 0.5)
+    tracked_dirs = np.eye(4) - np.outer(u_mean, u_mean)
+    assert np.max(np.linalg.eigvalsh(tracked_dirs @ lit @ tracked_dirs)) < 0.5 * sigma2
+    assert float(u_diff @ lit @ u_diff) < 0.5 * sigma2
+    np.testing.assert_allclose(dark, sigma2 * np.eye(4), rtol=1.0e-12, atol=1.0e-30)
+    assert math.isfinite(float(payload["residual_common_differential_nm"]))
+    assert payload["f_3db_hz"] > 0.0
+
+
+def test_closed_loop_metrology_starlight_tracking_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = {"control_model": "photon_kalman", "n_modes": 24}
+    with pytest.raises(ValueError, match="fiber_metrology_residual_nm"):
+        ClosedLoopFringeTracker(
+            {**base, "fiber_metrology_starlight_tracking": True}, _context(tmp_path)
+        )
+    tracked = {
+        "fiber_estimator_model": "kalman_bucy",
+        "fiber_covariance_model": "projected",
+        "fiber_crlb_model": "chip_fisher",
+    }
+    for model in (
+        {**tracked, "fiber_estimator_model": "boxcar"},
+        {**tracked, "fiber_covariance_model": "iid"},
+        {**tracked, "fiber_crlb_model": "scalar"},
+    ):
+        with pytest.raises(ValueError, match="'projected'"):
+            ClosedLoopFringeTracker(
+                {
+                    **base,
+                    **model,
+                    "fiber_metrology_residual_nm": 3.0,
+                    "fiber_metrology_starlight_tracking": True,
+                },
+                _context(tmp_path),
+            )
+    with pytest.raises(ValueError, match="two telescopes"):
+        _metrology_payload(
+            tmp_path, monkeypatch, arm_scales=(1.0e13, 1.0e13), tracked=True,
+            dual_pol=False,
+        )
+    zero = _metrology_payload(
+        tmp_path, monkeypatch, arm_scales=(1.0e13, 1.0e13), tracked=True,
+        fiber_metrology_residual_nm=0.0,
+    )
+    assert zero["fiber_metrology_starlight_tracking"] is True
+
+
 def test_closed_loop_unobservable_common_piston_publishes_open_loop_budget(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

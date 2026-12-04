@@ -246,17 +246,51 @@ class ClosedLoopFringeTracker(BaseStage):
         fiber_crlb_model: Literal["scalar", "chip_fisher"] = "scalar"
         fiber_crlb_n_spectral_channels: int = PydanticField(default=4, ge=1)
         # Optional post-metrology science-wavelength fiber OPD residual (nm).
-        # Kept strictly distinct from starlight tracking so the same
-        # disturbance is never corrected twice.
+        # By default it is left uncorrected by starlight (the same disturbance
+        # is never corrected twice); fiber_metrology_starlight_tracking below
+        # lets the starlight tracker act on it instead.
         fiber_metrology_residual_nm: float | None = PydanticField(
             default=None, ge=0.0
         )
         fiber_metrology_bandwidth_hz: float | None = PydanticField(
             default=None, gt=0.0
         )
+        # Opt-in: let the starlight fiber tracker act on what metrology leaves.
+        # Metrology removes the raw fiber_opd_rms_nm drift; its residual is
+        # modeled as an independent Ornstein-Uhlenbeck process per fiber per
+        # PBS arm with RMS fiber_metrology_residual_nm and correlation time
+        # 1 / (4 fiber_metrology_bandwidth_hz) (the averaging-bandwidth
+        # convention, so an untracked residual keeps fiber_metrology_bandwidth_hz;
+        # fiber_correlation_time_s when the bandwidth is unset). The residual
+        # is real path error at the science wavelength (non-common-path
+        # metrology error included), so starlight sees it, and it is tracked in
+        # place of the raw drift. Modeled for two telescopes with projected
+        # covariance and the chip_fisher CRLB (see
+        # _complete_metrology_fiber_modes). False keeps the residual
+        # uncorrected at its asserted value.
+        fiber_metrology_starlight_tracking: bool = False
 
         @model_validator(mode="after")
         def _validate_vibration_lines(self) -> Self:
+            if (
+                self.fiber_metrology_starlight_tracking
+                and self.fiber_metrology_residual_nm is None
+            ):
+                raise ValueError(
+                    "fiber_metrology_starlight_tracking = true needs "
+                    "fiber_metrology_residual_nm."
+                )
+            if self.fiber_metrology_starlight_tracking and (
+                self.fiber_estimator_model != "kalman_bucy"
+                or self.fiber_covariance_model != "projected"
+                or self.fiber_crlb_model != "chip_fisher"
+            ):
+                raise ValueError(
+                    "fiber_metrology_starlight_tracking = true is modeled only "
+                    "with fiber_estimator_model = 'kalman_bucy', "
+                    "fiber_covariance_model = 'projected', and "
+                    "fiber_crlb_model = 'chip_fisher'."
+                )
             if (
                 self.fiber_opd_rms_nm > 0.0
                 or self.fiber_metrology_residual_nm is not None
@@ -1197,14 +1231,29 @@ def _photon_kalman_common_terms_rad2(
             stage_name=stage_name,
         )
         crlb_m_sqrt_s = float(fisher_model.common_crlb_m_sqrt_s)
+    tracks_metrology = _tracks_metrology_residual(params)
+    if tracks_metrology:
+        n_apertures = int(state.geometry.n_apertures or 1)
+        n_fisher_arms = len(fisher_model.arm_alone_common_crlbs_m_sqrt_s)
+        if n_apertures != 2 or n_fisher_arms != tracker_budget.n_pol_arms:
+            raise ValueError(
+                f"{stage_name}: fiber_metrology_starlight_tracking is modeled for "
+                "two telescopes with the detector's PBS arm count matching the "
+                f"chip's; got {n_apertures} telescope(s), {n_fisher_arms} chip "
+                f"arm(s), and {tracker_budget.n_pol_arms} detector arm(s)."
+            )
+    fiber_rms_nm, fiber_tau_s = _tracked_fiber_disturbance(params)
     n_fibers, fiber_intra_m2, fiber_diff_m2 = _fiber_drift_split_m2(
-        state, params, stage_name
+        state, fiber_rms_nm, stage_name
     )
     if params.fiber_metrology_residual_nm is not None:
         # Post-metrology science-wavelength residual: independent per fiber per
         # PBS arm, so the full per-arm covariance sigma^2 * I (including its
         # per-arm telescope-mean differential part) lives in arm_local_cov at
         # fiber_metrology_bandwidth_hz rather than the shared atmospheric loop.
+        # When starlight tracks it, each arm's telescope-mean mode gets its own
+        # filter (see _complete_metrology_fiber_modes), so the common loop is
+        # the asserted path's in both cases.
         n_fibers = _fibers_per_telescope(state, stage_name)
         fiber_diff_for_pk_m2 = 0.0
     elif (
@@ -1256,11 +1305,11 @@ def _photon_kalman_common_terms_rad2(
             open_legs.append(
                 (float(broadband_rms_m) ** 2, float(VIBRATION_BROADBAND_CUTOFF_HZ))
             )
-        if float(fiber_diff_for_pk_m2) > 0.0 and float(params.fiber_correlation_time_s) > 0.0:
+        if float(fiber_diff_for_pk_m2) > 0.0 and fiber_tau_s > 0.0:
             open_legs.append(
                 (
                     float(fiber_diff_for_pk_m2),
-                    1.0 / (4.0 * float(params.fiber_correlation_time_s)),
+                    1.0 / (4.0 * fiber_tau_s),
                 )
             )
         dc_line_m2 = float(
@@ -1327,7 +1376,7 @@ def _photon_kalman_common_terms_rad2(
             crlb_m_sqrt_s=crlb_m_sqrt_s,
             latency_s=float(params.loop_latency_s),
             ou_sigma2_m2=fiber_diff_for_pk_m2,
-            ou_correlation_time_s=float(params.fiber_correlation_time_s),
+            ou_correlation_time_s=fiber_tau_s,
         )
     estimation_rad2 = result.estimation_m2 * rad_per_m**2
     prediction_rad2 = result.prediction_m2 * rad_per_m**2
@@ -1403,7 +1452,7 @@ def _photon_kalman_common_terms_rad2(
         "tracker_rate_cap_hz": float(tracker_budget.rate_cap_hz),
         "tracker_rate_clipped": bool(tracker_budget.rate_clipped),
     }
-    if params.fiber_metrology_residual_nm is not None:
+    if params.fiber_metrology_residual_nm is not None and not tracks_metrology:
         metro_sigma_m = float(params.fiber_metrology_residual_nm) / _M_TO_NM
         n_ap = int(state.geometry.n_apertures or 1)
         n_phys = n_ap * n_fibers
@@ -1446,8 +1495,11 @@ def _photon_kalman_common_terms_rad2(
                 "sigma2_fiber_per_mode_rad2": float(marginal_var_m2 * rad_per_m**2),
             }
         )
-    elif params.fiber_opd_rms_nm > 0.0:
-        tau_f_s = float(params.fiber_correlation_time_s)
+        if params.fiber_metrology_starlight_tracking:
+            # A zero residual leaves nothing to track; keep the provenance.
+            breakdown["fiber_metrology_starlight_tracking"] = True
+    elif fiber_rms_nm > 0.0:
+        tau_f_s = fiber_tau_s
         # Atmospheric and AO piston are common to both polarization arms and
         # pool their counts; each arm's fiber drift is seen only by that
         # arm's own bright ports, so its tracker gets one arm's photons.
@@ -1469,7 +1521,8 @@ def _photon_kalman_common_terms_rad2(
             fisher_model is not None
             and params.fiber_covariance_model == "projected"
             and (
-                n_fibers > 1
+                tracks_metrology
+                or n_fibers > 1
                 or (
                     fisher_model.joint_intra_eigen_crlbs_m_sqrt_s is not None
                     and fisher_model.joint_intra_eigen_crlbs_m_sqrt_s.size > 0
@@ -1481,7 +1534,7 @@ def _photon_kalman_common_terms_rad2(
             # inter-telescope fiber modes, retaining cross-arm estimation
             # covariance) and compute the exact common-to-local estimation
             # cross-covariance from the inverse Fisher cross block.
-            sigma2_full_m2 = (float(params.fiber_opd_rms_nm) / _M_TO_NM) ** 2
+            sigma2_full_m2 = (fiber_rms_nm / _M_TO_NM) ** 2
             is_kb = params.fiber_estimator_model == "kalman_bucy"
             a_ou = 1.0 / tau_f_s
 
@@ -1564,10 +1617,18 @@ def _photon_kalman_common_terms_rad2(
 
             arm_covs: list[np.ndarray] = []
             arm_eigenmodes_out: list[dict[str, np.ndarray]] = []
-            if (
-                fisher_model.joint_intra_eigen_crlbs_m_sqrt_s is not None
-                and fisher_model.joint_intra_eigen_bases is not None
-            ):
+            joint_crlbs = fisher_model.joint_intra_eigen_crlbs_m_sqrt_s
+            joint_bases = fisher_model.joint_intra_eigen_bases
+            n_fisher_modes = 0 if joint_crlbs is None else int(joint_crlbs.size)
+            if tracks_metrology:
+                joint_crlbs, joint_bases = _complete_metrology_fiber_modes(
+                    joint_crlbs,
+                    joint_bases,
+                    n_arms=n_arms,
+                    n_fibers=n_fibers,
+                    arm_alone_crlbs_m_sqrt_s=fisher_model.arm_alone_common_crlbs_m_sqrt_s,
+                )
+            if joint_crlbs is not None and joint_bases is not None:
                 (
                     p_j,
                     bw_j,
@@ -1579,8 +1640,8 @@ def _photon_kalman_common_terms_rad2(
                     mode_totals,
                     mode_ests,
                     mode_preds,
-                ) = _solve_ou_eigenmodes(fisher_model.joint_intra_eigen_crlbs_m_sqrt_s)
-                b_joint = np.asarray(fisher_model.joint_intra_eigen_bases, dtype=np.float64)
+                ) = _solve_ou_eigenmodes(joint_crlbs)
+                b_joint = np.asarray(joint_bases, dtype=np.float64)
                 b_flat = b_joint.reshape(n_arms * n_phys, -1)
                 cov_j = (b_flat * p_j[np.newaxis, :]) @ b_flat.T
                 arm_local_cov_joint = 0.5 * (cov_j + cov_j.T)
@@ -1638,13 +1699,10 @@ def _photon_kalman_common_terms_rad2(
                         fisher_model.common_local_crlb_cross_m2_s, dtype=np.float64
                     )
                     t_c = float(result.window_s)
-                    cov_delta_ek = np.zeros(r_cross.size, dtype=np.float64)
+                    # Modes appended for metrology tracking carry no cross term.
+                    cov_delta_ek = np.zeros(b_flat.shape[1], dtype=np.float64)
                     for k_i, (r_ck, c_k) in enumerate(
-                        zip(
-                            r_cross,
-                            fisher_model.joint_intra_eigen_crlbs_m_sqrt_s,
-                            strict=True,
-                        )
+                        zip(r_cross, joint_crlbs[:n_fisher_modes], strict=True)
                     ):
                         if not (math.isfinite(c_k) and c_k > 0.0 and math.isfinite(r_ck)):
                             continue
@@ -1758,7 +1816,7 @@ def _photon_kalman_common_terms_rad2(
                 fiber_crlb_mode_m_sqrt_s = fiber_crlb_m_sqrt_s
 
             if params.fiber_covariance_model == "projected" and n_fibers > 1:
-                sigma2_full_m2 = (float(params.fiber_opd_rms_nm) / _M_TO_NM) ** 2
+                sigma2_full_m2 = (fiber_rms_nm / _M_TO_NM) ** 2
                 if not math.isfinite(fiber_crlb_mode_m_sqrt_s):
                     per_mode = PhotonKalmanResidual(
                         total_m2=sigma2_full_m2,
@@ -1853,6 +1911,36 @@ def _photon_kalman_common_terms_rad2(
                 "sigma2_fiber_per_mode_rad2": float(marginal_total_m2 * rad_per_m**2),
             }
         )
+        if tracks_metrology:
+            breakdown.update(
+                {
+                    "fiber_covariance_model": (
+                        f"metrology_tracked_{params.fiber_covariance_model}"
+                    ),
+                    "fiber_metrology_residual_nm": float(
+                        params.fiber_metrology_residual_nm
+                    ),
+                    "fiber_metrology_bandwidth_hz": (
+                        float(params.fiber_metrology_bandwidth_hz)
+                        if params.fiber_metrology_bandwidth_hz is not None
+                        else 1.0 / (4.0 * tau_f_s)
+                    ),
+                    "fiber_metrology_starlight_tracking": True,
+                    "fiber_metrology_assumptions": (
+                        "Metrology removes the raw fiber_opd_rms_nm drift. Its "
+                        "residual is an independent Ornstein-Uhlenbeck process "
+                        "per fiber per PBS arm (RMS fiber_metrology_residual_nm, "
+                        "tau = 1/(4 fiber_metrology_bandwidth_hz)), is real path "
+                        "error at the science wavelength and so visible to "
+                        "starlight. Per arm, the intra-telescope modes (joint "
+                        "chip Fisher CRLBs) and the telescope-mean differential "
+                        "(that arm's own CRLB) are each filtered beside the "
+                        "common loop, which is the asserted path's; the global "
+                        "piston stays at its prior. Each mode's post-tracker "
+                        "variance is at most the asserted one."
+                    ),
+                }
+            )
         if arm_local_cov_per_arm is not None:
             breakdown["arm_local_fiber_covariance_m2_per_arm"] = arm_local_cov_per_arm
             if "arm_eigenmodes_out" in locals() and arm_eigenmodes_out:
@@ -1868,9 +1956,101 @@ def _photon_kalman_common_terms_rad2(
     return common_terms, breakdown
 
 
+def _tracks_metrology_residual(params: ClosedLoopFringeTracker.Params) -> bool:
+    """True when the starlight fiber tracker follows a nonzero metrology residual."""
+
+    return bool(
+        params.fiber_metrology_starlight_tracking
+        and params.fiber_metrology_residual_nm is not None
+        and params.fiber_metrology_residual_nm > 0.0
+    )
+
+
+def _tracked_fiber_disturbance(
+    params: ClosedLoopFringeTracker.Params,
+) -> tuple[float, float]:
+    """``(rms_nm, correlation_time_s)`` of the fiber OU drift the tracker follows.
+
+    The raw ``fiber_opd_rms_nm`` drift by default. With
+    ``fiber_metrology_starlight_tracking``, metrology has removed that drift
+    and the tracker follows the metrology residual instead: RMS
+    ``fiber_metrology_residual_nm``, correlation time
+    ``tau_m = 1 / (4 fiber_metrology_bandwidth_hz)``. That inverts the
+    open-loop OU averaging bandwidth ``1 / (4 tau)`` used throughout this
+    stage, so a residual the tracker cannot follow keeps exactly the asserted
+    bandwidth. Without a bandwidth, ``fiber_correlation_time_s`` is used, which
+    matches the asserted path's default of ``1 / (4 fiber_correlation_time_s)``.
+    """
+
+    if _tracks_metrology_residual(params):
+        bandwidth_hz = params.fiber_metrology_bandwidth_hz
+        tau_s = (
+            1.0 / (4.0 * float(bandwidth_hz))
+            if bandwidth_hz is not None
+            else float(params.fiber_correlation_time_s)
+        )
+        return float(params.fiber_metrology_residual_nm), tau_s
+    return float(params.fiber_opd_rms_nm), float(params.fiber_correlation_time_s)
+
+
+def _complete_metrology_fiber_modes(
+    crlbs_m_sqrt_s: np.ndarray | None,
+    bases: np.ndarray | None,
+    *,
+    n_arms: int,
+    n_fibers: int,
+    arm_alone_crlbs_m_sqrt_s: tuple[float, ...],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Complete the joint intra-telescope fiber modes to every fiber direction.
+
+    For a tracked metrology residual (two telescopes, ``N`` fibers each) each
+    arm adds two unit modes to the intra-telescope Fisher modes:
+
+    - the telescope-mean differential ``u = (+1, ..., -1, ...) / sqrt(2N)``.
+      It is followed by its own filter on that arm's photons, whose CRLB is
+      the arm's own CRLB for ``delta = mean_0 - mean_1`` scaled by
+      ``sqrt(2N) / 2`` (``delta = (2 / sqrt(2N)) y``). Its estimation noise is
+      the common-piston noise of that arm. Booking it beside the common loop
+      rather than inside it keeps the common loop identical to the asserted
+      path and adds the two filters' errors, an upper bound on the joint
+      filter's error for the sum (the Wiener error is subadditive in the
+      signal spectrum).
+    - the arm's global piston, invisible to every port, left at its prior
+      (CRLB ``inf``).
+
+    With every CRLB infinite the completed covariance is ``sigma_m^2 I``, the
+    asserted one.
+    """
+
+    n_phys = 2 * n_fibers
+    crlbs = (
+        np.zeros(0)
+        if crlbs_m_sqrt_s is None
+        else np.asarray(crlbs_m_sqrt_s, dtype=np.float64)
+    )
+    basis = (
+        np.zeros((n_arms, n_phys, 0))
+        if bases is None
+        else np.asarray(bases, dtype=np.float64)
+    )
+    u_diff = np.repeat([1.0, -1.0], n_fibers) / math.sqrt(n_phys)
+    u_mean = np.full(n_phys, 1.0 / math.sqrt(n_phys))
+    extra = np.zeros((n_arms, n_phys, 2 * n_arms))
+    extra_crlbs = np.empty(2 * n_arms)
+    for arm_i, c_delta in enumerate(arm_alone_crlbs_m_sqrt_s):
+        extra[arm_i, :, 2 * arm_i] = u_diff
+        extra[arm_i, :, 2 * arm_i + 1] = u_mean
+        extra_crlbs[2 * arm_i] = float(c_delta) * math.sqrt(n_phys) / 2.0
+        extra_crlbs[2 * arm_i + 1] = math.inf
+    return (
+        np.concatenate([crlbs, extra_crlbs]),
+        np.concatenate([basis, extra], axis=2),
+    )
+
+
 def _fiber_drift_split_m2(
     state: SimulationState,
-    params: ClosedLoopFringeTracker.Params,
+    fiber_rms_nm: float,
     stage_name: str,
 ) -> tuple[int, float, float]:
     """Split independent per-fiber OU drift into per-mode and differential parts.
@@ -1882,10 +2062,10 @@ def _fiber_drift_split_m2(
     ``(N, intra_m2, differential_m2)``; ``(0, 0, 0)`` when drift is off.
     """
 
-    if params.fiber_opd_rms_nm == 0.0:
+    if fiber_rms_nm == 0.0:
         return 0, 0.0, 0.0
     n_fibers = _fibers_per_telescope(state, stage_name)
-    sigma2_m2 = (float(params.fiber_opd_rms_nm) / _M_TO_NM) ** 2
+    sigma2_m2 = (float(fiber_rms_nm) / _M_TO_NM) ** 2
     intra_m2 = sigma2_m2 * (1.0 - 1.0 / n_fibers)
     n_ap = int(state.geometry.n_apertures or 1)
     if n_ap >= 2:
@@ -2324,6 +2504,9 @@ class _ChipFisherResult:
     joint_intra_eigen_crlbs_m_sqrt_s: np.ndarray | None = None
     joint_intra_eigen_bases: np.ndarray | None = None
     common_local_crlb_cross_m2_s: np.ndarray | None = None
+    # Metrology-residual tracking only: each arm's own CRLB for its
+    # telescope-mean differential piston, intra-telescope offsets marginalized.
+    arm_alone_common_crlbs_m_sqrt_s: tuple[float, ...] | None = None
 
 
 def _chip_fisher_result(
@@ -2478,12 +2661,33 @@ def _chip_fisher_result(
         arm_jacobians.append(vis * (resp.response_counts_per_m @ collapse))
         arm_rates.append(mu_var)
 
+    return _fisher_for_params(
+        params,
+        arm_jacobians=arm_jacobians,
+        arm_rates=arm_rates,
+        n_apertures=n_ap,
+        n_fibers=n_fibers,
+    )
+
+
+def _fisher_for_params(
+    params: ClosedLoopFringeTracker.Params,
+    *,
+    arm_jacobians: Sequence[np.ndarray],
+    arm_rates: Sequence[np.ndarray],
+    n_apertures: int,
+    n_fibers: int,
+) -> _ChipFisherResult:
+    """Joint Fisher CRLBs for the configured fiber model, plus each arm's own
+    telescope-mean CRLB when starlight tracks the metrology residual."""
+
+    n_ap = int(n_apertures)
     effective_fiber_rms_nm = (
         float(params.fiber_metrology_residual_nm)
         if params.fiber_metrology_residual_nm is not None
         else float(params.fiber_opd_rms_nm)
     )
-    return _chip_fisher_from_jacobians(
+    result = _chip_fisher_from_jacobians(
         arm_jacobians=arm_jacobians,
         arm_rates=arm_rates,
         n_apertures=n_ap,
@@ -2496,6 +2700,18 @@ def _chip_fisher_result(
             and effective_fiber_rms_nm > 0.0
         ),
     )
+    if not _tracks_metrology_residual(params):
+        return result
+    arm_alone = tuple(
+        _chip_fisher_from_jacobians(
+            arm_jacobians=[jac],
+            arm_rates=[rates],
+            n_apertures=n_ap,
+            n_fibers=n_fibers,
+        ).common_crlb_m_sqrt_s
+        for jac, rates in zip(arm_jacobians, arm_rates, strict=True)
+    )
+    return replace(result, arm_alone_common_crlbs_m_sqrt_s=arm_alone)
 
 
 def _chip_fisher_from_jacobians(

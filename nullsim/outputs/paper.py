@@ -14,7 +14,7 @@ import logging
 import math
 import shutil
 import tempfile
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import combinations
 from pathlib import Path
@@ -27,6 +27,7 @@ from nullsim.pipeline import registry
 
 LOGGER = logging.getLogger(__name__)
 _FOUR_HOURS_S = 4.0 * 3600.0
+_RAD_PER_MAS = math.pi / (180.0 * 3600.0 * 1000.0)
 
 
 @dataclass(frozen=True)
@@ -1806,6 +1807,7 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
     import pandas as pd
 
     from nullsim.catalogs import load_catalog
+    from nullsim.catalogs.exoplanets import host_angular_diameter_mas, host_stars
     from nullsim.outputs.plots._kilo_planet_overlay import (
         GEOMETRIC_ALBEDO_DEFAULT,
         _resolve_lambertian_phase,
@@ -1857,6 +1859,7 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
     }
     rows: list[dict[str, Any]] = []
     phi = _resolve_lambertian_phase(phase_convention)
+    hosts = host_stars(source.to_dict("records"))
     # Whether this run produces separation-resolved characterization curves at
     # all (some cells may be skipped via skip_jmags); used to suppress the
     # single-scene scalar char SNR fallback on cells whose curve was skipped.
@@ -1867,9 +1870,20 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
     sweep_jmags = [
         jmag for cell in collection.records if (jmag := _record_jmag(cell)) is not None
     ]
+    multi_diameter = len({_record_scene_disk_mas(r) for r in collection.records}) > 1
     for planet in planets:
         raw = by_name.get(planet.name)
-        record = _record_for_jmag(collection, _float_value(raw, "sy_jmag"))
+        host = hosts.get(str(raw.get("hostname") or "").strip()) if raw is not None else None
+        host_disk = None if host is None else host_angular_diameter_mas(host)
+        # Cells retuned for a grid of stellar diameters: take the cell nearest
+        # the host in J, then the smallest diameter at or above the host's
+        # (the configured scene star for a host without a radius).
+        target_disk_mas = (
+            host_disk[0] if host_disk is not None else _scene_star_disk_config_mas(collection)
+        )
+        record = _record_for_jmag(
+            collection, _float_value(raw, "sy_jmag"), target_disk_mas=target_disk_mas
+        )
         sensitivity = _find_component(record, "sensitivity.detection_curve")
         performance = _find_component(record, "performance.standard")
         # The sweep simulates a discrete J-mag grid; _record_for_jmag picks the
@@ -1946,6 +1960,29 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
                 sensitivity, "effective_null_with_disk", default=realized_null
             ),
         )
+        # The stages publish their disk terms against stellar diameter for the
+        # chips tuned to the scene star; read them at this host's diameter.
+        scene_disk_mas = _record_scene_disk_mas(record)
+        host_disk_mas = scene_disk_mas if host_disk is None else host_disk[0]
+        disk_null_floor = _first_float(sensitivity, "disk_null_floor", default=0.0)
+        det_disk_mas = scene_disk_mas
+        if host_disk is None:
+            det_status = "host radius unknown"
+        elif np.isclose(host_disk_mas, scene_disk_mas):
+            det_status = "corrected"
+            det_disk_mas = host_disk_mas
+        elif not np.isfinite(effective_null):
+            det_status = "separation outside the sensitivity grid"
+        elif not _leakage_follows_null_curve(performance, sensitivity, effective_null):
+            det_status = "no per-separation null for the leakage"
+        else:
+            host_null, host_floor, det_status, evaluated_mas = _detection_null_at_host(
+                record, sensitivity, float(planet.separation_mas), host_disk_mas,
+                float(effective_null),
+            )
+            if det_status.startswith("corrected"):
+                effective_null, disk_null_floor = host_null, host_floor
+                det_disk_mas = evaluated_mas
         planet_rate = planet_base_hz * reflected_contrast * max(throughput_dark, 0.0)
         leakage_rate = _detected_leakage_rate_for_planet(
             performance=performance,
@@ -1982,23 +2019,24 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
             # (throughput, static leak) and rescale the stellar rate to the
             # host magnitude. The realized floor, eps, and systematic
             # bandwidth depend on J, so they come from the host's own cell.
+            # A donor retuned for the same stellar diameter when one exists,
+            # else the smallest diameter at or above the host's (its curve is
+            # then corrected below).
             curve_records = [
                 r
                 for r in collection.records
                 if _find_component(r, "characterization.detection_curve")
                 is not None
             ]
+            same_disk = [
+                r for r in curve_records
+                if np.isclose(_record_scene_disk_mas(r), scene_disk_mas)
+            ]
             if curve_records and target_jmag is not None:
-                char_record = min(
-                    curve_records,
-                    key=lambda r: abs(
-                        (
-                            target_jmag
-                            if _record_jmag(r) is None
-                            else _record_jmag(r)
-                        )
-                        - target_jmag
-                    ),
+                char_record = _nearest_record(
+                    same_disk or curve_records,
+                    target_jmag,
+                    None if same_disk else target_disk_mas,
                 )
                 donor_char = _find_component(char_record, "characterization.spectro")
                 char_curve = _char_curve_rescaled_to_cell(
@@ -2029,6 +2067,28 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
                     else 1.0
                 )
         char_meta_record = record if host_char is not None else char_record
+        # A borrowed curve carries the donor cell's per-anchor disk arrays, so
+        # it moves with the donor chips at the donor's scene diameter.
+        char_statuses: list[str] = []
+        if host_disk is not None:
+            curve_scene_mas = _record_scene_disk_mas(char_record)
+            if char_curve is not None and not np.isclose(host_disk_mas, curve_scene_mas):
+                char_curve, status = _char_curve_at_host(
+                    char_curve, host_disk_mas, curve_scene_mas,
+                    constraint_is_physical_disk=_optimizer_constrains_physical_disk(
+                        char_record, "characterization.detection_curve"
+                    ),
+                )
+                char_statuses.append(f"characterization curve: {status}")
+            meta_scene_mas = _record_scene_disk_mas(char_meta_record)
+            if char is not None and not np.isclose(host_disk_mas, meta_scene_mas):
+                char, status = _char_spectro_at_host(
+                    char, host_disk_mas, meta_scene_mas,
+                    constraint_is_physical_disk=_optimizer_constrains_physical_disk(
+                        char_meta_record, "characterization.spectro"
+                    ),
+                )
+                char_statuses.append(f"characterization spectro: {status}")
         char_planet, char_leakage, char_snr, char_max_r = (
             _characterization_rates_for_planet(
             record=char_record,
@@ -2060,8 +2120,35 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
             else classify_by_radius(radius),
             "dist_pc": _float_value(raw, "sy_dist"),
             "host_jmag": _float_value(raw, "sy_jmag"),
-            "spectral_type": "" if raw is None else str(raw.get("st_spectype") or ""),
-            "assumed_star_disk_mas": _assumed_star_disk_mas(collection),
+            "spectral_type": (
+                raw.get("st_spectype")
+                if raw is not None and isinstance(raw.get("st_spectype"), str)
+                else ""
+            ),
+            # The diameter the detection disk term was evaluated at (the
+            # grid's largest diameter when the host is clamped there, the
+            # scene star when uncorrected); host_disk_mas is the requested one.
+            "assumed_star_disk_mas": float(det_disk_mas),
+            "star_disk_source": _star_disk_source(
+                host_disk,
+                det_status,
+                char_statuses,
+                cell_disk_mas=scene_disk_mas if multi_diameter else None,
+            ),
+            # Scene diameter of the cell whose chips the row uses, and of the
+            # cell its characterization curve came from (a donor if borrowed).
+            "cell_disk_mas": float(scene_disk_mas),
+            "char_cell_disk_mas": (
+                float(_record_scene_disk_mas(char_record))
+                if char_curve is not None
+                else float(scene_disk_mas)
+            ),
+            "host_disk_mas": float(host_disk_mas) if host_disk is not None else float("nan"),
+            "host_archive_radii_rsun": (
+                "" if host is None
+                else ";".join(f"{r:g}" for r in host.archive_radii_rsun)
+            ),
+            "disk_null_floor": float(disk_null_floor),
             "radius_rearth": radius,
             "radius_is_estimated": int(bool(planet.radius_is_estimated)),
             "sma_au": _float_value(raw, "pl_orbsmax"),
@@ -2074,9 +2161,9 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
             "leakage_rate_dark": float(leakage_rate),
             "planet_signal_rate_dark": float(planet_rate),
             "snr_det_4h": float(snr_det),
-            "null_instability": _first_float(
-                sensitivity, "null_instability", default=0.0
-            ),
+            # CV of the leak fluctuation against this row's effective null;
+            # the scene cell's CV when sensitivity publishes no absolute RMS.
+            "null_instability": _row_null_instability(sensitivity, effective_null),
             "ft_servo_bandwidth_hz": _frame_rate_hz(record),
             "sky_rate_per_dark_port": _sky_rate_per_dark_port_at(
                 record, float(planet.separation_mas)
@@ -2113,6 +2200,7 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
             "char_dark_null_depth": _first_float(char, "dark_null_depth", default=0.0),
             "char_planet_signal_rate": float(char_planet),
             "char_leakage_rate": float(char_leakage),
+            # At the host's diameter when star_disk_source says so.
             "char_disk_leak": _first_float(
                 char, "spectro_band_disk_leak", "spectro_disk_leak", default=0.0
             ),
@@ -2207,6 +2295,28 @@ def _survey_config_summary(collection: RunCollection) -> dict[str, Any]:
         "run_name": collection.config.run.name,
         "config_hash": collection.config.config_hash,
         "planet_catalog": catalog_path.name,
+        "planet_catalog_retrieval_date": (
+            None if catalog_cfg is None else catalog_cfg.retrieval_date.isoformat()
+        ),
+        # "file_date": the pull date was not recorded; the date is the file's.
+        "planet_catalog_retrieval_date_basis": (
+            None if catalog_cfg is None else catalog_cfg.retrieval_date_basis
+        ),
+        "planet_catalog_amendments": (
+            []
+            if catalog_cfg is None
+            else [a.model_dump(mode="json") for a in catalog_cfg.amendments]
+        ),
+        "star_disk_model": (
+            "One radius per host (median archive st_rad over its planets), else a "
+            "main-sequence radius from st_mass inside its domain (Demircan & "
+            "Kahraman 1991), else the cell's scene star. Disk terms are read from "
+            "the stages' published disk-vs-diameter arrays (a local power law in "
+            "diameter) for the chips of the cell nearest the host in J and, when "
+            "the sweep retunes chips on a grid of stellar diameters, in log "
+            "diameter (cell_disk_mas); star_disk_source says which terms used "
+            "the host diameter."
+        ),
         "lambert_phase_convention": phase_convention,
         "snr_model": (
             "host-flux-consistent performance.standard._compute_snr "
@@ -2225,6 +2335,12 @@ def _exoplanet_table_columns() -> list[str]:
         "host_jmag",
         "spectral_type",
         "assumed_star_disk_mas",
+        "star_disk_source",
+        "cell_disk_mas",
+        "char_cell_disk_mas",
+        "host_disk_mas",
+        "host_archive_radii_rsun",
+        "disk_null_floor",
         "radius_rearth",
         "radius_is_estimated",
         "sma_au",
@@ -2323,6 +2439,57 @@ def _display_category(category: str) -> str:
     return _CATEGORY_DISPLAY_LABELS.get(category, category)
 
 
+def _disk_floor_caption(rows: Iterable[Mapping[str, Any]]) -> str:
+    """Caption sentences saying which stellar diameter set the disk floors.
+
+    Empty when no selected row records a diameter, so no star is invented.
+    """
+
+    rows = [row for row in rows if row.get("assumed_star_disk_mas") is not None]
+    if not rows:
+        return ""
+    sources = [str(row.get("star_disk_source") or "scene_star") for row in rows]
+    if all(src.startswith("scene_star") for src in sources):
+        diameters = sorted({float(row["assumed_star_disk_mas"]) for row in rows})
+        listed = ", ".join(f"{d:g}" for d in diameters)
+        return (
+            f" Stellar disk leakage assumes the simulated {listed}\\,mas star "
+            "for every host."
+        )
+    note = (
+        " Stellar disk leakage is evaluated per host, at each host's own angular "
+        "diameter (archive stellar radius"
+    )
+    if any(src.startswith("main_sequence_mass_estimate") for src in sources):
+        note += ", or a main sequence radius from the stellar mass"
+    cells = sorted({float(row["cell_disk_mas"]) for row in rows if row.get("cell_disk_mas") is not None})
+    if len(cells) > 1:
+        note += (
+            "). Chips are retuned on a grid of stellar diameters ("
+            + ", ".join(f"{d:g}" for d in cells)
+            + "\\,mas among these rows); each host uses the nearest retuned cell "
+            "at or above the host's diameter, corrected to its own diameter "
+            "with that cell's response."
+        )
+    else:
+        note += (
+            "), on the chips tuned for the simulated star; the chips are not "
+            "retuned per host."
+        )
+    if any(src.startswith("scene_star") or "at scene star" in src for src in sources):
+        note += (
+            " Rows whose host radius or stage disk response is unavailable use "
+            "the simulated star's disk."
+        )
+    if any("clamped at" in src for src in sources):
+        note += (
+            " Hosts larger than the stage's largest tabulated diameter are "
+            "evaluated at that diameter (the disk response is not monotonic "
+            "in diameter, so this is neither a lower nor an upper bound)."
+        )
+    return note
+
+
 def _latex_exoplanet_table(top_by_category: Mapping[str, list[dict[str, Any]]]) -> str:
     rows = [
         row
@@ -2336,7 +2503,7 @@ def _latex_exoplanet_table(top_by_category: Mapping[str, list[dict[str, Any]]]) 
         r"50\,pc visible from Maunakea. Columns give the planet class, host "
         r"$J$ magnitude, angular separation, assumed reflected light "
         r"contrast ($A_g = 0.3$), and the predicted KILO detection SNR in a "
-        r"4\,h integration.}",
+        r"4\,h integration." + _disk_floor_caption(rows) + "}",
         r"\label{tab:exoplanet_survey}",
         r"\begin{tabular}{llrrrr}",
         r"\hline",
@@ -2409,6 +2576,7 @@ def _latex_characterization_table(
             r" Hosts outside the simulated $J$ range use the nearest cell "
             r"without extrapolation."
         )
+    notes += _disk_floor_caption(rows)
     lines = [
         r"\begin{table*}",
         r"\centering",
@@ -3179,6 +3347,14 @@ def _record_for_pdi_row(
             for rec, dist in zip(collection.records, distances, strict=True)
             if abs(dist - min_dist) <= 1.0e-12
         ]
+    saved_disk = _float_value(row, "cell_disk_mas")
+    if len(candidates) > 1 and saved_disk is not None:
+        matched = [
+            rec for rec in candidates
+            if np.isclose(_record_scene_disk_mas(rec), saved_disk)
+        ]
+        if matched:
+            candidates = matched
     if len(candidates) > 1:
         saved_rate = _row_pdi_hwp_rotation_rate_hz(row)
         if saved_rate is not None:
@@ -3231,25 +3407,60 @@ def _record_for_pdi_row(
 
 
 def _record_for_jmag(
-    collection: RunCollection, target_jmag: float | None
+    collection: RunCollection,
+    target_jmag: float | None,
+    *,
+    target_disk_mas: float | None = None,
 ) -> RunRecord | None:
     if not collection.records:
         return None
     if target_jmag is None:
         return collection.records[0]
-    return min(
-        collection.records,
+    return _nearest_record(collection.records, target_jmag, target_disk_mas)
+
+
+def _nearest_record(
+    records: Sequence[RunRecord],
+    target_jmag: float,
+    target_disk_mas: float | None = None,
+) -> RunRecord:
+    """The record nearest ``target_jmag``; among those tied in J and differing
+    in scene diameter, the smallest diameter at or above ``target_disk_mas``.
+
+    Every disk correction then runs toward a smaller star than the chip was
+    tuned for, a direction a real per-target retune could only improve on. A
+    target above the largest diameter takes the largest. With one scene
+    diameter (or no target) this is the first record nearest in J, as before
+    the diameter axis.
+    """
+
+    def jmag_distance(record: RunRecord) -> float:
         # ``is None`` rather than falsy: a legitimate jmag of 0.0 must not
         # collapse to distance 0 from every target (review 2026-06-10 nit).
-        key=lambda record: abs(
-            (
-                target_jmag
-                if _record_jmag(record) is None
-                else _record_jmag(record)
-            )
-            - target_jmag
-        ),
-    )
+        jmag = _record_jmag(record)
+        return abs((target_jmag if jmag is None else jmag) - target_jmag)
+
+    best = min(jmag_distance(r) for r in records)
+    nearest = [r for r in records if abs(jmag_distance(r) - best) <= 1.0e-12]
+    disks = {_record_scene_disk_mas(r) for r in nearest}
+    if target_disk_mas is None or target_disk_mas <= 0.0 or len(disks) < 2:
+        return nearest[0]
+    above = [
+        r for r in nearest
+        if _record_scene_disk_mas(r) >= target_disk_mas * (1.0 - 1.0e-9)
+    ]
+    if above:
+        return min(above, key=_record_scene_disk_mas)
+    return max(nearest, key=_record_scene_disk_mas)
+
+
+def _scene_star_disk_config_mas(collection: RunCollection) -> float | None:
+    """The configured scene star's diameter, the fallback for radius-free hosts."""
+
+    try:
+        return float(collection.config.scene.star.angular_diameter_mas)
+    except (AttributeError, TypeError, ValueError):
+        return None
 
 
 def _record_jmag(record: RunRecord) -> float | None:
@@ -3341,6 +3552,32 @@ def _target_dark_detected_fraction(
     return float(np.clip(tot_cap / tot_unc, 0.0, 1.0))
 
 
+def _leakage_follows_null_curve(
+    performance: Mapping[str, Any] | None,
+    sensitivity: Mapping[str, Any] | None,
+    effective_null: float,
+) -> bool:
+    """Whether the survey's leakage comes from the per-separation effective
+    null bounded by performance's floors (and so can carry a host's disk)."""
+
+    sep_null_vec = (
+        None
+        if sensitivity is None
+        else _payload_vector(sensitivity, "effective_null_with_disk_by_separation")
+    )
+    return bool(
+        performance is not None
+        and sep_null_vec is not None
+        and sep_null_vec.size > 0
+        and np.any(np.isfinite(sep_null_vec))
+        and np.isfinite(effective_null)
+        and (
+            "null_depth_residual_effective_fraction" in performance
+            or "calibration_floor_effective_fraction" in performance
+        )
+    )
+
+
 def _detected_leakage_rate_for_planet(
     *,
     performance: Mapping[str, Any] | None,
@@ -3394,17 +3631,7 @@ def _detected_leakage_rate_for_planet(
     # interpolating effective_null to the planet's separation so enabling
     # compute_contrast_curve does not overestimate leakage between anchors
     # where a floor crosses the null curve.
-    has_sep_null_source = (
-        sep_null_vec is not None
-        and sep_null_vec.size > 0
-        and bool(np.any(np.isfinite(sep_null_vec)))
-        and np.isfinite(effective_null)
-        and (
-            "null_depth_residual_effective_fraction" in performance
-            or "calibration_floor_effective_fraction" in performance
-        )
-    )
-    if has_sep_null_source:
+    if _leakage_follows_null_curve(performance, sensitivity, effective_null):
         return raw_sep_leak
     if (
         contrast_seps is not None
@@ -4304,7 +4531,7 @@ def _char_curve_rescaled_to_cell(
       ratio of the cells' spectro ``spectro_leak_rms_fraction``, the speckle
       CV ``s`` is kept (its amplitude follows the new leakage), and eps is
       recomposed over the new leakage. Without those keys, the host spectro's
-      scalar eps replaces the curve's.
+      scalar eps and null instability replace the curve's.
     - bandwidth: the host cell's spectro ``servo_bw_hz`` (0 without fringe
       tracking) and ``with_fringe_tracking``.
     """
@@ -4503,6 +4730,16 @@ def _char_curve_rescaled_to_cell(
 
     if cell_spectro.get("eps_systematic") is not None:
         curve["eps_systematic"] = cell_spectro["eps_systematic"]
+        # Carry the instability component with it, so a later change of the
+        # static leak can keep the absolute fluctuation fixed.
+        if cell_spectro.get("null_instability") is not None:
+            curve["null_instability"] = cell_spectro["null_instability"]
+            # The reduction the scalar eps was split with.
+            if cell_spectro.get("nsc_systematic_reduction") is not None:
+                curve["nsc_systematic_reduction"] = cell_spectro["nsc_systematic_reduction"]
+        else:
+            curve.pop("null_instability", None)
+    curve.pop("null_instability_per_anchor", None)
     curve.pop("eps_systematic_per_anchor", None)
     curve.pop("systematic_static_variance_fraction_per_anchor", None)
     return curve
@@ -4729,20 +4966,616 @@ def _frame_rate_hz(record: RunRecord | None) -> float:
     )
 
 
-def _assumed_star_disk_mas(collection: RunCollection) -> float:
-    """Angular diameter (mas) of the simulated reference star.
+def _row_null_instability(
+    sensitivity: Mapping[str, Any] | None, effective_null: float
+) -> float:
+    """CV of the leak fluctuation against the row's own effective null.
 
-    The bundled catalog snapshot carries no per-host stellar radius, so the
-    contrast and characterization floors are computed for the single configured
-    scene star and applied to every overlay planet. This column is therefore
-    the *assumed* stellar disk used in the floor, not each catalog host's true
-    angular diameter.
+    ``rms / null`` when sensitivity publishes the absolute RMS. A zero RMS
+    gives 0.0 for any null; a nonzero RMS over a zero (or non-finite) null
+    has no CV and gives NaN. Without a published RMS the scene cell's CV is
+    returned as metadata.
     """
 
-    try:
-        return float(collection.config.scene.star.angular_diameter_mas)
-    except (AttributeError, TypeError, ValueError):
+    rms = _first_float(sensitivity, "null_fluctuation_rms", default=float("nan"))
+    if not np.isfinite(rms):
+        return _first_float(sensitivity, "null_instability", default=0.0)
+    if rms == 0.0:
         return 0.0
+    if np.isfinite(effective_null) and effective_null > 0.0:
+        return float(rms / effective_null)
+    return float("nan")
+
+
+def _star_disk_source(
+    host_disk: tuple[float, str] | None,
+    detection_status: str,
+    char_statuses: list[str],
+    *,
+    cell_disk_mas: float | None = None,
+) -> str:
+    """Where a row's stellar diameter came from and which disk terms use it.
+
+    ``cell_disk_mas`` (given when the cells were retuned on a grid of
+    stellar diameters) names the nearest cell the row's chips came from.
+    """
+
+    cell = [] if cell_disk_mas is None else [f"retuned cell {cell_disk_mas:g} mas"]
+    if cell and host_disk is not None and host_disk[0] > cell_disk_mas * (1.0 + 1.0e-9):
+        cell[0] += " (host beyond the retuned grid, corrected upward)"
+    if host_disk is None:
+        return "; ".join(["scene_star: host radius unknown", *cell])
+    parts = [host_disk[1], *cell]
+    for label, status in [("detection", detection_status)] + [
+        tuple(s.split(": ", 1)) for s in char_statuses
+    ]:
+        if not status.startswith("corrected"):
+            parts.append(f"{label} at scene star ({status})")
+        elif "; " in status:
+            parts.append(f"{label} " + status.split("; ", 1)[1])
+    return "; ".join(parts)
+
+
+def _record_scene_disk_mas(record: RunRecord | None) -> float:
+    """Diameter (mas) of the scene star a record actually executed with."""
+
+    if record is None:
+        return 0.0
+    value = record.result.state.scene.star_angular_diameter_mas
+    return 0.0 if value is None else float(value)
+
+
+def _interp_disk_vs_diameter(
+    diameters_mas: np.ndarray,
+    values: np.ndarray,
+    diameter_mas: float,
+) -> tuple[np.ndarray, bool]:
+    """Value of a stage's disk-vs-diameter array at one diameter.
+
+    ``values`` has the diameter axis first; entry 0 is the point source
+    (diameter 0.0). The excess over that entry is interpolated as a local
+    power law, log excess against log diameter, between positive grid points;
+    a pure power-law response is reproduced exactly and a diameter on the grid
+    returns the stage's own number. Below the first positive point the local
+    power law of the first interval is continued toward the point source,
+    with its exponent floored at 2: a null's disk leak is at least quadratic
+    in diameter, so the excess vanishes as ``d**p``, ``p >= 2``. Where the
+    excess changes sign or vanishes inside an interval, the excess is
+    interpolated linearly in log diameter instead. Beyond the last grid point
+    the last value is returned and the flag is True.
+    """
+
+    d = float(diameter_mas)
+    grid = np.asarray(diameters_mas, dtype=np.float64)
+    vals = np.asarray(values, dtype=np.float64)
+    if d >= grid[-1]:
+        return vals[-1], d > grid[-1]
+    base = vals[0]
+    excess = vals - base
+    if d <= 0.0:
+        return base, False
+    exact = np.flatnonzero(grid == d)
+    if exact.size:
+        return vals[exact[0]], False
+    if d < grid[1]:
+        e1, e2 = excess[1], excess[2] if grid.size > 2 else excess[1]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            slope = np.log(e2 / e1) / math.log(grid[2] / grid[1]) if grid.size > 2 else 2.0
+        p = np.where(np.isfinite(slope) & (e1 * e2 > 0.0), np.maximum(slope, 2.0), 2.0)
+        return base + e1 * (d / grid[1]) ** p, False
+    upper = int(np.searchsorted(grid, d, side="right"))
+    lo, hi = grid[upper - 1], grid[upper]
+    e_lo, e_hi = excess[upper - 1], excess[upper]
+    t = math.log(d / lo) / math.log(hi / lo)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        power = e_lo * np.abs(e_hi / e_lo) ** t
+    linear = e_lo + t * (e_hi - e_lo)
+    return base + np.where(e_lo * e_hi > 0.0, power, linear), False
+
+
+def _disk_vs_diameter(
+    payload: Mapping[str, Any] | None, diameters_key: str, values_key: str
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """A stage's published disk-vs-diameter arrays, or ``None`` if absent."""
+
+    if payload is None or payload.get(diameters_key) is None or payload.get(values_key) is None:
+        return None
+    grid = np.asarray(payload[diameters_key], dtype=np.float64)
+    values = np.asarray(payload[values_key], dtype=np.float64)
+    if grid.ndim != 1 or grid.size < 2 or grid[0] != 0.0 or np.any(np.diff(grid) <= 0.0):
+        return None
+    return grid, values
+
+
+def _detection_null_at_host(
+    record: RunRecord | None,
+    sensitivity: Mapping[str, Any] | None,
+    separation_mas: float,
+    diameter_mas: float,
+    scene_null: float,
+) -> tuple[float, float, str, float | None]:
+    """Effective null at a planet's separation for a host of ``diameter_mas``.
+
+    Rebuilt in the sensitivity stage's order: the chip null plus the disk floor
+    read from ``disk_null_floor_vs_diameter``, a signed increment over the
+    on-axis leak (the setpoint trim leakage stays at its scene-star value),
+    then ``effective_null_override`` (which replaces
+    chip and disk, so the diameter drops out), then the residual-starlight
+    profile with the stage's combine mode. Performance's floors are applied
+    afterward by ``_detected_leakage_rate_for_planet``, as in the stage chain.
+    Returns ``(null, disk_floor, status, evaluated_diameter_mas)``; status
+    ``"corrected"`` (noting a clamp at the grid's largest diameter, which is
+    then the evaluated diameter) or the reason the scene-star value
+    ``scene_null`` was kept, with no evaluated diameter.
+    """
+
+    published_floor = _first_float(sensitivity, "disk_null_floor", default=0.0)
+    arrays = _disk_vs_diameter(
+        sensitivity, "disk_floor_diameters_mas", "disk_null_floor_vs_diameter"
+    )
+    before = _first_float(
+        sensitivity, "effective_null_before_residual_starlight", default=float("nan")
+    )
+    if arrays is None or not np.isfinite(before):
+        return scene_null, published_floor, "no stage disk arrays", None
+    if arrays[0].size < 3:
+        return scene_null, published_floor, _ENDPOINTS_ONLY, None
+    host_floor, clamped = _interp_disk_vs_diameter(*arrays, diameter_mas)
+    host_floor = float(host_floor)
+    override = sensitivity.get("effective_null_override")
+    if override is None and record is not None:
+        spec = next(
+            (
+                s for s in record.config.pipeline.stages
+                if s.type == "sensitivity.detection_curve"
+            ),
+            None,
+        )
+        override = getattr(spec, "effective_null_override", None)
+    if override is None:
+        # The disk term is a signed increment <T>_disk - T(0); only the
+        # composed leakage is bounded.
+        before = max(before - published_floor + host_floor, 0.0)
+    if bool(sensitivity.get("residual_starlight_applied", False)):
+        seps = _payload_vector(sensitivity, "separations_mas")
+        profile = _payload_vector(sensitivity, "residual_starlight_contrast")
+        mode = str(sensitivity.get("residual_starlight_combine_mode", "max"))
+        if seps is None or profile is None or seps.shape != profile.shape:
+            return scene_null, published_floor, "residual starlight profile missing", None
+        curve = {
+            "max": np.maximum(before, profile),
+            "add": before + profile,
+            "replace": profile,
+        }[mode]
+        null = _interp_gapped(seps, curve, np.isfinite(curve), separation_mas)
+    else:
+        null = before
+    evaluated = float(arrays[0][-1]) if clamped else float(diameter_mas)
+    status = "corrected" + (f"; clamped at {evaluated:g} mas" if clamped else "")
+    return float(null), host_floor, status, evaluated
+
+
+def _recompose_eps(
+    *,
+    null_instability: Any,
+    eps: Any,
+    static_fraction: Any,
+    nsc: float,
+    old_leak: Any,
+    new_leak: Any,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Move a characterization systematic budget to a new static leak.
+
+    The stage forms ``eps = hypot(ni / nsc, s)`` with ``ni = leak_rms / leak``.
+    A static disk term changes the leak but not ``leak_rms``, nor the speckle
+    CV ``s``. The static variance share applies to the instability part, so
+    it is reweighted by that part's new share of ``eps**2``.
+    """
+
+    ni = np.asarray(null_instability, dtype=np.float64)
+    eps = np.asarray(eps, dtype=np.float64)
+    old = np.asarray(old_leak, dtype=np.float64)
+    new = np.asarray(new_leak, dtype=np.float64)
+    speckle = np.sqrt(np.maximum(eps**2 - (ni / nsc) ** 2, 0.0))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        new_ni = np.where(new > 0.0, ni * old / new, 0.0)
+        new_eps = np.hypot(new_ni / nsc, speckle)
+        old_share = np.where(eps > 0.0, np.minimum(1.0, ((ni / nsc) / eps) ** 2), 0.0)
+        new_share = np.where(
+            new_eps > 0.0, np.minimum(1.0, ((new_ni / nsc) / new_eps) ** 2), 0.0
+        )
+    new_static = None
+    if static_fraction is not None:
+        frac = np.asarray(static_fraction, dtype=np.float64)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            raw = np.where(old_share > 0.0, frac / old_share, frac)
+        new_static = np.clip(raw * new_share, 0.0, 1.0)
+    return new_ni, new_eps, new_static
+
+
+def _disk_photon_weights(payload: Mapping[str, Any], n_wl: int) -> np.ndarray | None:
+    """Per-wavelength photon weights the stage used for its static leak rate."""
+
+    for key in (
+        "spectro_static_leak_wavelength_weights",
+        "detected_stellar_rate_by_wavelength_hz",
+    ):
+        weights = _payload_vector(payload, key)
+        if weights is not None and weights.size == n_wl and float(np.sum(weights)) > 0.0:
+            return weights / float(np.sum(weights))
+    return None
+
+
+_ENDPOINTS_ONLY = "stage disk grid holds only the point source and the scene star"
+
+
+def _optimizer_constrains_physical_disk(record: RunRecord | None, stage_type: str) -> bool:
+    """Whether a characterization stage's null constraint was the physical disk.
+
+    Read from the stage's validated parameters: physical disk weighting
+    (explicit, or the default for ``disk_kernel_order <= 1``) with disk
+    sampling on (``disk_n_rings`` and ``disk_n_azimuths`` positive). With
+    sampling off the optimizer constrains the on-axis row, and with equalized
+    weighting a different set of rows, so the published physical disk
+    response does not move its margin. A pipeline without the stage spec
+    takes the stage defaults, which constrain the physical disk.
+    """
+
+    from nullsim.pipeline.registry import stage_params_from_spec, validate_stage_params
+
+    spec = None if record is None else next(
+        (s for s in record.config.pipeline.stages if s.type == stage_type), None
+    )
+    if spec is None:
+        return True
+    params = validate_stage_params(
+        registry.stages[stage_type], stage_params_from_spec(spec), spec
+    )
+    weighting = params.get("disk_weighting") or (
+        "equalized" if int(params.get("disk_kernel_order", 0)) >= 2 else "physical"
+    )
+    return bool(
+        weighting == "physical"
+        and int(params.get("disk_n_rings", 0)) > 0
+        and int(params.get("disk_n_azimuths", 0)) > 0
+    )
+
+
+def _host_null_verdict(
+    *,
+    payload: Mapping[str, Any],
+    valid: Any,
+    scene_success: Any,
+    scene_margin: Any,
+    full_band_margin: Any,
+    leak_key: str,
+    constraint_key: str,
+    weights_key: str,
+    tolerance_key: str,
+    diameter_mas: float,
+    scene_mas: float,
+    constraint_is_physical_disk: bool,
+) -> tuple[Any, Any, str]:
+    """The stage's null verdict for a retune moved to the host diameter.
+
+    With ``valid`` (the stage's candidate validity apart from the null test,
+    scalar or per anchor) the verdict is the stage's rule: valid and, when
+    the constraint is enforced, the host optimizer margin within the stage's
+    tolerance. The optimizer margin moves with the stage's published response
+    of its configured constraint (``constraint_key``: the physical disk, the
+    on-axis rows when disk rows are off, or the equalized proxy). Older
+    payloads without it use the physical optimizer-grid disk response when the
+    configured constraint was the physical disk (falling back to the host
+    full-band margin without that), and otherwise keep the scene margin, since
+    the constrained quantity does not follow the physical disk.
+    Without ``valid`` (older payloads) a scene failure cannot be split into
+    its null and tracker parts and stays rejected; a scene success is judged
+    on the host full-band margin. Returns ``(success, margin, note)``.
+    """
+
+    enforce = bool(payload.get("enforce_null_constraint", True))
+    if valid is None:
+        failed = not np.all(np.asarray(scene_success, dtype=bool)) if scene_success is not None else False
+        note = "legacy feasibility on the host full-band margin"
+        if failed:
+            note += "; scene-failed retunes rejected (validity unrecoverable)"
+        return scene_success, full_band_margin, note
+    note = ""
+    # The configured constraint's own response when published; else the
+    # physical optimizer-grid disk response if that is what was constrained.
+    margin = _host_optimizer_margin(
+        payload, constraint_key, weights_key, scene_margin, diameter_mas, scene_mas
+    )
+    if margin is None and constraint_is_physical_disk:
+        margin = _host_optimizer_margin(
+            payload, leak_key, weights_key, scene_margin, diameter_mas, scene_mas
+        )
+    if margin is None and payload.get(constraint_key) is None:
+        if not constraint_is_physical_disk:
+            note = "optimizer margin not moved (constraint is not the physical disk)"
+        elif full_band_margin is not None:
+            note = "judged on the host full-band margin (no optimizer response)"
+            margin = np.asarray(full_band_margin, dtype=np.float64)
+    if margin is None:
+        margin = None if scene_margin is None else np.asarray(scene_margin, dtype=np.float64)
+    tol = _first_float(
+        payload, tolerance_key,
+        default=0.01 * _first_float(payload, "null_floor", default=0.0),
+    )
+    ok = np.asarray(valid, dtype=bool)
+    if enforce and margin is not None:
+        ok = ok & (margin >= -tol)
+    return ok, margin, note
+
+
+def _host_optimizer_margin(
+    payload: Mapping[str, Any],
+    leak_key: str,
+    weights_key: str,
+    scene_margin: Any,
+    diameter_mas: float,
+    scene_mas: float,
+) -> np.ndarray | None:
+    """The optimizer's null margin moved to the host diameter.
+
+    The stage publishes the optimizer-grid disk leak against diameter
+    (``leak_key``, diameter axis second to last) and its null weights; the
+    margin is ``null_floor`` minus their weighted sum, so the host margin is
+    the scene margin minus the weighted change. ``None`` if not published.
+    """
+
+    arrays = _disk_vs_diameter(payload, "disk_leak_diameters_mas", leak_key)
+    weights = _payload_vector(payload, weights_key)
+    if arrays is None or arrays[0].size < 3 or weights is None or scene_margin is None:
+        return None
+    grid, leak = arrays
+    by_diameter = np.moveaxis(leak, -2, 0)
+    if by_diameter.shape[-1] != weights.size:
+        return None
+    host, _ = _interp_disk_vs_diameter(grid, by_diameter, diameter_mas)
+    scene, _ = _interp_disk_vs_diameter(grid, by_diameter, scene_mas)
+    return np.asarray(scene_margin, dtype=np.float64) - (host - scene) @ weights
+
+
+def _char_spectro_at_host(
+    char: Mapping[str, Any] | None,
+    diameter_mas: float,
+    scene_mas: float,
+    *,
+    constraint_is_physical_disk: bool = True,
+) -> tuple[Mapping[str, Any] | None, str]:
+    """characterization.spectro payload with its disk terms at the host diameter.
+
+    Reads ``spectro_disk_leak_per_wl_vs_diameter`` (the retuned chip, tuned for
+    the scene star, evaluated at other diameters; the retune is not repeated
+    per host) and reduces it the stage's three ways: the arithmetic mean over
+    the full grid for ``spectro_band_disk_leak``, the optimizer-grid mean for
+    ``spectro_disk_leak`` and the design static leak, and the photon-weighted
+    mean for the static leak behind the rates. Each static leak moves by its
+    own change, is bounded at zero, and gets the realized floor added back;
+    the systematic budget is recomposed over the new leak. The full-band
+    margin moves with the rate static leak; when the stage publishes
+    ``spectro_candidate_valid``, the host's feasibility is that flag plus
+    the host margin (``_characterization_component_converged``).
+    """
+
+    arrays = _disk_vs_diameter(
+        char, "disk_leak_diameters_mas", "spectro_disk_leak_per_wl_vs_diameter"
+    )
+    if char is None:
+        return char, "no characterization"
+    if arrays is None:
+        return char, "no stage disk arrays"
+    if arrays[0].size < 3:
+        return char, _ENDPOINTS_ONLY
+    grid, per_wl = arrays
+    n_wl = per_wl.shape[1]
+    weights = _disk_photon_weights(char, n_wl)
+    opt_idx = char.get("spectro_disk_leak_wavelength_indices")
+    if weights is None or opt_idx is None:
+        return char, "stage disk weights missing"
+    opt_idx = np.asarray(opt_idx, dtype=np.intp)
+    host, clamped = _interp_disk_vs_diameter(grid, per_wl, diameter_mas)
+    scene, _ = _interp_disk_vs_diameter(grid, per_wl, scene_mas)
+    floor = _first_float(char, "realized_spectro_floor", default=0.0)
+    out = dict(char)
+    notes: list[str] = []
+    out["spectro_band_disk_leak"] = float(np.mean(host))
+    out["spectro_disk_leak"] = float(np.mean(host[opt_idx]))
+    optimizer = _disk_vs_diameter(
+        char, "disk_leak_diameters_mas", "spectro_optimizer_disk_leak_vs_diameter"
+    )
+    if optimizer is not None:
+        # At the optimizer's own wavelengths, an off-grid design bin included.
+        out["spectro_disk_leak"] = float(
+            np.mean(_interp_disk_vs_diameter(*optimizer, diameter_mas)[0])
+        )
+    static_rates = _first_float(
+        char, "spectro_band_static_leak_fraction", "spectro_static_leak_fraction",
+        default=float("nan"),
+    )
+    old_leak = _first_float(
+        char, "spectro_band_leak_fraction", "spectro_leak_fraction", default=float("nan")
+    )
+    if np.isfinite(static_rates):
+        static_h = max(static_rates + float(weights @ (host - scene)), 0.0)
+        new_leak = static_h + floor
+        out["spectro_band_static_leak_fraction"] = static_h
+        out["spectro_static_leak_fraction"] = static_h
+        margin = _first_float(char, "full_band_constraint_margin", default=float("nan"))
+        if np.isfinite(margin):
+            out["full_band_constraint_margin"] = margin - (static_h - static_rates)
+        success, opt_margin, note = _host_null_verdict(
+            payload=char,
+            valid=char.get("spectro_candidate_valid"),
+            scene_success=char.get("optimization_success"),
+            scene_margin=char.get("optimization_constraint_margin"),
+            full_band_margin=out.get("full_band_constraint_margin"),
+            leak_key="spectro_optimizer_disk_leak_vs_diameter",
+            constraint_key="spectro_null_constraint_leak_vs_diameter",
+            weights_key="spectro_optimizer_null_weights",
+            tolerance_key="spectro_null_feasibility_tolerance",
+            diameter_mas=diameter_mas,
+            scene_mas=scene_mas,
+            constraint_is_physical_disk=constraint_is_physical_disk,
+        )
+        if success is not None:
+            out["optimization_success"] = bool(success)
+        if opt_margin is not None:
+            out["optimization_constraint_margin"] = float(opt_margin)
+        if note:
+            notes.append(note)
+        out["spectro_band_leak_fraction"] = new_leak
+        out["spectro_leak_fraction"] = new_leak
+        design = _first_float(char, "spectro_design_static_leak_fraction", default=float("nan"))
+        design_vs_d = _disk_vs_diameter(
+            char, "disk_leak_diameters_mas", "spectro_design_static_leak_vs_diameter"
+        )
+
+        def design_static(d: float) -> float:
+            # Interpolate each optimizer bin, then reduce as the stage does:
+            # the bin mean for a resolved star, the design-bin on-axis null
+            # (the surface's diameter-0 entry) for a point source.
+            if d <= 0.0 and design_vs_d is not None:
+                return float(design_vs_d[1][0])
+            if optimizer is not None:
+                return float(np.mean(_interp_disk_vs_diameter(*optimizer, d)[0]))
+            return float(np.mean(_interp_disk_vs_diameter(grid, per_wl, d)[0][opt_idx]))
+
+        if np.isfinite(design):
+            design_h = max(design + design_static(diameter_mas) - design_static(scene_mas), 0.0)
+            out["spectro_design_static_leak_fraction"] = design_h
+            out["spectro_design_leak_fraction"] = design_h + floor
+        if np.isfinite(old_leak) and char.get("null_instability") is not None:
+            ni, eps, frac = _recompose_eps(
+                null_instability=char["null_instability"],
+                eps=_first_float(char, "eps_systematic", default=float(char["null_instability"])),
+                static_fraction=char.get("systematic_static_variance_fraction"),
+                nsc=max(_first_float(char, "nsc_systematic_reduction", default=1.0), 1.0e-12),
+                old_leak=old_leak,
+                new_leak=new_leak,
+            )
+            out["null_instability"] = float(ni)
+            out["eps_systematic"] = float(eps)
+            if frac is not None:
+                out["systematic_static_variance_fraction"] = float(frac)
+    if clamped:
+        notes.insert(0, f"clamped at {grid[-1]:g} mas")
+    return out, "; ".join(["corrected", *notes])
+
+
+def _char_curve_at_host(
+    curve: Mapping[str, Any] | None,
+    diameter_mas: float,
+    scene_mas: float,
+    *,
+    constraint_is_physical_disk: bool = True,
+) -> tuple[Mapping[str, Any] | None, str]:
+    """characterization.detection_curve payload at the host diameter.
+
+    Each anchor's own retuned chip (``anchor_disk_leak_per_wl_vs_diameter``,
+    tuned for the scene star) moves that anchor's static leak by its
+    photon-weighted change, bounded at zero; the anchor's realized floor is
+    added back, so realized leakage and its absolute noise survive. The
+    full-band constraint margin moves with the static leak, and each anchor's
+    null verdict is the stage's own at the host (``_host_null_verdict``). The
+    systematic budget is recomposed over the new leak.
+    """
+
+    arrays = _disk_vs_diameter(
+        curve, "disk_leak_diameters_mas", "anchor_disk_leak_per_wl_vs_diameter"
+    )
+    if curve is None:
+        return curve, "no characterization curve"
+    if arrays is None:
+        return curve, "no stage disk arrays"
+    if arrays[0].size < 3:
+        return curve, _ENDPOINTS_ONLY
+    grid, per_anchor = arrays
+    static = _payload_vector(curve, "spectro_static_leak_fraction_per_anchor")
+    floor = _payload_vector(curve, "realized_spectro_floor_per_anchor")
+    old_leak = _payload_vector(curve, "spectro_leak_fraction_per_anchor")
+    if (
+        per_anchor.ndim != 3
+        or static is None
+        or floor is None
+        or old_leak is None
+        or per_anchor.shape[0] != static.size
+    ):
+        return curve, "stage disk arrays malformed"
+    weights = _disk_photon_weights(curve, per_anchor.shape[2])
+    if weights is None:
+        return curve, "stage disk weights missing"
+    by_diameter = np.moveaxis(per_anchor, 1, 0)  # (n_diameters, n_anchors, n_wl)
+    host, clamped = _interp_disk_vs_diameter(grid, by_diameter, diameter_mas)
+    scene, _ = _interp_disk_vs_diameter(grid, by_diameter, scene_mas)
+    static_h = np.maximum(static + (host - scene) @ weights, 0.0)
+    new_leak = static_h + floor
+    out = dict(curve)
+    out["spectro_static_leak_fraction_per_anchor"] = static_h
+    out["spectro_leak_fraction_per_anchor"] = new_leak
+    margin = _payload_vector(curve, "full_band_constraint_margin_per_anchor")
+    if margin is not None and margin.shape == static.shape:
+        out["full_band_constraint_margin_per_anchor"] = margin - (static_h - static)
+    valid = curve.get("spectro_candidate_valid_per_anchor")
+    success, opt_margin, verdict_note = _host_null_verdict(
+        payload=curve,
+        valid=None if valid is None or np.shape(valid) != static.shape else valid,
+        scene_success=curve.get("optimization_success_per_anchor"),
+        scene_margin=curve.get("optimization_constraint_margin_per_anchor"),
+        full_band_margin=out.get("full_band_constraint_margin_per_anchor"),
+        leak_key="anchor_optimizer_disk_leak_vs_diameter",
+        constraint_key="anchor_null_constraint_leak_vs_diameter",
+        weights_key="optimizer_null_weights",
+        tolerance_key="null_feasibility_tolerance",
+        diameter_mas=diameter_mas,
+        scene_mas=scene_mas,
+        constraint_is_physical_disk=constraint_is_physical_disk,
+    )
+    if success is not None:
+        out["optimization_success_per_anchor"] = np.asarray(success, dtype=bool)
+    if opt_margin is None:
+        out.pop("optimization_constraint_margin_per_anchor", None)
+    else:
+        out["optimization_constraint_margin_per_anchor"] = np.asarray(opt_margin)
+    ni = _payload_vector(curve, "null_instability_per_anchor")
+    eps = _payload_vector(curve, "eps_systematic_per_anchor")
+    noise_note = ""
+    if ni is None or eps is None:
+        # A borrowed curve on the scalar-eps fallback: rebuild per-anchor
+        # arrays from the scalars, or mark the noise unavailable if eps cannot
+        # be split into its instability and speckle parts.
+        eps_scalar = _first_float(curve, "eps_systematic", default=float("nan"))
+        ni_scalar = _first_float(curve, "null_instability", default=float("nan"))
+        if np.isfinite(eps_scalar) and np.isfinite(ni_scalar):
+            ni = np.full(static.shape, ni_scalar)
+            eps = np.full(static.shape, eps_scalar)
+        elif np.isfinite(eps_scalar) and eps_scalar > 0.0:
+            # NaN in the scalar too, so the rate reader's fallback cannot
+            # return a finite SNR on a fluctuation it cannot hold fixed.
+            out["eps_systematic_per_anchor"] = np.full(static.shape, np.nan)
+            out["eps_systematic"] = float("nan")
+            noise_note = "; noise estimate unavailable"
+    if ni is not None and eps is not None and ni.shape == eps.shape == static.shape:
+        frac = _payload_vector(curve, "systematic_static_variance_fraction_per_anchor")
+        if frac is None and curve.get("systematic_static_variance_fraction") is not None:
+            frac = np.full(static.shape, float(curve["systematic_static_variance_fraction"]))
+        new_ni, new_eps, new_frac = _recompose_eps(
+            null_instability=ni,
+            eps=eps,
+            static_fraction=frac if frac is not None and frac.shape == ni.shape else None,
+            nsc=max(_first_float(curve, "nsc_systematic_reduction", default=1.0), 1.0e-12),
+            old_leak=old_leak,
+            new_leak=new_leak,
+        )
+        out["null_instability_per_anchor"] = new_ni
+        out["eps_systematic_per_anchor"] = new_eps
+        out["eps_systematic"] = float(np.nanmedian(new_eps))
+        if new_frac is not None:
+            out["systematic_static_variance_fraction_per_anchor"] = new_frac
+    notes = [f"clamped at {grid[-1]:g} mas"] if clamped else []
+    notes += [n for n in (verdict_note, noise_note.removeprefix("; ")) if n]
+    return out, "; ".join(["corrected", *notes])
 
 
 def _float_value(row: Any, key: str) -> float | None:

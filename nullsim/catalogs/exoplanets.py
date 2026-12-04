@@ -10,7 +10,10 @@ rather than silently shifting the points underneath an already-published figure.
 The CSV schema accepted here is the IPAC / NASA Exoplanet Archive download
 format. Only a small subset of columns is required (``pl_name``, ``ra``,
 ``dec``, ``pl_bmasse``, ``pl_rade``, ``pl_orbsmax``, ``pl_orbeccen``,
-``sy_dist``, ``discoverymethod``); extra columns are ignored. A separation in
+``sy_dist``, ``discoverymethod``); extra columns are ignored here. The optional
+host columns ``st_rad``, ``st_mass``, ``st_spectype`` feed
+``host_angular_diameter_mas``, which the paper survey uses for per-host
+stellar disk floors; snapshots without them still load. A separation in
 mas is computed from semi-major axis and distance when not provided directly.
 A contrast estimate column may be supplied; when absent the loader leaves it
 ``None`` and downstream consumers can fall back on a simple flux-ratio model.
@@ -26,9 +29,14 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import re
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, ClassVar, Literal
+
+import numpy as np
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -125,6 +133,128 @@ def compute_snapshot_hash(snapshot_path: Path) -> str:
     return digest.hexdigest()
 
 
+# Solar radius in mas at 1 pc: R_sun / 1 AU x 1000 mas (1 AU at 1 pc = 1 arcsec).
+_RSUN_MAS_AT_1PC = 6.957e8 / 1.495978707e11 * 1000.0
+
+HostDiameterSource = Literal["archive_st_rad", "main_sequence_mass_estimate"]
+
+# Domain of the main-sequence fallback: the low-mass branch of Demircan &
+# Kahraman (1991), for spectral types O to M with no evolved luminosity class.
+_MS_MASS_RANGE_MSUN = (0.1, 1.66)
+# A Roman-numeral luminosity class token, with an optional a/b/ab suffix
+# ("G5 IIIa", "K1 IV", "M3.0 V"); the subtype digits never match.
+_LUMINOSITY_CLASS = re.compile(r"(?<![A-Za-z])(IV|V?I{1,3}|V)(?:ab|a|b)?(?![A-Za-z])")
+
+
+def main_sequence_radius_rsun(mass_msun: float) -> float:
+    """Main-sequence radius ``R = 1.06 M^0.945`` (Demircan & Kahraman 1991).
+
+    The relation's low-mass branch, in solar units; see
+    ``main_sequence_domain`` for where the survey trusts it.
+    """
+
+    return 1.06 * mass_msun**0.945
+
+
+def main_sequence_domain(mass_msun: float | None, spectype: str | None) -> bool:
+    """Whether the main-sequence radius relation applies to this host.
+
+    Needs a mass in 0.1 to 1.66 M_sun and a spectral type that starts with
+    O, B, A, F, G, K, or M and names no luminosity class other than V.
+    White dwarfs, L/T/Y dwarfs, subdwarfs (VI or an "sd" prefix), giants and
+    subgiants (I to IV), and hosts with no spectral type fall outside it.
+    """
+
+    lo, hi = _MS_MASS_RANGE_MSUN
+    text = (spectype or "").strip()
+    classes = {m.group(1) for m in _LUMINOSITY_CLASS.finditer(text[1:])}
+    return (
+        mass_msun is not None
+        and lo <= mass_msun <= hi
+        and text[:1] in tuple("OBAFGKM")
+        and classes <= {"V"}
+    )
+
+
+@dataclass(frozen=True)
+class HostStar:
+    """One physical host with a single resolved radius (``host_stars``)."""
+
+    hostname: str
+    radius_rsun: float | None
+    archive_radii_rsun: tuple[float, ...]
+    mass_msun: float | None
+    spectype: str | None
+    distance_pc: float | None
+
+
+def _median_or_none(values: list[float]) -> float | None:
+    return float(np.median(values)) if values else None
+
+
+def host_stars(rows: Iterable[Mapping[str, Any]]) -> dict[str, HostStar]:
+    """Resolve one radius, mass, spectral type, and distance per hostname.
+
+    The archive's composite table picks stellar parameters per planet, so
+    planets of one star can carry different ``st_rad`` values (HIP 57274 b
+    0.78 R_sun, c and d 0.68 R_sun). Each host takes the median over its
+    planets' rows; every distinct archive radius is kept in
+    ``archive_radii_rsun`` as provenance. The spectral type is the most
+    common non-empty one, ties going to the first listed.
+    """
+
+    def num(value: Any) -> float | None:
+        try:
+            out = float(value)
+        except (TypeError, ValueError):
+            return None
+        return out if np.isfinite(out) and out > 0.0 else None
+
+    grouped: dict[str, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        name = row.get("hostname")
+        if isinstance(name, str) and name.strip():
+            grouped.setdefault(name.strip(), []).append(row)
+    hosts: dict[str, HostStar] = {}
+    for name, group in grouped.items():
+        radii = [r for r in (num(row.get("st_rad")) for row in group) if r is not None]
+        masses = [m for m in (num(row.get("st_mass")) for row in group) if m is not None]
+        dists = [d for d in (num(row.get("sy_dist")) for row in group) if d is not None]
+        types = [
+            t.strip() for t in (row.get("st_spectype") for row in group)
+            if isinstance(t, str) and t.strip()
+        ]
+        hosts[name] = HostStar(
+            hostname=name,
+            radius_rsun=_median_or_none(radii),
+            archive_radii_rsun=tuple(sorted(set(radii))),
+            mass_msun=_median_or_none(masses),
+            spectype=max(types, key=types.count) if types else None,
+            distance_pc=_median_or_none(dists),
+        )
+    return hosts
+
+
+def host_angular_diameter_mas(host: HostStar) -> tuple[float, HostDiameterSource] | None:
+    """Host angular diameter in mas and where its radius came from.
+
+    The resolved archive radius when there is one, else the main-sequence
+    radius from the mass inside ``main_sequence_domain``. ``None`` when
+    neither applies or the distance is unknown, so the caller falls back to
+    its own assumption and says so.
+    """
+
+    if host.distance_pc is None:
+        return None
+    if host.radius_rsun is not None:
+        radius, source = host.radius_rsun, "archive_st_rad"
+    elif main_sequence_domain(host.mass_msun, host.spectype):
+        radius, source = main_sequence_radius_rsun(host.mass_msun), "main_sequence_mass_estimate"
+    else:
+        return None
+    return 2.0 * radius * _RSUN_MAS_AT_1PC / host.distance_pc, source
+
+
 class Exoplanet(BaseModel):
     """One validated planet record from the catalog snapshot."""
 
@@ -163,6 +293,26 @@ class Exoplanet(BaseModel):
         return self
 
 
+class CatalogAmendment(BaseModel):
+    """One documented change to a snapshot after its original retrieval.
+
+    Records columns added from a later archive query, or values corrected by
+    hand, so the snapshot's provenance stays honest: ``retrieval_date`` on the
+    catalog config dates the original rows, and each amendment dates its own.
+    Descriptive metadata like ``source_url`` and ``query``; the edited bytes
+    already change ``snapshot_hash``.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    description: str
+    columns: tuple[str, ...]
+    rows: tuple[str, ...] = ()  # pl_name values; empty means every row
+    source_url: str | None = None
+    query: str | None = None
+    retrieval_date: date | None = None
+
+
 class ExoplanetCatalogConfig(BaseModel):
     """Validated ``[catalog.exoplanets]`` block from the user TOML.
 
@@ -179,10 +329,14 @@ class ExoplanetCatalogConfig(BaseModel):
     source_url: str | None = None
     query: str | None = None
     retrieval_date: date
+    # "file_date" when the pull date was not recorded and retrieval_date is
+    # the snapshot file's date instead.
+    retrieval_date_basis: Literal["retrieved", "file_date"] = "retrieved"
     snapshot_path: Path
     snapshot_hash: str = ""
     classification_rule_version: str = "v1"
     phase_convention: Literal["orbit_averaged", "quadrature"] = "orbit_averaged"
+    amendments: tuple[CatalogAmendment, ...] = ()
 
     DEFAULT_RULE_VERSION: ClassVar[str] = "v1"
 
@@ -404,11 +558,17 @@ def load_catalog(config: ExoplanetCatalogConfig) -> tuple[Exoplanet, ...]:
 
 
 __all__ = [
+    "CatalogAmendment",
     "DiscoveryMethod",
     "Exoplanet",
     "ExoplanetCatalogConfig",
     "PlanetType",
     "classify_planet",
     "compute_snapshot_hash",
+    "HostStar",
+    "host_angular_diameter_mas",
+    "host_stars",
     "load_catalog",
+    "main_sequence_domain",
+    "main_sequence_radius_rsun",
 ]

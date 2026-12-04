@@ -2839,7 +2839,11 @@ def _ft_published_common_bw_split(
         raw_fast = payload.get("effective_common_fast_bandwidth_hz")
         raw_static = payload.get("effective_common_opd_static_variance_fraction")
         if raw_static is None:
-            raw_static = payload.get("effective_common_static_variance_fraction")
+            # Older payloads carry only the leakage-variance share, which
+            # closed_loop defines as the square of the OPD share.
+            legacy = payload.get("effective_common_static_variance_fraction")
+            if isinstance(legacy, (int, float)) and math.isfinite(float(legacy)):
+                raw_static = math.sqrt(min(max(float(legacy), 0.0), 1.0))
         fast_bw = (
             float(raw_fast)
             if isinstance(raw_fast, (int, float))
@@ -2972,6 +2976,7 @@ def _piston_dc_leakage_static_fraction(
     mc_per_arm: Sequence[RealizedNullResult],
     shared_piston_covariance_m2: NDArray[np.float64] | None,
     common_piston_covariance_m2: NDArray[np.float64] | None = None,
+    trim_shared_arms: bool = False,
 ) -> float:
     """Convert common-piston OPD static fraction to exact leakage static fraction.
 
@@ -2980,7 +2985,10 @@ def _piston_dc_leakage_static_fraction(
     contains only the static part of the inter-telescope common mode (never the
     fast IID AO diagonal), the linear and quadratic static leakage variance
     shares are ``a^T C_static a`` and ``2 tr(B C_static B C_static)`` relative to
-    the corresponding totals under ``C_tot``.
+    the corresponding totals under ``C_tot``. The trim-bias beat term adds per
+    arm with squared weights for independent trims; a shared trim actuator
+    applies one bias vector, so the arms' bias responses add before the
+    covariance contraction, as in the main MC's shared-trim cross term.
     """
 
     s_opd = min(max(float(opd_static_fraction), 0.0), 1.0)
@@ -3061,6 +3069,7 @@ def _piston_dc_leakage_static_fraction(
         b_tot = np.zeros((n_modes, n_modes), dtype=np.float64)
         bias_lin_tot = 0.0
         bias_lin_stat = 0.0
+        g_shared = np.zeros((n_modes, n_modes), dtype=np.float64)
         for arm_idx in range(n_arms):
             f_az = fields_list[arm_idx]
             f_wl = f_az[min(az_idx, f_az.shape[0] - 1)]
@@ -3078,18 +3087,26 @@ def _piston_dc_leakage_static_fraction(
             if beta_sqs[arm_idx] > 0.0:
                 c_conj = (np.transpose(u_d, (2, 0, 1)) * e_wl[:, np.newaxis, :]).conj()
                 g_pm = np.einsum("w,wdm,pwd->pm", w_wl_a * k_vec, c_conj, d1_p).imag
-                coeff = (w_a * w_a) * 4.0 * beta_sqs[arm_idx]
-                bias_lin_tot += coeff * float(
-                    np.einsum("pm,pq,qm->", g_pm, c_chip, g_pm)
-                )
-                bias_lin_stat += coeff * float(
-                    np.einsum("pm,pq,qm->", g_pm, c_static, g_pm)
-                )
+                if trim_shared_arms:
+                    g_shared += w_a * math.sqrt(beta_sqs[arm_idx]) * g_pm
+                else:
+                    coeff = (w_a * w_a) * 4.0 * beta_sqs[arm_idx]
+                    bias_lin_tot += coeff * float(
+                        np.einsum("pm,pq,qm->", g_pm, c_chip, g_pm)
+                    )
+                    bias_lin_stat += coeff * float(
+                        np.einsum("pm,pq,qm->", g_pm, c_static, g_pm)
+                    )
             wk2 = w_wl_a * (k_vec * k_vec)
             b_d1 = np.einsum("w,mwd,nwd->mn", wk2, d1_p.conj(), d1_p).real
             u_h_d0 = np.einsum("dmw,wd->wm", u_d.conj(), d0)
             m_band = wk2 @ (-(u_h_d0.conj() * e_wl).real)
             b_tot += w_a * (b_d1 + np.diag(m_band))
+        if trim_shared_arms:
+            bias_lin_tot = 4.0 * float(np.einsum("pm,pq,qm->", g_shared, c_chip, g_shared))
+            bias_lin_stat = 4.0 * float(
+                np.einsum("pm,pq,qm->", g_shared, c_static, g_shared)
+            )
         v_lin_tot += max(float(a_tot @ c_chip @ a_tot) + bias_lin_tot, 0.0)
         v_lin_stat += max(float(a_tot @ c_static @ a_tot) + bias_lin_stat, 0.0)
         bc_tot = b_tot @ c_chip
@@ -3292,6 +3309,8 @@ def _fiber_effective_bandwidths_from_chip(
     shared_piston_covariance_m2: NDArray[np.float64] | None = None,
     static_piston_covariance_m2: NDArray[np.float64] | None = None,
     arm_wl_weights: NDArray[np.float64] | None = None,
+    fibers_common_across_arms: bool = False,
+    trim_shared_arms: bool = False,
 ) -> tuple[float | None, float | None]:
     """Dark-port leakage-variance-weighted fiber and piston-fiber cross bandwidths.
 
@@ -3306,6 +3325,9 @@ def _fiber_effective_bandwidths_from_chip(
       ``k`` is linear in ``q_k`` (autocorrelation ``rho_p * rho_{q_k}``), so it
       averages at ``f_piston_hz + f_k`` weighted by each mode's cross variance
       ``4 (B_pq[:, k]^T C_shared B_pq[:, k]) Var(q_k)``.
+    With ``trim_shared_arms`` one trim bias vector serves every arm, so for
+    joint fiber modes the arms' bias responses add before squaring. Modes
+    local to one arm see each arm's bias independently either way.
     Returns ``(f_fiber_leak_hz, f_cross_hz)``, with ``None`` entries when
     per-arm eigenmodes were not published or the corresponding variance is zero.
     """
@@ -3323,6 +3345,23 @@ def _fiber_effective_bandwidths_from_chip(
             eigenmodes_per_arm = payload.get("arm_local_fiber_eigenmodes_per_arm")
             break
     n_arms = int(unitary_stacks.shape[0])
+    if fibers_common_across_arms and n_arms > 1:
+        # One fiber set feeds every arm: each fiber mode moves all arms
+        # together, so treat the first arm's modes as joint modes with the
+        # same basis in every arm (leakage terms then add coherently).
+        eigenmodes_joint = None
+        first = (
+            eigenmodes_per_arm[0]
+            if isinstance(eigenmodes_per_arm, (list, tuple)) and eigenmodes_per_arm
+            else None
+        )
+        if isinstance(first, dict):
+            basis0 = np.asarray(first.get("basis", ()), dtype=np.float64)
+            if basis0.ndim == 2:
+                eigenmodes_joint = {
+                    **first,
+                    "basis": np.broadcast_to(basis0, (n_arms, *basis0.shape)),
+                }
     n_modes = int(unitary_stacks.shape[2])
     n_wl = int(wavelengths_m.size)
     var_scale = max(float(variance_scale), 0.0)
@@ -3498,6 +3537,7 @@ def _fiber_effective_bandwidths_from_chip(
                 for az_idx in range(n_az_j):
                     a_band_tot = np.zeros(k_act, dtype=np.float64)
                     a_bias_sq_tot = np.zeros(k_act, dtype=np.float64)
+                    g_shared_km: NDArray[np.float64] | None = None
                     b_mat_tot = np.zeros((k_act, k_act), dtype=np.float64)
                     b_pq_tot = np.zeros((n_modes, k_act), dtype=np.float64)
                     for arm_idx in range(n_arms):
@@ -3524,9 +3564,18 @@ def _fiber_effective_bandwidths_from_chip(
                             g_km = np.einsum(
                                 "w,wdm,kwd->km", w_wl_a * k_vec, c_conj, d1_all
                             ).imag
-                            a_bias_sq_tot += (
-                                (w_a * w_a) * 4.0 * beta_sqs[arm_idx] * np.sum(g_km * g_km, axis=1)
-                            )
+                            if trim_shared_arms:
+                                # One bias vector beats with every arm, and
+                                # each joint mode moves every arm: add first.
+                                g_arm = w_a * math.sqrt(beta_sqs[arm_idx]) * g_km
+                                g_shared_km = (
+                                    g_arm if g_shared_km is None else g_shared_km + g_arm
+                                )
+                            else:
+                                a_bias_sq_tot += (
+                                    (w_a * w_a) * 4.0 * beta_sqs[arm_idx]
+                                    * np.sum(g_km * g_km, axis=1)
+                                )
                         wk2 = w_wl_a * (k_vec * k_vec)
                         b_d1 = np.einsum("w,jwd,kwd->jk", wk2, d1_all.conj(), d1_all).real
                         u_h_d0 = np.einsum("dmw,wd->wm", u_d.conj(), d0)
@@ -3541,6 +3590,8 @@ def _fiber_effective_bandwidths_from_chip(
                         )
                         b_pq_tot += w_a * b_pq_a
 
+                    if g_shared_km is not None:
+                        a_bias_sq_tot = 4.0 * np.sum(g_shared_km * g_shared_km, axis=1)
                     lin_v = (a_band_tot * a_band_tot + a_bias_sq_tot) * vars_j_arr
                     num_j += float(np.sum(lin_v))
                     den_j += float(np.sum(lin_v / bws_j_arr))
@@ -5078,10 +5129,13 @@ def _effective_bandwidth_diagnostics(
             else "params.auto_f_piston_hz (fallback)"
         ),
         "model": (
-            "1/f_eff = w_phi/f_piston + w_I/f_amp with w_i the share of the "
-            "photon-weighted band leakage variance from realized-null MC runs "
-            "with only piston and only amplitude perturbations (same seeds). "
-            "sigma_phi_piston_rad and sigma_I_residual are provenance only."
+            "Leakage-variance legs from realized-null MC runs with one "
+            "perturbation each (same seeds): piston (split into a static 0 Hz "
+            "part and a fast part), amplitude, arm-local fiber, and the "
+            "piston-fiber cross term. Legs with f <= 0 never average down; "
+            "the fast legs combine as 1/f_fast = sum_i w_i/f_i with w_i the "
+            "share of the fast leg variance. sigma_phi_piston_rad and "
+            "sigma_I_residual are provenance only."
         ),
     }
 
@@ -5675,6 +5729,10 @@ class DetectionCurve(BaseStage):
     })
     produces = frozenset({"results"})
     cache_key_extras = frozenset({"opd_budget"})
+    # mc_seed = None draws the MC seed from context.rng, so the RNG identity
+    # enters the cache key (pipeline contract: a stage that reads context.rng
+    # declares it).
+    uses_rng = True
 
     class Params(BaseModel):
         """Validated params for the per-separation sensitivity stage."""
@@ -5941,10 +5999,16 @@ class DetectionCurve(BaseStage):
         trim_loop_bandwidth_hz: float = PydanticField(default=1.0, gt=0.0)
         # Trim DOFs sensed sequentially; None -> n_dark_ports + n_spectro_ports.
         n_trim_modes: int | None = PydanticField(default=None, ge=1)
-        # When False (default for independent dual-pol chip trims), each
-        # polarization chip's trim lock-in sees its own single-arm photon rate.
-        # Set True only if one physical actuator trims both arms jointly.
-        trim_shared_arms: bool = False
+        # True: one trim actuator set serves both polarization arms and its
+        # lock-in pools their photons. False: each arm's chip has its own trim
+        # and sees only its own photons. None follows the chip deployment:
+        # shared (one chip for every polarization) -> True, per_pol_arm -> False.
+        trim_shared_arms: bool | None = None
+        # Log-spaced stellar-diameter grid for disk_null_floor_vs_diameter
+        # (plus 0 and the scene diameter), read by the survey for other hosts.
+        disk_floor_diameter_min_mas: float = PydanticField(default=0.1, gt=0.0)
+        disk_floor_diameter_max_mas: float = PydanticField(default=50.0, gt=0.0)
+        n_disk_floor_diameters: int = PydanticField(default=24, ge=2)
         # Optional per-port x MKID matched-filter and Rank1DC diagnostics.
         compute_matched_filter_metrics: bool = False
         matched_filter_dark_rate_hz_per_port: float | None = PydanticField(
@@ -5988,6 +6052,10 @@ class DetectionCurve(BaseStage):
         @model_validator(mode="after")
         def _validate_residual_starlight_profile(self) -> "DetectionCurve.Params":
             _validate_residual_starlight_inline_params(self)
+            if self.disk_floor_diameter_max_mas <= self.disk_floor_diameter_min_mas:
+                raise ValueError(
+                    "disk_floor_diameter_max_mas must exceed disk_floor_diameter_min_mas."
+                )
             return self
 
     def external_dependencies(self) -> list[ExternalDependency]:
@@ -6049,6 +6117,25 @@ class DetectionCurve(BaseStage):
                 f"{unitary_stacks.shape[1:]} does not match shared u_stack "
                 f"shape {u_stack.shape}."
             )
+        # A shared deployment carries every polarization through one chip and
+        # one set of fibers: one trim actuator set, and fiber OPD common to the
+        # arms. per_pol_arm deploys a separate chip and fiber run per arm.
+        arms_share_chip = (
+            int(unitary_stacks.shape[0]) > 1 and chip_deployment_mode != "per_pol_arm"
+        )
+        trim_shared_arms = (
+            arms_share_chip
+            if params.trim_shared_arms is None
+            else bool(params.trim_shared_arms)
+        )
+        # Every arm must see the same seed so physically common disturbances
+        # (atmospheric piston, scintillation) are common draws; with
+        # mc_seed = None draw that seed once from the stage-local RNG.
+        mc_seed = (
+            int(params.mc_seed)
+            if params.mc_seed is not None
+            else int(self.context.rng.integers(0, 2**32))
+        )
         wavelengths_m = np.asarray(chip_wavelengths_um, dtype=np.float64) * 1.0e-6
         n_ports = (
             int(params.n_bright_ports)
@@ -6301,6 +6388,26 @@ class DetectionCurve(BaseStage):
                 arm_local_fiber_cov_per_arm = (
                     (arm_local_fiber_covariance_m2,) * n_pol_arms
                 )
+            if arms_share_chip and (
+                published_joint is not None
+                or published_cross is not None
+                or any(
+                    not np.array_equal(cov, arm_local_fiber_cov_per_arm[0])
+                    for cov in arm_local_fiber_cov_per_arm
+                )
+            ):
+                # A shared chip rides one fiber set, but these payloads describe
+                # per-arm fibers (joint or unequal arm covariances, or a
+                # common-to-local cross term). No single shared-fiber model
+                # follows from them, so refuse rather than mix three.
+                raise ValueError(
+                    "sensitivity.detection_curve: chip deployment_mode='shared' "
+                    "carries every polarization on one fiber set, but the "
+                    "fringe tracker published per-arm fiber covariances (joint, "
+                    "unequal per arm, or common-to-local cross). Use "
+                    "deployment_mode='per_pol_arm', or a fringe-tracking fiber "
+                    "model with one arm-independent covariance."
+                )
             if total_piston_opd_cov_joint is not None:
                 n_p_blk = piston_covariance_m2.shape[0]
                 total_piston_cov_per_arm = tuple(
@@ -6462,7 +6569,7 @@ class DetectionCurve(BaseStage):
             "arm_local_piston_covariance_m2": arm_local_fiber_covariance_m2,
             "wavelengths_m": wavelengths_m,
             "n_realizations_per_azimuth": n_per_az,
-            "seed": params.mc_seed,
+            "seed": mc_seed,
             "scintillation_index_per_sub": sigma_I_per_sub,
             "mode_group_indices": mode_group_indices,
             "fiber_phase_noise_rms_rad": float(params.fiber_phase_noise_rms_rad),
@@ -6470,6 +6577,17 @@ class DetectionCurve(BaseStage):
             "return_dark_fields": True,
             "return_per_port_power": bool(params.compute_matched_filter_metrics),
         }
+
+        # Arm-local streams: one per physical fiber set (a shared chip's arms
+        # ride one set; per-arm chips have their own). Shared draws (piston,
+        # scintillation) use mc_seed in every arm; joint multi-arm OPD draws
+        # use mc_joint_seed. Published so downstream stages can reproduce them.
+        mc_arm_local_seeds = tuple(
+            mc_seed + 1_000_003 * ((0 if arms_share_chip else arm_idx) + 1)
+            for arm_idx in range(int(unitary_stacks.shape[0]))
+        )
+        # Prime offset distinct from the arm-local streams.
+        mc_joint_seed = mc_seed + 7_919_003
 
         def run_mc(**overrides: Any) -> tuple[tuple[RealizedNullResult, ...], RealizedNullResult]:
             n_arms_mc = int(unitary_stacks.shape[0])
@@ -6483,12 +6601,9 @@ class DetectionCurve(BaseStage):
                 or "arm_local_piston_draws_m" in overrides
             )
             n_per_az_mc = int(overrides.get("n_realizations_per_azimuth", n_per_az))
-            # Prime offset distinct from 1_000_003 * (arm_idx + 1) so joint OPD
-            # draws never collide with any arm's independent fiber_phase_noise stream.
             include_common_local_cross = bool(
                 overrides.pop("include_common_local_cross", True)
             )
-            joint_seed_offset = 7_919_003
             use_total_joint = (
                 include_common_local_cross
                 and not has_explicit_shared
@@ -6502,11 +6617,7 @@ class DetectionCurve(BaseStage):
                 f0_mc = np.asarray(stellar_fields_per_arm[0])
                 n_az_mc = int(f0_mc.shape[0]) if f0_mc.ndim in (2, 3) else 1
                 n_phys_joint = int(total_piston_opd_cov_joint.shape[0]) // n_arms_mc
-                joint_seed = (
-                    None
-                    if params.mc_seed is None
-                    else int(params.mc_seed) + joint_seed_offset
-                )
+                joint_seed = mc_joint_seed
                 joint_arm_draws = draw_correlated_opd_realizations(
                     total_piston_opd_cov_joint,
                     n_azimuths=n_az_mc,
@@ -6522,11 +6633,7 @@ class DetectionCurve(BaseStage):
                 f0_mc = np.asarray(stellar_fields_per_arm[0])
                 n_az_mc = int(f0_mc.shape[0]) if f0_mc.ndim in (2, 3) else 1
                 n_phys_joint = int(arm_local_fiber_cov_joint.shape[0]) // n_arms_mc
-                joint_seed = (
-                    None
-                    if params.mc_seed is None
-                    else int(params.mc_seed) + joint_seed_offset
-                )
+                joint_seed = mc_joint_seed
                 joint_arm_draws = draw_correlated_opd_realizations(
                     arm_local_fiber_cov_joint,
                     n_azimuths=n_az_mc,
@@ -6555,15 +6662,10 @@ class DetectionCurve(BaseStage):
                             arm_local_fiber_cov_per_arm[arm_idx]
                         )
                 if (
-                    params.mc_seed is not None
-                    and (
-                        n_arms_mc > 1
-                        or call_kwargs.get("arm_local_piston_covariance_m2") is not None
-                    )
+                    n_arms_mc > 1
+                    or call_kwargs.get("arm_local_piston_covariance_m2") is not None
                 ):
-                    call_kwargs["arm_local_seed"] = (
-                        int(params.mc_seed) + 1_000_003 * (arm_idx + 1)
-                    )
+                    call_kwargs["arm_local_seed"] = mc_arm_local_seeds[arm_idx]
                 per_arm_list.append(
                     realized_null_depth_mc(
                         u_stack=arm_stack,
@@ -6647,21 +6749,95 @@ class DetectionCurve(BaseStage):
             disk_throughput_per_arm = planet_throughput_per_arm
             on_axis_per_arm = None
 
-        if stellar_diameter_rad <= 0.0:
-            r_disk_nodes = np.zeros(1, dtype=np.float64)
-            w_disk_nodes = np.ones(1, dtype=np.float64)
-        else:
-            r_disk_nodes, w_disk_nodes = disk_radial_quadrature(stellar_diameter_rad, 16)
-        t_disk_all_arms = disk_throughput_per_arm(np.concatenate(([0.0], r_disk_nodes)))
-        t0_all_arms = (
-            t_disk_all_arms[:, 0] if on_axis_per_arm is None else on_axis_per_arm
-        )
+        disk_baseline_max_m = float(np.max(np.hypot(
+            positions_m[:, np.newaxis, 0] - positions_m[np.newaxis, :, 0],
+            positions_m[:, np.newaxis, 1] - positions_m[np.newaxis, :, 1],
+        )))
+        disk_wavelength_min_m = float(np.min(wavelengths_m))
+
+        def disk_nodes(
+            diameter_rad: float,
+        ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+            if diameter_rad <= 0.0:
+                return np.zeros(1, dtype=np.float64), np.ones(1, dtype=np.float64)
+            # 16 Gauss-Legendre nodes until the disk spans several fringe
+            # periods of the longest baseline, then about three nodes per
+            # radial period (the matched-filter disk rule). On the KILO
+            # geometry 16 nodes err by 2e-3 at 50 mas and this rule by 1e-11;
+            # the rule leaves 16 below ~23 mas there. PA sampling is already
+            # Nyquist-adaptive in compute_planet_throughput_vs_separation.
+            x_max = math.pi * disk_baseline_max_m * diameter_rad / disk_wavelength_min_m
+            n_nodes = max(16, int(math.ceil(1.5 * x_max / math.pi)) + 4)
+            return disk_radial_quadrature(diameter_rad, n_nodes)
+
+        def disk_floors_per_arm(
+            diameters_rad: Sequence[float],
+        ) -> list[NDArray[np.float64]]:
+            """Per-arm disk excess <T(r)> - T(0) for each stellar diameter.
+
+            Without jitter T is pointwise in r, so all diameters share one
+            throughput evaluation. With jitter the smoothing grid depends on
+            the largest radius, so each diameter gets its own evaluation, the
+            one the stage would run for a star of that diameter.
+            """
+
+            nodes = [disk_nodes(float(d)) for d in diameters_rad]
+            if on_axis_per_arm is None:
+                t_all = disk_throughput_per_arm(
+                    np.concatenate([[0.0], *(r for r, _ in nodes)])
+                )
+                t_segments: list[NDArray[np.float64]] = []
+                start = 1
+                for r_nodes, _ in nodes:
+                    t_segments.append(t_all[:, start : start + r_nodes.size])
+                    start += r_nodes.size
+                t0 = t_all[:, 0]
+            else:
+                t_segments = [
+                    disk_throughput_per_arm(np.concatenate(([0.0], r_nodes)))[:, 1:]
+                    for r_nodes, _ in nodes
+                ]
+                t0 = on_axis_per_arm
+            return [
+                np.array([
+                    float(w_nodes @ t_seg[arm_i]) - float(t0[arm_i])
+                    for arm_i in range(t_seg.shape[0])
+                ])
+                for t_seg, (_, w_nodes) in zip(t_segments, nodes, strict=True)
+            ]
+
         disk_floor_per_arm = tuple(
-            float(w_disk_nodes @ t_disk_all_arms[arm_i, 1:]) - float(t0_all_arms[arm_i])
-            for arm_i in range(t_disk_all_arms.shape[0])
+            float(v) for v in disk_floors_per_arm([stellar_diameter_rad])[0]
         )
         disk_floor = float(
             np.sum(arm_weight_totals * np.asarray(disk_floor_per_arm, dtype=np.float64))
+        )
+        # The same floor for other stellar diameters, on this deployed chip
+        # (tuned for the scene star; the retune is not repeated per diameter).
+        scene_diameter_mas = (
+            float(state.scene.star_angular_diameter_mas)
+            if state.scene.star_angular_diameter_mas is not None
+            else 0.0
+        )
+        disk_floor_diameters_mas = np.unique(np.concatenate([
+            [0.0, scene_diameter_mas],
+            np.logspace(
+                math.log10(params.disk_floor_diameter_min_mas),
+                math.log10(params.disk_floor_diameter_max_mas),
+                params.n_disk_floor_diameters,
+            ),
+        ]))
+        scene_diameter_index = int(
+            np.flatnonzero(disk_floor_diameters_mas == scene_diameter_mas)[0]
+        )
+        other_diameters = np.delete(disk_floor_diameters_mas, scene_diameter_index)
+        disk_null_floor_vs_diameter = np.insert(
+            np.array([
+                float(np.sum(arm_weight_totals * per_arm))
+                for per_arm in disk_floors_per_arm(other_diameters * _RAD_PER_MAS)
+            ]),
+            scene_diameter_index,
+            disk_floor,
         )
         wavelength_center_m = float(wavelengths_m[len(wavelengths_m) // 2])
         base_effective_null = float(mc.mean_null_depth) + float(disk_floor)
@@ -6698,7 +6874,7 @@ class DetectionCurve(BaseStage):
             # trims solve each arm with its own stellar flux weight and
             # arm leakage floor; for shared actuators pool photons across arms.
             bg_per_dark_arm_hz = _staged_background_rate_hz_per_dark_port(state)
-            if params.trim_shared_arms or n_pol_trim_arms == 1:
+            if trim_shared_arms or n_pol_trim_arms == 1:
                 trim_budget = _solve_trim_fixed_point(
                     stellar_rate_hz=float(trim_stellar_rate_hz),
                     base_floor_null=float(base_effective_null),
@@ -6874,7 +7050,7 @@ class DetectionCurve(BaseStage):
                 bias_cross_moments(r, arm_w_wl)
                 for r, arm_w_wl in zip(per_arm, arm_cond_wl_weights, strict=True)
             ]
-            if params.trim_shared_arms and len(per_arm) > 1:
+            if trim_shared_arms and len(per_arm) > 1:
                 # Shared actuator: one bias vector b_k beats with the paired
                 # weighted sum g_comb(x) = sum_a sum_l w_{a,l} g_{a,l}(x).
                 d_moment = sum(
@@ -6946,12 +7122,32 @@ class DetectionCurve(BaseStage):
         amplitude_leakage_variance = 0.0
         fiber_leakage_variance = 0.0
         piston_fiber_cross_variance = 0.0
+        fiber_split_off = fiber_in_covariance and arm_local_fiber_covariance_m2 is not None
+
+        def run_piston_only_mc() -> tuple[tuple[RealizedNullResult, ...], RealizedNullResult]:
+            # Shared atmospheric/AO piston alone: no amplitude, no fiber phase,
+            # and no arm-local fiber residual when that sits in its own leg.
+            fiber_off: dict[str, Any] = (
+                {
+                    "ao_piston_opd_covariance_m2": shared_piston_covariance_m2,
+                    "arm_local_piston_covariance_m2": None,
+                }
+                if fiber_split_off
+                else {}
+            )
+            return run_mc(
+                **fiber_off,
+                scintillation_index_per_sub=0.0,
+                fiber_phase_noise_rms_rad=0.0,
+                return_per_port_power=False,
+            )
+
         if (
             run_realized_mc
             and params.effective_systematic_bandwidth_hz_override is None
             and params.auto_amplitude_servo_residual
         ):
-            if fiber_in_covariance and arm_local_fiber_covariance_m2 is not None:
+            if fiber_split_off:
                 # Separate arm-local fiber residual leg from upstream shared
                 # atmospheric/AO piston leg using their exact covariance blocks,
                 # and measure the joint piston+fiber variance so the quadratic
@@ -6966,13 +7162,7 @@ class DetectionCurve(BaseStage):
                 fiber_leakage_variance = float(fiber_only.null_fluctuation_rms) ** 2 + (
                     arm_bias_cross(fiber_arms) if bias_active else 0.0
                 )
-                piston_arms, piston_only = run_mc(
-                    ao_piston_opd_covariance_m2=shared_piston_covariance_m2,
-                    arm_local_piston_covariance_m2=None,
-                    scintillation_index_per_sub=0.0,
-                    fiber_phase_noise_rms_rad=0.0,
-                    return_per_port_power=False,
-                )
+                piston_arms, piston_only = run_piston_only_mc()
                 if (
                     total_piston_opd_cov_joint is None
                     and not np.any(np.asarray(sigma_I_per_sub, dtype=np.float64) > 0.0)
@@ -6990,11 +7180,7 @@ class DetectionCurve(BaseStage):
                         arm_bias_cross(pf_arms) if bias_active else 0.0
                     )
             else:
-                piston_arms, piston_only = run_mc(
-                    scintillation_index_per_sub=0.0,
-                    fiber_phase_noise_rms_rad=0.0,
-                    return_per_port_power=False,
-                )
+                piston_arms, piston_only = run_piston_only_mc()
                 piston_plus_fiber_variance = 0.0
             amplitude_arms, amplitude_only = run_mc(
                 ao_piston_opd_rms_per_sub_m=0.0,
@@ -7009,7 +7195,7 @@ class DetectionCurve(BaseStage):
             amplitude_leakage_variance = float(
                 amplitude_only.null_fluctuation_rms
             ) ** 2 + (arm_bias_cross(amplitude_arms) if bias_active else 0.0)
-            if fiber_in_covariance and arm_local_fiber_covariance_m2 is not None:
+            if fiber_split_off:
                 piston_fiber_cross_variance = max(
                     piston_plus_fiber_variance
                     - piston_leakage_variance
@@ -7073,6 +7259,7 @@ class DetectionCurve(BaseStage):
             mc_per_arm=mc_per_arm,
             shared_piston_covariance_m2=shared_piston_covariance_m2,
             common_piston_covariance_m2=common_only_piston_cov_m2,
+            trim_shared_arms=trim_shared_arms,
         )
         f_piston_for_cross = (
             float(resolved_f_piston_fast_hz)
@@ -7103,6 +7290,8 @@ class DetectionCurve(BaseStage):
                 f_piston_hz=f_piston_for_cross,
                 shared_piston_covariance_m2=shared_piston_covariance_m2,
                 static_piston_covariance_m2=static_piston_cov_m2,
+                fibers_common_across_arms=arms_share_chip,
+                trim_shared_arms=trim_shared_arms,
             )
             if (fiber_leakage_variance > 0.0 or piston_fiber_cross_variance > 0.0)
             else (None, None)
@@ -7150,6 +7339,47 @@ class DetectionCurve(BaseStage):
             if effective_bandwidth_split is None
             else float(effective_bandwidth_split.effective_bandwidth_hz)
         )
+        # Published static fraction: the never-averaging share of the whole
+        # null-instability variance null_fluctuation_rms^2, which is the
+        # variance performance.standard applies it to. The split's own
+        # fraction is relative to its leg sum, and without the split only the
+        # piston leg is known, so both convert to the share of the total.
+        # isolated_piston_leakage_variance is the piston-only MC variance the
+        # static piston share multiplies (0 when no piston-only run was made).
+        isolated_piston_leakage_variance = float(piston_leakage_variance)
+        static_leakage_variance = 0.0
+        if (
+            effective_bandwidth_split is not None
+            and params.effective_systematic_bandwidth_hz_override is not None
+        ):
+            static_variance_fraction_of_total = float(
+                effective_bandwidth_split.static_variance_fraction
+            )
+        else:
+            if effective_bandwidth_split is not None:
+                static_leakage_variance = float(
+                    effective_bandwidth_split.static_variance_fraction
+                ) * (
+                    piston_leakage_variance
+                    + amplitude_leakage_variance
+                    + fiber_leakage_variance
+                    + piston_fiber_cross_variance
+                )
+            elif run_realized_mc and s_opd_clamped > 0.0:
+                piston_arms_s, piston_only_s = run_piston_only_mc()
+                isolated_piston_leakage_variance = (
+                    float(piston_only_s.null_fluctuation_rms) ** 2
+                    + (arm_bias_cross(piston_arms_s) if bias_active else 0.0)
+                )
+                static_leakage_variance = (
+                    float(resolved_piston_static_frac) * isolated_piston_leakage_variance
+                )
+            total_systematic_variance = float(null_fluctuation_rms) ** 2
+            static_variance_fraction_of_total = (
+                min(static_leakage_variance / total_systematic_variance, 1.0)
+                if total_systematic_variance > 0.0
+                else 0.0
+            )
         effective_bandwidth_diagnostics = _effective_bandwidth_diagnostics(
             params=params,
             sigma_phi_piston_rad=sigma_phi_piston_rad,
@@ -7181,6 +7411,21 @@ class DetectionCurve(BaseStage):
                     ),
                 }
             )
+        # On every path, including the manual-amplitude one without the split.
+        effective_bandwidth_diagnostics.update(
+            {
+                "static_variance_fraction_of_total": float(
+                    static_variance_fraction_of_total
+                ),
+                "static_leakage_variance": float(static_leakage_variance),
+                "isolated_piston_leakage_variance": float(
+                    isolated_piston_leakage_variance
+                ),
+                "piston_static_variance_fraction_of_piston_leg": float(
+                    resolved_piston_static_frac
+                ),
+            }
+        )
         if fiber_leakage_variance > 0.0 or piston_fiber_cross_variance > 0.0:
             effective_bandwidth_diagnostics.update(
                 {
@@ -7382,6 +7627,17 @@ class DetectionCurve(BaseStage):
             ),
             "disk_null_floor": float(disk_floor),
             "disk_null_floor_per_arm": tuple(float(v) for v in disk_floor_per_arm),
+            # disk_null_floor for other stellar diameters on this deployed chip
+            # (tuned for the scene star; not retuned per diameter). The 0 entry
+            # is the point-source convention: zero, or the jitter leak of an
+            # unresolved star when pointing jitter is on. The scene diameter's
+            # entry is disk_null_floor.
+            "disk_floor_diameters_mas": disk_floor_diameters_mas.astype(
+                np.float64, copy=True
+            ),
+            "disk_null_floor_vs_diameter": disk_null_floor_vs_diameter.astype(
+                np.float64, copy=True
+            ),
             # Realized leakage rate (effective null x total stellar rate)
             # vs the static-chip dark-port total from the detector stage.
             "leakage_rate_hz_effective": leakage_rate_hz_effective,
@@ -7390,7 +7646,7 @@ class DetectionCurve(BaseStage):
             "null_setpoint_leakage": float(null_setpoint_leakage),
             "setpoint_dither_leakage": float(setpoint_dither_leakage),
             "bias_leakage_per_arm": tuple(float(v) for v in bias_leakage_per_arm),
-            "trim_shared_arms": bool(params.trim_shared_arms),
+            "trim_shared_arms": bool(trim_shared_arms),
             "setpoint_trim_lockin_floor_model": (
                 "fixed-point: base null + staged background + own trim "
                 "leakage feed the 1f lock-in shot noise"
@@ -7436,6 +7692,12 @@ class DetectionCurve(BaseStage):
                 effective_null_by_separation.astype(np.float64, copy=True)
             ),
             "effective_null_scalar_source": effective_null_scalar_source,
+            # The survey tables re-apply the override after changing the disk term.
+            "effective_null_override": (
+                None
+                if params.effective_null_override is None
+                else float(params.effective_null_override)
+            ),
             "residual_starlight_applied": bool(
                 residual_starlight_diagnostics["applied"]
             ),
@@ -7493,6 +7755,13 @@ class DetectionCurve(BaseStage):
             "n_azimuths": int(mc.n_azimuths),
             "n_realizations_per_azimuth": int(mc.n_realizations_per_azimuth),
             "mc_seed": None if params.mc_seed is None else int(params.mc_seed),
+            "mc_seed_resolved": int(mc_seed),
+            # Deployment-aware MC draw identity: arm-local seeds (used when
+            # there is more than one arm or an arm-local covariance), the
+            # joint multi-arm OPD seed, and whether the arms share fibers.
+            "mc_arm_local_seeds": tuple(int(v) for v in mc_arm_local_seeds),
+            "mc_joint_seed": int(mc_joint_seed),
+            "arm_local_fibers_common": bool(arms_share_chip),
             "fiber_phase_noise_rms_rad": float(params.fiber_phase_noise_rms_rad),
             # f_eff for the performance stage's systematic-noise term.
             # None preserves the performance stage's own default.
@@ -7513,14 +7782,8 @@ class DetectionCurve(BaseStage):
                     else None
                 )
             ),
-            "systematic_static_variance_fraction": (
-                float(effective_bandwidth_split.static_variance_fraction)
-                if effective_bandwidth_split is not None
-                else (
-                    float(resolved_piston_static_frac)
-                    if s_opd_clamped > 0.0
-                    else 0.0
-                )
+            "systematic_static_variance_fraction": float(
+                static_variance_fraction_of_total
             ),
             "effective_systematic_bandwidth_diagnostics": (
                 effective_bandwidth_diagnostics
