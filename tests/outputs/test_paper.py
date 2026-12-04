@@ -278,6 +278,15 @@ def test_paper_characterization_rates_use_separation_curve_when_available(
     assert leakage == pytest.approx(15.0)
     assert snr > 0.0
 
+    # A curve with separations but no throughput anchors cannot price the
+    # planet, and the scene retune does not stand in for it.
+    bare = {k: v for k, v in char_curve.items() if not k.endswith("_per_anchor")}
+    priced = _characterization_rates_for_planet(
+        record=record, char=char, char_curve=bare, planet_contrast=1.0e-7,
+        planet_separation_mas=15.0, fallback_planet_rate_hz=0.0, fallback_leakage_rate_hz=0.0,
+    )
+    assert all(np.isnan(x) for x in priced)
+
 
 def test_paper_characterization_rates_mask_infeasible_curve_anchor(
     tmp_path: Path,
@@ -1846,6 +1855,13 @@ def test_survey_characterization_reads_host_disk_from_stage_arrays(tmp_path: Pat
     # The curve priced the SNR, so the leak fraction is its anchors' at the planet.
     assert row["char_spectro_leak_fraction"] == pytest.approx(leak_at_sep, rel=1e-12)
 
+    # A scalar retune without a static leak fraction cannot move its rate
+    # leak with the disk: it is reported uncorrected and left unchanged.
+    no_static = {k: v for k, v in spectro.items() if "static_leak_fraction" not in k}
+    unchanged, status = paper._char_spectro_at_host(no_static, host, 1.0)
+    assert not status.startswith("corrected")
+    assert unchanged is no_static
+
     # Feasibility is judged at the host: an anchor whose host static leak
     # exceeds the null floor drops out although it passed for the scene star.
     tight = dict(curve, null_floor=float(host_static[0]) * 0.5,
@@ -2257,6 +2273,13 @@ def test_survey_chip_choice_respects_correction_and_validity(tmp_path: Path) -> 
     assert tau["det_chip_choice"] == "J 4: 4 mas chip of 4/2"
     assert tau["char_chip_disk_mas"] == tau["cell_disk_mas"] == 4.0
 
+    # Neither corrected: equally eligible, so the higher SNR wins.
+    uncorrected = _survey_by_name(tmp_path, [
+        (4.0, 2.0, _graded_results(2.0, throughput=2.0, disk_arrays=False)),
+        (4.0, 4.0, _graded_results(4.0, disk_arrays=False)),
+    ])
+    assert uncorrected["tau Cet g"]["det_chip_choice"] == "J 4: 2 mas chip of 4/2"
+
     narrow = _survey_by_name(tmp_path, [
         (4.0, d, _graded_results(d, max_sep_mas=10.0)) for d in (2.0, 4.0)
     ])
@@ -2311,6 +2334,7 @@ def test_survey_interpolates_log_snr_linearly_in_host_jmag(tmp_path: Path) -> No
         f4, f6 = only4[name]["disk_null_floor"], only6[name]["disk_null_floor"]
         assert f4 * f6 < 0.0
         assert row["disk_null_floor"] == pytest.approx((1 - w) * f4 + w * f6)
+    assert "where both are valid" in _latex_exoplanet_table({"Rocky": [both[inside[0]]]})
     beyond = next(n for n, r in both.items() if r["host_jmag"] > 6.5 and r["snr_det_4h"] > 0.0)
     assert both[beyond]["snr_det_4h"] == only6[beyond]["snr_det_4h"]
     assert both[beyond]["det_jmag_weight_hi"] == 0.0
@@ -2332,6 +2356,10 @@ def test_survey_mode_built_only_from_its_valid_cells(tmp_path: Path) -> None:
         row = both[name]
         assert row["det_jmag_weight_hi"] == 0.0
         assert row["det_chip_choice"].endswith("(invalid)")
+        # No characterization stage: characterization follows detection's
+        # chips and its contributing level.
+        assert row["char_jmag_weight_hi"] == 0.0
+        assert row["char_cell_jmag"] == 4.0
         for key in ("snr_det_4h", "leakage_rate_dark", "effective_null", "disk_null_floor"):
             assert row[key] == only4[name][key]
 
@@ -2363,3 +2391,33 @@ def test_radius_free_hosts_are_priced_at_the_configured_star(
     assert tau["star_disk_source"].startswith("scene_star: host radius unknown")
     assert tau["assumed_star_disk_mas"] == pytest.approx(1.0)
     assert tau["det_chip_choice"] in ("J 4: 2 mas chip of 2/0.5", "J 4: 0.5 mas chip of 2/0.5")
+
+
+def test_blend_keeps_a_sole_contributor_exactly() -> None:
+    """One contributing cell passes its value through untouched, so an SNR of
+    exactly 5 stays at the detection threshold."""
+
+    from nullsim.outputs.paper import _blend
+
+    assert _blend([5.0], [1.0]) == 5.0
+    assert _blend([4.0, 9.0], [0.5, 0.5]) == pytest.approx(6.0)
+    assert _blend([-1.0, 3.0], [0.5, 0.5]) == pytest.approx(1.0)
+
+
+def test_char_pdi_record_is_the_donor_when_metadata_came_from_it(tmp_path: Path) -> None:
+    """Characterization PDI looks up the donor cell when the chip and spectro
+    metadata came from it, and the requested cell otherwise."""
+
+    from nullsim.outputs.paper import _record_for_pdi_row
+
+    _, collection = _survey_record(tmp_path, Results())
+    config = collection.config
+    donor = _cell(tmp_path, config, 4.0, 2.0, _graded_results(2.0))
+    cell = _cell(tmp_path, config, 6.0, 4.0, _graded_results(4.0))
+    both = RunCollection(config=config, records=(donor, cell), output_dir=tmp_path)
+    row = {
+        "host_jmag": 5.8, "char_cell_jmag": 6.0, "char_chip_disk_mas": 4.0,
+        "char_floor_scaled_from_jmag": 4.0, "char_cell_disk_mas": 2.0,
+    }
+    assert _record_for_pdi_row(both, row, "char") is cell
+    assert _record_for_pdi_row(both, {**row, "char_metadata_from_donor": 1}, "char") is donor

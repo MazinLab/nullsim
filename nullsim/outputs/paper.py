@@ -2107,7 +2107,9 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
         char_source = char if char is not None else char_curve
         n_spectro_ports = 0 if char_source is None else _spectro_port_count(char_source)
         char_throughput = _first_float(char, "spectro_throughput", default=0.0)
-        char_leak_fraction = _first_float(char, "spectro_leak_fraction", default=0.0)
+        char_leak_fraction = _first_float(
+            char, "spectro_band_leak_fraction", "spectro_leak_fraction", default=0.0
+        )
         anchors = (
             None if char_curve is None
             else _characterization_curve_throughput_and_leak(
@@ -2143,8 +2145,18 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
             return all(s.startswith("corrected") and "clamped" not in s for s in statuses)
 
         char_status_pairs = [tuple(s.split(": ", 1)) for s in char_statuses]
+        # The diameter characterization's disk terms were evaluated at: the
+        # host's (or a clamp's) when every correction applied, else the chip's.
+        clamps = [float(s.split("clamped at ", 1)[1].split(" mas")[0])
+                  for _, s in char_status_pairs if "clamped at " in s]
+        char_disk_evaluated = (
+            (clamps[0] if clamps else host_disk_mas)
+            if all(s.startswith("corrected") for _, s in char_status_pairs)
+            else curve_scene_mas
+        )
+        donor_jmag = _record_jmag(char_record)
         char_donor = (
-            f"curve from J {_record_jmag(char_record):g}, "
+            f"curve from J {'unknown' if donor_jmag is None else f'{donor_jmag:g}'}, "
             f"{_record_scene_disk_mas(char_record):g} mas"
             if char_record is not record and char_curve is not None
             else ""
@@ -2190,6 +2202,7 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
             "cell_jmag": float("nan") if record_jmag is None else float(record_jmag),
             "retuned_disk_grid_mas": retuned_disk_grid,
             "char_chip_disk_mas": float(scene_disk_mas),
+            "char_assumed_star_disk_mas": float(char_disk_evaluated),
             "char_cell_disk_mas": (
                 float(_record_scene_disk_mas(char_record))
                 if char_curve is not None
@@ -2374,8 +2387,9 @@ def _survey_config_summary(collection: RunCollection) -> dict[str, Any]:
             "Kahraman 1991), else the cell's scene star. Disk terms are read from "
             "the stages' published disk-vs-diameter arrays (a local power law in "
             "diameter) for the chips of each cell the host is priced on. Hosts "
-            "between two simulated J take both cells (cell_jmag_lo/hi, weight "
-            "cell_jmag_weight_hi on the upper); when the sweep retunes chips on a "
+            "between two simulated J take both cells where both are valid "
+            "(cell_jmag_lo/hi; weights on the upper det_jmag_weight_hi and "
+            "char_jmag_weight_hi); when the sweep retunes chips on a "
             "grid of stellar diameters, each J level offers the chips tuned just "
             "below and just above the host's diameter and each mode keeps the "
             "better (det_chip_choice, char_chip_choice); star_disk_source says "
@@ -2404,6 +2418,7 @@ def _exoplanet_table_columns() -> list[str]:
         "cell_disk_mas",
         "char_cell_disk_mas",
         "char_star_disk_source",
+        "char_assumed_star_disk_mas",
         "char_chip_disk_mas",
         "retuned_disk_grid_mas",
         "cell_jmag",
@@ -2530,25 +2545,29 @@ def _jmag_caption(rows: Iterable[Mapping[str, Any]], weight_key: str) -> str:
     return (
         r" A host between two simulated $J$ magnitudes is priced on both cells, "
         r"each scaled to the host's flux, and its SNR interpolated linearly in "
-        r"$J$ in log SNR."
+        r"$J$ in log SNR where both are valid; otherwise the valid cell alone "
+        r"prices it."
     )
 
 
 def _disk_floor_caption(
-    rows: Iterable[Mapping[str, Any]], source_key: str = "star_disk_source"
+    rows: Iterable[Mapping[str, Any]],
+    source_key: str = "star_disk_source",
+    disk_key: str = "assumed_star_disk_mas",
 ) -> str:
     """Caption sentences saying which stellar diameter set one mode's disk floors.
 
-    ``source_key`` is the mode's disk-source column. Empty when no selected
-    row records a diameter, so no star is invented.
+    ``source_key`` and ``disk_key`` are the mode's disk-source and evaluated
+    diameter columns. Empty when no selected row records a diameter, so no
+    star is invented.
     """
 
-    rows = [row for row in rows if row.get("assumed_star_disk_mas") is not None]
+    rows = [row for row in rows if row.get(disk_key) is not None]
     if not rows:
         return ""
     sources = [str(row.get(source_key) or "scene_star") for row in rows]
     if all(src.startswith("scene_star") for src in sources):
-        diameters = sorted({float(row["assumed_star_disk_mas"]) for row in rows})
+        diameters = sorted({float(row[disk_key]) for row in rows})
         listed = ", ".join(f"{d:g}" for d in diameters)
         return (
             f" Stellar disk leakage assumes the simulated {listed}\\,mas star "
@@ -2665,9 +2684,9 @@ def _latex_characterization_table(
     notes = ""
     if any(_float_value(row, "char_floor_scaled_from_jmag") is not None for row in rows):
         notes += (
-            r" Hosts whose nearest simulated $J$ cell has no characterization "
-            r"curve use the chip throughput and static leak of the nearest "
-            r"cell that has one, with its realized leakage floor scaled by "
+            r" A simulated $J$ cell that a host is priced on and that has no "
+            r"characterization curve uses the chip throughput and static leak "
+            r"of the nearest cell that has one, with its realized leakage floor scaled by "
             r"the ratio of the two cells' retuned spectro floors, and with "
             r"the systematic $\epsilon$ and bandwidth of the host's own "
             r"retuned spectro port."
@@ -2678,7 +2697,7 @@ def _latex_characterization_table(
             r"without extrapolation."
         )
     notes += _jmag_caption(rows, "char_jmag_weight_hi") + _disk_floor_caption(
-        rows, "char_star_disk_source"
+        rows, "char_star_disk_source", "char_assumed_star_disk_mas"
     )
     lines = [
         r"\begin{table*}",
@@ -3464,6 +3483,9 @@ def _record_for_pdi_row(
     jmag_key, disk_key = (
         ("cell_jmag", "cell_disk_mas") if mode == "det" else ("char_cell_jmag", "char_chip_disk_mas")
     )
+    if mode == "char" and row.get("char_metadata_from_donor"):
+        # The chip and spectro metadata came from the donor cell.
+        jmag_key, disk_key = "char_floor_scaled_from_jmag", "char_cell_disk_mas"
     target_jmag = _float_value(row, jmag_key)
     if target_jmag is None:
         target_jmag = _float_value(row, "host_jmag")
@@ -3659,6 +3681,8 @@ def _blend(values: list[float], weights: list[float]) -> float:
     v = np.asarray(values, dtype=np.float64)
     if not np.all(np.isfinite(v)):
         return float("nan")
+    if v.size == 1:
+        return float(v[0])
     if np.all(v > 0.0):
         return float(np.exp(np.dot(weights, np.log(v))))
     return float(np.dot(weights, v))
@@ -3670,9 +3694,10 @@ def _combine_cell_rows(levels: list[tuple[float, list[dict[str, Any]]]]) -> dict
     Each mode (detection, characterization) first picks one chip per J level:
     a valid price beats an invalid one, a chip whose disk correction to the
     host's diameter was applied beats one whose correction was not (missing
-    or endpoint-only response arrays, or a clamp short of the host), and then
-    the higher 4 h SNR wins, ties to the larger diameter. Characterization
-    follows detection's chip when no candidate has a characterization stage.
+    or endpoint-only response arrays, or a clamp short of the host), and
+    among equally eligible chips the higher 4 h SNR wins, ties to the larger
+    diameter. With no characterization stage at any level, characterization
+    follows detection's chips and contributing levels.
     The mode's contributors are the levels whose chosen chip is valid
     (separation in range, priced, positive SNR); every column of the mode is
     built from exactly those, with the same weights, renormalized. With no
@@ -3683,11 +3708,10 @@ def _combine_cell_rows(levels: list[tuple[float, list[dict[str, Any]]]]) -> dict
     def rank(mode: str, snr_key: str) -> Any:
         def key(row: dict[str, Any]) -> tuple[bool, bool, float]:
             snr = float(row.get(snr_key) or 0.0)
-            corrected = bool(row[f"_{mode}_corrected"])
             return (
                 bool(row[f"_{mode}_valid"]),
-                corrected,
-                snr if corrected and np.isfinite(snr) else -np.inf,
+                bool(row[f"_{mode}_corrected"]),
+                snr if np.isfinite(snr) else -np.inf,
             )
         return key
 
@@ -3734,7 +3758,8 @@ def _combine_cell_rows(levels: list[tuple[float, list[dict[str, Any]]]]) -> dict
         return " | ".join(f"J {chosen[k]['cell_jmag']:g}: {chosen[k][key]}" for _, k in used)
 
     det_used = contributors(det_chosen, "det")
-    char_used = contributors(char_chosen, "char")
+    has_char = any(r["_has_char"] for _, c in levels for r in c)
+    char_used = contributors(char_chosen, "char") if has_char else det_used
     det_near = det_chosen[nearer(det_used)]
     char_near = char_chosen[nearer(char_used)]
 
@@ -4501,6 +4526,11 @@ def _characterization_rates_for_planet(
     )
     if curve_estimate is not None:
         return curve_estimate
+
+    if char_curve is not None and _payload_vector(char_curve, "separations_mas") is not None:
+        # A curve without usable anchors cannot price the planet, and the
+        # scene retune is not valid at its separation.
+        return float("nan"), float("nan"), float("nan"), float("nan")
 
     if curve_expected and char_curve is None:
         # A separation-resolved characterization curve is produced for other
@@ -5728,6 +5758,12 @@ def _char_spectro_at_host(
     if weights is None or opt_idx is None:
         return char, "stage disk weights missing"
     opt_idx = np.asarray(opt_idx, dtype=np.intp)
+    if not np.isfinite(_first_float(
+        char, "spectro_band_static_leak_fraction", "spectro_static_leak_fraction",
+        default=float("nan"),
+    )):
+        # The rate leak cannot move with the disk, so nothing is corrected.
+        return char, "no static leak fraction for the rate leak"
     host, clamped = _interp_disk_vs_diameter(grid, per_wl, diameter_mas)
     scene, _ = _interp_disk_vs_diameter(grid, per_wl, scene_mas)
     floor = _first_float(char, "realized_spectro_floor", default=0.0)

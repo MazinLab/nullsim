@@ -29,10 +29,12 @@ in leakage rate. Two grid rules caused it, and both are replaced.
     is not a price.
   - A chip whose disk correction to the host's diameter was applied beats one
     whose correction was not (missing or endpoint-only response arrays, or a
-    clamp short of the host). Then the higher SNR wins, with ties going to the
-    larger diameter.
-  - Characterization follows detection's chip when no candidate has a
-    characterization stage.
+    clamp short of the host). Among equally eligible chips the higher SNR
+    wins, with ties going to the larger diameter.
+  - With no characterization stage at any level, characterization follows
+    detection's chips and contributing levels.
+  - A sole contributor's values pass through unchanged, so an SNR of exactly
+    5 stays at the threshold.
   - The mode's contributors are the levels whose chosen chip is valid. Every
     column of the mode is built from exactly those, with the same weights:
     log-linear for positive values, linear for zero or signed values such as
@@ -57,6 +59,12 @@ in leakage rate. Two grid rules caused it, and both are replaced.
   planet when the curve priced the SNR, else the scalar retune's.
   `char_separation_valid` is False when the characterization SNR could not
   be priced, and is now in the CSV.
+  - A curve with separations but no usable anchors is not a price. Its SNR
+    is NaN, with no fall-through to the scene retune.
+  - A scalar retune without a static leak fraction reports its disk
+    correction as not applied.
+  - The scalar path reports the leak fraction that priced the rate (band
+    value first).
 - **Provenance.** "Beyond the retuned grid" compares the host with the grid's
   largest diameter (175 labels became the 4 true ones).
   - `star_disk_source` and `char_star_disk_source` each describe their own
@@ -67,15 +75,16 @@ in leakage rate. Two grid rules caused it, and both are replaced.
     - `cell_jmag` and `char_cell_jmag`, `char_chip_disk_mas`.
     - `cell_jmag_lo`/`_hi`, and `det_jmag_weight_hi` and
       `char_jmag_weight_hi`, the weight on the upper level.
-    - `retuned_disk_grid_mas`.
+    - `retuned_disk_grid_mas`, and `char_assumed_star_disk_mas` (the diameter
+      characterization's disk terms used; the characterization caption reads
+      it).
   - A donor used at either contributing level sets
     `char_floor_scaled_from_jmag` (55 Cnc b now records J = 4).
   - Table captions use each mode's own source and weights.
 - **PDI follows each mode's chip.** PDI rows carry the J and diameter of each
   mode's chip, and the record lookups use them. Characterization PDI uses the
-  characterization chip's PDI settings. The PDI sensitivity plot scales a
-  J-blended row's stored SNR in time, rather than recomputing it from one
-  record's noise model.
+  characterization chip's PDI settings, or the donor cell's when the chip and
+  spectro metadata came from a donor.
 - **Fixed: radius-free hosts.** `_scene_star_disk_config_mas` read
   `collection.config`, the first cell's materialized config. Under a diameter
   sweep that config carries the swept 0.25 mas, not the configured star.
@@ -101,6 +110,11 @@ in leakage rate. Two grid rules caused it, and both are replaced.
     donors switches donor, so the blended SNR can step there.
   - PDI settings are taken per chip but are equal across cells unless a
     sweep varies them.
+  - The PDI sensitivity plot scales a J-blended row's stored 4 h SNR as the
+    square root of time. That is wrong for a row limited by static leakage,
+    whose SNR barely grows with time. The fix would evaluate each
+    contributing cell's noise model at each time with that cell's own rates,
+    which the row does not keep.
 - **Agreement with the per-target runs** (`results/paper_v2/hdc/`):
   - **Detection:** survey over per-target SNR is now 0.97 to 1.06 for all
     nine, against 0.75 to 1.16 before. Barnard's star (J 5.24) is at 0.97
