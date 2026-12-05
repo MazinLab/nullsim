@@ -610,7 +610,8 @@ Reference/instrument configs in the root of `examples/`:
   N=18 sub-apertures, dual pol, J sub-band (1.20-1.32 um), F star J sweep
   zipped with the AO loop rate. Free-space front end with no fiber:
   dichroic tree, HWP, PBS, grating couplers (projected efficiencies),
-  200-across pyramid WFS on 0.55-0.74 and 0.79-1.15 um, tracker and
+  200-across pyramid WFS on 0.55-0.74 and 0.79-1.15 um with predictive
+  control (servo-lag variance / 3), tracker and
   amplitude servo pooling O2/J/H through `simultaneous_science_band_specs`.
 - `examples/nayra_eelt_o2.toml`, `nayra_eelt_h.toml` — the O2 A band
   (0.745-0.780 um, I zero point) and H sub-band (1.55-1.71 um) runs,

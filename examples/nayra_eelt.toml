@@ -160,10 +160,21 @@ atmospheric_transmission = 0.954
 # summed over those spans and its noise scales from the photon-weighted
 # harmonic mean wavelength (ao.pyramid_wfs wfs_segments_um).
 #
+# Predictive control: servo_lag_variance_reduction = 3 divides the servo-lag
+# variance by 3 at every spatial frequency. That is the top of the contrast
+# gain demonstrated on sky with the Keck II predictive controller (1.5 to 3
+# at 3-7 lambda/D, van Kooten et al. 2022, JATIS 8, 029006), and far below
+# the idealized linear predictor of Males & Guyon (2018, JATIS 4, 019001:
+# more than 30 on an I = 7.5 star). The fringe tracker and amplitude servo
+# below assume the same factor. It barely moves the Strehl (servo lag is a
+# small part of the total) but removes most of the halo a few lambda/D from
+# the star, which is what limits the offset-pointed O2 measurement.
+#
 # The loop rate here (4 kHz) is the J = 3-7 value; the [[sweep]] at the end
 # slows it for the faint cells. Each rate is the one of 500, 1000, 2000, and
-# 4000 Hz that maximizes O2-band Strehl for that magnitude (200 across, this
-# config's upstream stages): 4 kHz to J = 7, 2 kHz at J = 9, 1 kHz at J = 12.
+# 4000 Hz that maximizes O2-band Strehl for that magnitude (200 across,
+# predictive control on, this config's upstream stages): 4 kHz to J = 7,
+# 2 kHz at J = 9, 500 Hz at J = 12.
 #
 # static_wfe_nm_rms = 35 is an allowance for errors the stage does not
 # model: WFS aliasing, segment phasing, and non-common-path residuals.
@@ -177,6 +188,7 @@ type = "ao.pyramid_wfs"
 n_actuators = 40000
 loop_frequency_hz = 4000.0
 n_subap_across = 200
+servo_lag_variance_reduction = 3.0
 wfs_segments_um = [[0.55, 0.74], [0.79, 1.15]]
 static_wfe_nm_rms = 35.0
 modulation_lambda_d = 0.0
@@ -804,7 +816,7 @@ mode = "zip"
 
 [[sweep]]
 param = "pipeline.stages.ao.loop_frequency_hz"
-values = [4000.0, 4000.0, 4000.0, 2000.0, 1000.0]
+values = [4000.0, 4000.0, 4000.0, 2000.0, 500.0]
 mode = "zip"
 
 # Corrected NASA Exoplanet Archive snapshot with host radii, for the
