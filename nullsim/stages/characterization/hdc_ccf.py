@@ -771,7 +771,10 @@ class HdcCcfStage(BaseStage):
                 "rv_scan_leak_shift_at_truth_sigma + "
                 "rv_scan_max_off_truth_leak_shift_sigma, the worst alignment "
                 "of that residual (truth pushed down, a competitor pushed up). "
-                "rv_scan_worst_case_margin_sigma is the difference. Grades: "
+                "rv_scan_worst_case_margin_sigma is the margin that survives "
+                "the residual applied coherently with either sign (every trial "
+                "moves together), which is never below margin minus the two "
+                "shifts. Grades: "
                 "'reliable' when the worst case still peaks at the truth, "
                 "'marginal' when the unperturbed scan does but the residual "
                 "could overturn it, 'unreliable' when the peak is already "
@@ -2175,7 +2178,14 @@ def _ccf_vs_rv(
     # is 22.1 km/s, and grading that trial as "the truth" would be a verdict
     # about a different velocity. Inserting it is cheaper than refusing to
     # scan, and costs one extra trial only when the grid missed it.
-    if not np.any(rv_grid == planet_rv_kms):
+    # A linspace centre can miss it by one ulp (-40.9 comes out as
+    # -40.900000000000006), so match within the spacing and pin that trial to
+    # the scene velocity; appending it would duplicate the truth and grade the
+    # scan against its own copy.
+    nearest = int(np.argmin(np.abs(rv_grid - planet_rv_kms)))
+    if abs(rv_grid[nearest] - planet_rv_kms) <= 1e-9 * (rv_grid[1] - rv_grid[0]):
+        rv_grid[nearest] = planet_rv_kms
+    else:
         rv_grid = np.sort(np.append(rv_grid, planet_rv_kms))
     # The leaked starlight mean is measured on the bright port and removed
     # before cross-correlation (standard HDC practice, and already implicit in

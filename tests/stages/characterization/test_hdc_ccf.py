@@ -1166,6 +1166,27 @@ def test_rv_scan_grid_contains_the_scene_velocity(tmp_path: Path) -> None:
         )
 
 
+def test_rv_scan_grid_does_not_duplicate_a_velocity_linspace_misses_by_rounding(
+    tmp_path: Path,
+) -> None:
+    """-40.9 is the centre of a 61 point linspace only to one ulp.
+
+    Appending it gave two trials at the truth, a margin of exactly zero, and an
+    "unreliable" grade on every Proxima b run.
+    """
+
+    state = _state()
+    state = replace(state, scene=replace(state.scene, planet_radial_velocity_kms=-40.9))
+    payload = _stage(_context(tmp_path), rv_scan_points=61).apply(state).results.components[
+        "characterization.hdc_ccf"
+    ]
+    grid = np.asarray(payload["snr_vs_rv_kms"], dtype=np.float64)
+    assert grid.size == 61
+    assert np.count_nonzero(grid == -40.9) == 1
+    assert np.all(np.diff(grid) > 0.0)
+    assert float(payload["rv_scan_margin_sigma"]) != 0.0
+
+
 def _template_csv(
     tmp_path: Path, name: str, kind: str, lsf_resolving_power: float, values: str
 ) -> Path:
