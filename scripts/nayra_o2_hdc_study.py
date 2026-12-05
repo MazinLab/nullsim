@@ -2,9 +2,10 @@
 
 Drives ``characterization.hdc_ccf`` on the native-content O2 templates over
 
-* planet-minus-telluric velocity x spectrograph resolving power, and
+* planet-star velocity over the physical range of Proxima b's orbit (star at
+  its systemic velocity) x spectrograph resolving power, and
 * observing epoch (barycentric correction) x orbital phase at the two
-  quadratures x inclination, in observable terms.
+  quadratures x inclination, in observable terms, at R = 30000 and 120000.
 
 Two velocities enter separately: the star relative to the telluric frame
 (``star_telluric_rv_kms`` = systemic - barycentric correction) moves the
@@ -69,8 +70,13 @@ ORBITAL_SPEED_KMS = 2.0 * math.pi * SEMI_MAJOR_AXIS_AU * 1.495978707e8 / (PERIOD
 # -44.8 deg: the barycentric correction spans about +-21 km/s over a year.
 BARYCENTRIC_AMPLITUDE_KMS = 29.78 * math.cos(math.radians(44.8))
 
-R_VALUES = (30_000.0, 60_000.0, 120_000.0, 240_000.0)
-OFFSETS_KMS = (0.0, 5.0, 10.0, 15.0, 20.0, 30.0, 41.0, 60.0)
+# R = 240000 is left out: the stage documents that range as template limited.
+R_VALUES = (30_000.0, 60_000.0, 120_000.0)
+EPOCH_R_VALUES = (30_000.0, 120_000.0)
+# Planet-star velocities: a grid inside the orbital speed plus +-v_orb, and the
+# config's own planet velocity is added at run time.
+PLANET_STAR_GRID_KMS = (-40.0, -35.0, -30.0, -25.0, -20.0, -15.0, -10.0, -5.0, 0.0,
+                        5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0)
 BERV_KMS = (-21.0, -10.0, 0.0, 10.0, 21.0)
 INCLINATIONS_DEG = (90.0, 60.0, 30.0)
 
@@ -233,7 +239,10 @@ def _config_study(config: Path, tmp: Path) -> _Study:
         raise SystemExit(f"{config} has {len(specs)} characterization.hdc_ccf stages; need one")
     params = {k: v for k, v in specs[0].model_dump().items() if k not in ("id", "type")}
     params.setdefault("planet_template_without_species", PLANET_WITHOUT_O2)
-    return _Study(run(resolved).state, params, tmp, config.resolve())
+    result = run(resolved)
+    n_stages = len(resolved.pipeline.stages)
+    print(f"upstream run: {result.cache_hit_count} of {n_stages} stages from the cache")
+    return _Study(result.state, params, tmp, config.resolve())
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -261,7 +270,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"config {args.config}: HDC parameters {base.base_params}")
 
     v_star0 = SYSTEMIC_RV_KMS
-    lines = ["table,a,b,c,d,o2_snr,ccf_snr,extra"]
+    header = ("table,resolving_power,star_telluric_rv_kms,planet_star_rv_kms,planet_telluric_rv_kms,"
+              "berv_kms,quadrature_sign,inclination_deg,window,o2_snr,ccf_snr,telluric_masked_fraction,flag")
+    lines = [header]
 
     def point(study: _Study, r: float, v_star: float, v_ps: float) -> tuple[float, float, float]:
         out = study.point(r, v_star, v_ps)
@@ -271,42 +282,52 @@ def main(argv: list[str] | None = None) -> int:
             float(out["telluric_masked_fraction"]),
         )
 
+    def row(table, r, v_star, v_ps, berv="", sign="", incl="", window="", vals=(), flag=""):
+        o2, full, masked = vals
+        lines.append(f"{table},{r:g},{v_star:.3f},{v_ps:.3f},{v_star + v_ps:.3f},{berv},{sign},{incl},"
+                     f"{window},{o2},{full},{masked},{flag}")
+
     print(f"\nOrbital speed {ORBITAL_SPEED_KMS:.2f} km/s; barycentric amplitude {BARYCENTRIC_AMPLITUDE_KMS:.1f} km/s")
-    print(f"\no2_snr / ccf_snr vs planet-minus-telluric velocity (star at {v_star0} km/s)")
-    print("v_pt   " + " ".join(f"{'R=' + format(r, '.0f'):>16s}" for r in R_VALUES))
-    for offset in OFFSETS_KMS:
+    v_cfg = float(base.state.scene.planet_radial_velocity_kms or 0.0)
+    v_ps_all = sorted({round(v, 3) for v in (*PLANET_STAR_GRID_KMS, ORBITAL_SPEED_KMS, -ORBITAL_SPEED_KMS, v_cfg)})
+    print(f"\no2_snr / ccf_snr vs planet-star velocity (star at {v_star0} km/s, config planet {v_cfg} km/s)")
+    print("v_ps   v_pt   " + " ".join(f"{'R=' + format(r, '.0f'):>16s}" for r in R_VALUES))
+    for v_ps in v_ps_all:
         cells = []
         for r in R_VALUES:
-            o2, full, masked = point(base, r, v_star0, offset - v_star0)
-            cells.append(f"{o2:6.2f} / {full:5.2f}")
-            lines.append(f"offset,{offset},{r},,,{o2},{full},{masked}")
-        print(f"{offset:6.0f} " + " ".join(f"{c:>16s}" for c in cells))
+            vals = point(base, r, v_star0, v_ps)
+            cells.append(f"{vals[0]:6.2f} / {vals[1]:5.2f}")
+            row("velocity", r, v_star0, v_ps, vals=vals)
+        print(f"{v_ps:6.1f} {v_star0 + v_ps:6.1f} " + " ".join(f"{c:>16s}" for c in cells))
 
     if "P" in studies:
         print("\nWindow at R=120000, o2_snr / ccf_snr: P branch vs P+R branch")
-        for offset in (5.0, 20.0, 41.0):
-            row = []
+        for v_pt in (5.0, 20.0, 41.0):
+            out = []
             for name in ("P", "P+R"):
-                o2, full, masked = point(studies[name], 120_000.0, v_star0, offset - v_star0)
-                row.append(f"{name}: {o2:.2f} / {full:.2f} (masked {masked:.2f})")
-                lines.append(f"window,{name},{offset},,,{o2},{full},{masked}")
-            print(f"  v_pt {offset:4.0f}: " + "   ".join(row))
+                vals = point(studies[name], 120_000.0, v_star0, v_pt - v_star0)
+                out.append(f"{name}: {vals[0]:.2f} / {vals[1]:.2f} (masked {vals[2]:.2f})")
+                row("window", 120_000.0, v_star0, v_pt - v_star0, window=name, vals=vals)
+            print(f"  v_pt {v_pt:4.0f}: " + "   ".join(out))
 
     # A positive barycentric correction (BERV) is added to the observed
     # velocity to recover the barycentric one, so the star sits at
     # systemic - BERV in the telluric frame: -43.2 km/s at BERV = +21.
-    print("\nObservable layout at R=120000: BERV x quadrature x inclination")
-    print(" BERV  quad  incl   v_star  v_planet-telluric   o2_snr / ccf_snr   flag")
-    for berv in BERV_KMS:
-        for sign in (+1.0, -1.0):
-            for incl in INCLINATIONS_DEG:
-                v_star = SYSTEMIC_RV_KMS - berv
-                v_ps = sign * ORBITAL_SPEED_KMS * math.sin(math.radians(incl))
-                v_pt = v_star + v_ps
-                o2, full, _ = point(base, 120_000.0, v_star, v_ps)
-                flag = "core" if abs(v_pt) < 3.0 else ("doublet" if 38.0 <= abs(v_pt) <= 49.0 else "")
-                print(f"{berv:+5.0f} {'+' if sign > 0 else '-':>4s} {incl:5.0f}  {v_star:7.1f}  {v_pt:17.1f}   {o2:6.2f} / {full:5.2f}   {flag}")
-                lines.append(f"epoch,{berv},{sign},{incl},{v_pt},{o2},{full},{flag}")
+    for r in EPOCH_R_VALUES:
+        print(f"\nObservable layout at R={r:.0f}: BERV x quadrature x inclination")
+        print(" BERV  quad  incl   v_star  v_planet-telluric   o2_snr / ccf_snr   flag")
+        for berv in BERV_KMS:
+            for sign in (+1.0, -1.0):
+                for incl in INCLINATIONS_DEG:
+                    v_star = SYSTEMIC_RV_KMS - berv
+                    v_ps = sign * ORBITAL_SPEED_KMS * math.sin(math.radians(incl))
+                    v_pt = v_star + v_ps
+                    vals = point(base, r, v_star, v_ps)
+                    flag = "core" if abs(v_pt) < 3.0 else ("doublet" if 38.0 <= abs(v_pt) <= 49.0 else "")
+                    print(f"{berv:+5.0f} {'+' if sign > 0 else '-':>4s} {incl:5.0f}  {v_star:7.1f}  {v_pt:17.1f}"
+                          f"   {vals[0]:6.2f} / {vals[1]:5.2f}   {flag}")
+                    row("epoch", r, v_star, v_ps, berv=f"{berv:g}", sign=f"{sign:+g}", incl=f"{incl:g}",
+                        vals=vals, flag=flag)
 
     (args.out_dir / "o2_hdc_study.csv").write_text("\n".join(lines) + "\n")
     return 0
