@@ -913,3 +913,70 @@ def test_fringe_observability_sums_fisher_over_distinct_pol_arms(
         rtol=1e-8,
         atol=1e-8 * float(np.max(np.abs(precision[0] + precision[1]))),
     )
+
+
+def _pooled_crlb_variance_nm2(
+    tmp_path: Path, specs: tuple[dict[str, object], ...], cap_hz: float = 1.0e15
+) -> float:
+    from nullsim.pipeline import Scene
+
+    stage = build_instance(
+        {
+            "id": "fringe_observability",
+            "type": "diagnostics.fringe_observability",
+            "n_spectral_channels": 1,
+            "n_monte_carlo": 0,
+            "tracker_count_rate_cap_hz_per_channel": cap_hz,
+            "simultaneous_science_band_specs": specs,
+        },
+        _context(tmp_path),
+    )
+    state = replace(_state(), scene=Scene(star_jmag=5.0))
+    payload = stage.apply(state).results.components["fringe_observability"]
+    return float(payload["crlb_piston_rms_nm"]) ** 2
+
+
+def test_pooled_band_of_equal_information_halves_piston_crlb_variance(
+    tmp_path: Path,
+) -> None:
+    """A sibling band whose photons carry as much OPD information as this
+    chip's doubles the Fisher information; its counts clip on its own
+    detectors, never on this chip's."""
+
+    from nullsim.stages._science_bands import ScienceBandSpec, pooled_band_photon_ratios
+
+    # The run's own band spans the fixture's five-bin grid exactly.
+    own = {"center_um": 1.225, "width_um": 0.3125, "zero_point_band": "J"}
+    grid_um = tuple(np.linspace(1.10, 1.35, 5))
+    sibling = {"center_um": 1.65, "width_um": 0.30, "zero_point_band": "H"}
+    ratio = pooled_band_photon_ratios(
+        magnitude=5.0,
+        current_wavelength_grid_um=grid_um,
+        stage_name="test",
+        custom_bands=(ScienceBandSpec(**own), ScienceBandSpec(**sibling)),
+    )[1][2]
+    # Transmission giving N_b (lambda_ref / lambda_b)^2 = N_own.
+    equal = {**sibling, "transmission": (1.65 / 1.225) ** 2 / ratio}
+
+    alone = _pooled_crlb_variance_nm2(tmp_path, ())
+    # Pooling only the run's own band is the unpooled instrument, exactly.
+    assert _pooled_crlb_variance_nm2(tmp_path, (own,)) == alone
+    assert _pooled_crlb_variance_nm2(tmp_path, (own, equal)) == pytest.approx(
+        alone / 2.0, rel=1e-9
+    )
+
+    # A cap just above this chip's brightest channel leaves this chip
+    # unclipped. A sibling with four times the information delivers 7.3x this
+    # chip's counts to its own detectors, which clip every channel near the
+    # cap: it keeps at least (1.225 / 1.65)^2 = 0.55 of this chip's
+    # information and far less than its unclipped 4x. So the pooled variance
+    # lies between alone / 2.5 (dropping clipped photons on a shared
+    # detector set would give alone / 5) and alone / 1.5 (discarding the
+    # saturated sibling would give alone).
+    brightest_hz = float(np.max(_state().photon_rates.rates_hz.sum(axis=1)))
+    cap = 1.001 * brightest_hz
+    capped_alone = _pooled_crlb_variance_nm2(tmp_path, (), cap)
+    four = {**sibling, "transmission": 4.0 * equal["transmission"]}
+    capped_pooled = _pooled_crlb_variance_nm2(tmp_path, (own, four), cap)
+    assert capped_alone == pytest.approx(alone, rel=1e-9)
+    assert capped_alone / 2.5 < capped_pooled < capped_alone / 1.5

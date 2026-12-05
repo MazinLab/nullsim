@@ -14,7 +14,7 @@ from functools import lru_cache
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
-from scipy.special import j0
+from scipy.special import iv, j0, j1
 
 
 OPTIMAL_PUPIL_RADIUS_TO_MODE_FIELD_RADIUS_RATIO = 1.120906422778534
@@ -231,6 +231,174 @@ def angular_coupling_factor(
     return _as_scalar_if_zero_dim(amplitude * amplitude)
 
 
+def pupil_mode_overlap(
+    offset_lambda_over_d: ArrayLike,
+    *,
+    iris_fraction: ArrayLike = 1.0,
+    pupil_to_mode_ratio: ArrayLike = OPTIMAL_PUPIL_RADIUS_TO_MODE_FIELD_RADIUS_RATIO,
+    grating_mismatch: ArrayLike = 0.0,
+) -> NDArray[np.complex128]:
+    """Coupled field of a tilted plane wave into a Gaussian mode behind an iris.
+
+    The source sits at sky offset ``s`` (a 2D vector, ``(..., 2)``, in
+    ``lambda / d`` of the full sub-aperture, x along the grating's dispersion
+    axis). The mode written in the pupil plane is ``exp(-rho^2 |v - w x|^2)``
+    with ``v = r / R``, ``rho = pupil_to_mode_ratio``, and ``w = u / rho`` the
+    pupil image's walk-off at grating mismatch ``u``
+    (``physics.grating_coupler.mismatch``). An iris of radius ``x R``
+    truncates the pupil. Azimuthal integration gives ``2 pi I0(Z)`` with
+    ``Z^2 = (2 rho u v + i pi v s_x)^2 - (pi v s_y)^2``, so
+
+        c = (sqrt(2) rho / pi) int_0^x v exp(-rho^2 v^2 - u^2) 2 pi I0(Z) dv.
+
+    ``|c|^2`` is the coupled power over the power incident on the full
+    sub-aperture: 0.8145 at ``s = 0``, ``x = 1``, ``u = 0``, and
+    ``geometric_coupling_limit(pupil_radius_to_mode_field_radius_ratio=rho)``
+    for any ``rho``. With ``u = 0`` it is real and equals
+    ``sqrt(0.8145) * angular_coupling_amplitude`` at ``x = 1``. With ``u != 0``
+    it carries the grating passband, so divide by its ``s = 0`` value to get
+    the angular factor alone. Derivation: ``tests/physics/notes/offset_pointing.md``.
+    """
+
+    return _pupil_mode_overlap_terms(
+        offset_lambda_over_d, iris_fraction, pupil_to_mode_ratio, grating_mismatch, order=0
+    )[0]
+
+
+def pupil_mode_overlap_derivatives(
+    offset_lambda_over_d: ArrayLike,
+    *,
+    iris_fraction: ArrayLike = 1.0,
+    pupil_to_mode_ratio: ArrayLike = OPTIMAL_PUPIL_RADIUS_TO_MODE_FIELD_RADIUS_RATIO,
+    grating_mismatch: ArrayLike = 0.0,
+) -> tuple[NDArray[np.complex128], NDArray[np.complex128], NDArray[np.complex128]]:
+    """:func:`pupil_mode_overlap` with its gradient and Hessian in ``s``.
+
+    Each derivative in ``s`` brings down ``i pi v`` and a cosine or sine of the
+    azimuth, which the azimuthal integral turns into ``I1(Z) / Z`` and
+    ``I2(Z) / Z^2``. Returns ``(c, grad, hess)`` of shapes ``S``, ``S + (2,)``,
+    and ``S + (2, 2)``, with ``S`` the broadcast shape of the inputs (the
+    offset's last axis dropped).
+    """
+
+    return _pupil_mode_overlap_terms(
+        offset_lambda_over_d, iris_fraction, pupil_to_mode_ratio, grating_mismatch, order=2
+    )
+
+
+def _pupil_mode_overlap_terms(
+    offset_lambda_over_d: ArrayLike,
+    iris_fraction: ArrayLike,
+    pupil_to_mode_ratio: ArrayLike,
+    grating_mismatch: ArrayLike,
+    *,
+    order: int,
+) -> tuple[NDArray[np.complex128], ...]:
+    offset = np.asarray(offset_lambda_over_d, dtype=np.float64)
+    if offset.shape[-1:] != (2,):
+        raise ValueError(f"offset_lambda_over_d must have shape (..., 2); got {offset.shape}.")
+    iris = np.asarray(iris_fraction, dtype=np.float64)
+    if np.any((iris <= 0.0) | (iris > 1.0)):
+        raise ValueError("iris_fraction must be in (0, 1].")
+    shape = np.broadcast_shapes(
+        offset.shape[:-1], iris.shape, np.shape(pupil_to_mode_ratio), np.shape(grating_mismatch)
+    )
+    sx, sy, x, rho, u = (
+        np.broadcast_to(np.asarray(a, dtype=np.float64), shape).ravel()
+        for a in (offset[..., 0], offset[..., 1], iris, pupil_to_mode_ratio, grating_mismatch)
+    )
+    s_max = float(np.max(np.hypot(sx, sy) * x, initial=0.0))
+    n_nodes = _off_axis_node_count(s_max + 4.0 * float(np.max(np.abs(rho * u), initial=0.0)))
+    t, wt = np.polynomial.legendre.leggauss(n_nodes)
+    t, wt = 0.5 * (t + 1.0), 0.5 * wt
+
+    value = np.empty(sx.size, dtype=np.complex128)
+    grad = np.empty((sx.size, 2), dtype=np.complex128)
+    hess = np.empty((sx.size, 2, 2), dtype=np.complex128)
+    chunk = max(1, _OFF_AXIS_WORK // n_nodes)
+    for start in range(0, sx.size, chunk):
+        sl = slice(start, start + chunk)
+        v = x[sl, None] * t  # (c, n)
+        # (sqrt(2) rho / pi) 2 pi * radial measure v dv, dv = x dt
+        weight = (
+            2.0 * math.sqrt(2.0) * rho[sl, None] * x[sl, None] * wt * v
+            * np.exp(-((rho[sl, None] * v) ** 2) - u[sl, None] ** 2)
+        )
+        a = np.stack(
+            [2.0 * rho[sl, None] * u[sl, None] * v + 1j * np.pi * v * sx[sl, None],
+             1j * np.pi * v * sy[sl, None]],
+            axis=-1,
+        )  # (c, n, 2)
+        terms = _azimuthal_bessel_terms(
+            a[..., 0] ** 2 + a[..., 1] ** 2, real=not np.any(u[sl]), order=order
+        )
+        value[sl] = np.sum(weight * terms[0], axis=1)
+        if order == 0:
+            continue
+        _, g, h = terms
+        ipv = 1j * np.pi * v
+        grad[sl] = np.einsum("cn,cnj->cj", weight * ipv * g, a)
+        hess[sl] = np.einsum("cn,cni,cnj->cij", weight * ipv**2 * h, a, a)
+        hess[sl, 0, 0] += np.sum(weight * ipv**2 * g, axis=1)
+        hess[sl, 1, 1] += np.sum(weight * ipv**2 * g, axis=1)
+    value = value.reshape(shape)
+    if order == 0:
+        return (value,)
+    return value, grad.reshape(*shape, 2), hess.reshape(*shape, 2, 2)
+
+
+def iris_coupling_ratios(iris_fraction: float) -> tuple[float, float]:
+    """Point-source and diffuse coupling behind an iris of radius ``x R``,
+    relative to the open sub-aperture, for the mode matched to the full one.
+
+    Point source on axis: ``|c(0; x)|^2 / 0.8145`` (:func:`pupil_mode_overlap`).
+    Diffuse light: ``(1 - exp(-2 rho^2 x^2)) / (1 - exp(-2 rho^2))``, the
+    stopped share of the back-propagated mode (see
+    ``DIFFUSE_SINGLE_MODE_ACCEPTANCE``).
+    """
+
+    x = float(iris_fraction)
+    rho = OPTIMAL_PUPIL_RADIUS_TO_MODE_FIELD_RADIUS_RATIO
+    point = abs(complex(pupil_mode_overlap([0.0, 0.0], iris_fraction=x))) ** 2
+    return (
+        point / UNOBSTRUCTED_GEOMETRIC_COUPLING_LIMIT,
+        (1.0 - math.exp(-2.0 * rho * rho * x * x)) / DIFFUSE_SINGLE_MODE_ACCEPTANCE,
+    )
+
+
+def _azimuthal_bessel_terms(
+    z2: NDArray[np.complex128], *, real: bool, order: int
+) -> tuple[NDArray[np.complex128], ...]:
+    """``I0(Z)`` and, for ``order > 0``, ``I1(Z) / Z`` and ``I2(Z) / Z^2``.
+
+    All are even in ``Z``, so the branch of ``sqrt(Z^2)`` does not matter.
+    ``I2`` comes from the recurrence ``I2 = I0 - 2 I1 / Z``, with the series
+    below ``|Z| = 0.05``. Without walk-off ``Z = i y`` and ``I_n(i y) = i^n
+    J_n(y)``, so the real Bessel functions give the same terms much faster.
+    """
+
+    if real:
+        y2 = np.maximum(-z2.real, 0.0)
+        y = np.sqrt(y2)
+        i0 = j0(y)
+        if order == 0:
+            return (i0,)
+        small = y < 0.05
+        safe = np.where(small, 1.0, y)
+        g = np.where(small, 0.5 - y2 / 16.0 + y2**2 / 384.0, j1(safe) / safe)
+        h = np.where(small, 0.125 - y2 / 96.0 + y2**2 / 3072.0, (2.0 * g - i0) / safe**2)
+        return i0, g, h
+    z = np.sqrt(z2)
+    i0 = iv(0, z)
+    if order == 0:
+        return (i0,)
+    small = np.abs(z) < 0.05
+    safe = np.where(small, 1.0, z)
+    g = np.where(small, 0.5 + z2 / 16.0 + z2**2 / 384.0, iv(1, safe) / safe)
+    h = np.where(small, 0.125 + z2 / 96.0 + z2**2 / 3072.0, (i0 - 2.0 * g) / safe**2)
+    return i0, g, h
+
+
 def _off_axis_node_count(s_max: float) -> int:
     """Node count resolving ``J0(pi s u)`` for ``s <= s_max``, a multiple of 32."""
 
@@ -297,4 +465,7 @@ __all__ = [
     "angular_coupling_factor",
     "coupling_efficiency",
     "geometric_coupling_limit",
+    "iris_coupling_ratios",
+    "pupil_mode_overlap",
+    "pupil_mode_overlap_derivatives",
 ]

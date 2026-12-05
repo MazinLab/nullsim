@@ -24,6 +24,7 @@ from functools import lru_cache
 from typing import Any, Literal
 
 import numpy as np
+from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 # Code Review 2026-05-16 Issue 60: scipy imports were inside the
@@ -33,7 +34,16 @@ from scipy.integrate import quad as _scipy_integrate_quad
 from scipy.special import j1 as _scipy_special_j1
 
 from nullsim.physics import kolmogorov
-from nullsim.physics.photometry import estimate_r_mag_from_j
+from nullsim.physics.aperture_filters import (
+    tilt_edge_opd_m,
+    tilt_filter_fraction,
+    tilt_lambda_over_d,
+)
+from nullsim.physics.photometry import (
+    estimate_r_mag_from_j,
+    resolve_star_band_magnitudes,
+    sed_photon_rate_per_m2_per_bin,
+)
 from nullsim.physics.pupil_geometry import (
     PupilGeometry,
     eelt_pupil,
@@ -63,6 +73,24 @@ _SERVO_BANDWIDTH_DIVISOR = 10.0
 
 # KILO pwfs.py R-band Vega zero point in photons s^-1 m^-2 um^-1.
 _VEGA_R_ZEROPOINT_PH_S_M2_UM = 3.01e10
+# Bin width for integrating the stellar SED over wfs_segments_um.
+_WFS_SEGMENT_BIN_UM = 0.005
+
+
+@dataclass(frozen=True)
+class _WFSPhotonBudget:
+    """Top-of-atmosphere WFS photon rate and the wavelength it senses at.
+
+    Built from ``wfs_segments_um``. A pyramid pools all its photons on one
+    detector, so its OPD signal is ``sum_i N_i S (2 pi / lambda_i)`` against
+    photon noise ``sqrt(N)``. That equals the single-band formula with
+    ``N = sum N_i`` evaluated at the photon-weighted harmonic mean
+    wavelength ``lambda_eff = N / sum(N_i / lambda_i)``.
+    """
+
+    rate_per_m2_hz: float
+    sensing_wavelength_um: float
+    source: str
 
 
 @dataclass(frozen=True)
@@ -128,6 +156,15 @@ class PyramidWFS(BaseStage):
         airmass: float | None = Field(default=None, ge=1.0)
         wfs_wavelength_um: float = Field(default=0.7, gt=0.0)
         wfs_bandwidth_um: float = Field(default=0.3, gt=0.0)
+        # WFS light as (start_um, stop_um) segments, e.g.
+        # [[0.55, 0.74], [0.79, 1.15]]. When set it replaces the single
+        # wfs_wavelength_um x wfs_bandwidth_um R-band budget: the guide star
+        # is the scene star, its photons are integrated over the segments
+        # from its band magnitudes (scene.star_band_magnitudes, else
+        # spectral-class colors from scene J), and the WFS noise is scaled
+        # from the photon-weighted sensing wavelength (_WFSPhotonBudget).
+        # guide_star_R_mag and derive_r_mag_from_scene_jmag are then unused.
+        wfs_segments_um: tuple[tuple[float, float], ...] = ()
         n_subap_across: int = Field(default=50, gt=0)
         modulation_lambda_d: float = Field(default=0.0, ge=0.0)
         dichroic_throughput: float = Field(default=0.95, gt=0.0, le=1.0)
@@ -150,6 +187,13 @@ class PyramidWFS(BaseStage):
         # ``n_subapertures_per_aperture`` are None the stage falls back to
         # the historical fixed-fraction (1.0, 0.03, 1.0) piston filter.
         n_subapertures_per_aperture: int | None = Field(default=None, gt=0)
+        # Iris on every photonic sub-aperture, as a fraction of its diameter:
+        # a stop in the pupil with the lenslet and mode unchanged (matched to
+        # the full sub-aperture), the wide-angle setting. The piston, tilt,
+        # and Strehl filters act over the stopped pupil; every coupling stage
+        # reads it from the geometry component "ao_iris"
+        # (stages._utils.mode_acceptance_from_state).
+        iris_fraction: float = Field(default=1.0, gt=0.0, le=1.0)
         pupil_template: Literal["circular", "keck", "eelt", "full_pupil"] | None = None
         subaperture_shape: Literal["circle", "sector"] = "circle"
         pupil_central_obstruction_diameter_m: float = Field(default=0.0, ge=0.0)
@@ -171,6 +215,36 @@ class PyramidWFS(BaseStage):
         # budget: a static aberration is a fixed coupling loss and a fixed
         # phase that chip calibration absorbs.
         static_wfe_nm_rms: float = Field(default=0.0, ge=0.0)
+        # Predictive control: the servo-lag (temporal) phase variance is
+        # divided by this factor everywhere it enters (Strehl, sub-aperture
+        # piston and tilt, piston_temporal_model). Only the variance is
+        # scaled; its spatial and temporal spectra keep the integrator's
+        # shape. Represents the predictive (Kalman/LQG or data-driven)
+        # control that ELT planet-finder designs assume (e.g. Guyon & Males
+        # 2017). 1.0 is the plain integrator.
+        servo_lag_variance_reduction: float = Field(default=1.0, ge=1.0)
+
+        @model_validator(mode="after")
+        def _validate_wfs_segments(self) -> PyramidWFS.Params:
+            for start_um, stop_um in self.wfs_segments_um:
+                if not 0.0 < start_um < stop_um:
+                    raise ValueError(
+                        "ao.pyramid_wfs wfs_segments_um entries must satisfy "
+                        f"0 < start < stop, got ({start_um}, {stop_um})."
+                    )
+            spans = sorted(self.wfs_segments_um)
+            for (_, stop_um), (start_um, _) in zip(spans[:-1], spans[1:]):
+                if start_um < stop_um:
+                    raise ValueError(
+                        "ao.pyramid_wfs wfs_segments_um spans overlap and would "
+                        f"count the light in [{start_um}, {stop_um}] um twice."
+                    )
+            if self.wfs_segments_um and self.r_minus_j_offset is not None:
+                raise ValueError(
+                    "ao.pyramid_wfs r_minus_j_offset applies only to the single "
+                    "R-band budget; drop it when wfs_segments_um is set."
+                )
+            return self
 
         @model_validator(mode="after")
         def _validate_sector_subapertures(self) -> PyramidWFS.Params:
@@ -195,6 +269,9 @@ class PyramidWFS(BaseStage):
         piston_subaperture_diameter_m = _resolve_piston_subaperture_diameter_m(
             params, aperture_diameter_m
         )
+        if piston_subaperture_diameter_m is not None and params.iris_fraction < 1.0:
+            # Piston (and with it the coupled Strehl) over the stopped pupil.
+            piston_subaperture_diameter_m *= float(params.iris_fraction)
         airmass, airmass_source = _resolve_airmass(state, params)
         r0_airmass_m = _airmass_scaled_r0_m(
             r0_500nm_m,
@@ -205,6 +282,7 @@ class PyramidWFS(BaseStage):
             state,
             params,
         )
+        wfs_budget = _wfs_segment_budget(state, params)
         effective_wind_speed = _effective_wind_speed_m_s(params, r0_500nm_m)
 
         residuals = _ao_residual_arrays(
@@ -216,6 +294,7 @@ class PyramidWFS(BaseStage):
             wind_speed_m_s=effective_wind_speed,
             guide_star_R_mag=effective_r_mag,
             airmass=airmass,
+            wfs_budget=wfs_budget,
         )
         piston = _ao_piston_arrays(
             wavelength_grid_m=wavelength_grid_m,
@@ -230,6 +309,7 @@ class PyramidWFS(BaseStage):
             wavelength_grid_um=wavelength_grid_um,
             residuals=residuals,
             component=_wavefront_component(
+                state=state,
                 params=params,
                 aperture_diameter_m=aperture_diameter_m,
                 actuator_pitch_m=actuator_pitch_m,
@@ -244,6 +324,7 @@ class PyramidWFS(BaseStage):
                 effective_r_mag_source=effective_r_mag_source,
                 airmass=airmass,
                 airmass_source=airmass_source,
+                wfs_budget=wfs_budget,
             ),
         )
         opd_budget = _updated_opd_budget(state, piston, representative_index)
@@ -251,6 +332,10 @@ class PyramidWFS(BaseStage):
         # consumers (chip_optimization kernel_order > 0 needs per-mode
         # ENU positions to build the kernel-null field stack).
         geometry = _populate_aperture_positions_pupil_m(state, params)
+        if params.iris_fraction < 1.0:
+            geometry = geometry.add_component(
+                "ao_iris", {"iris_fraction": float(params.iris_fraction)}
+            )
         return replace(
             state,
             opd_budget=opd_budget,
@@ -421,6 +506,10 @@ def _effective_guide_star_r_mag(
             "scene.star.jmag + params.r_minus_j_offset",
         )
 
+    band_magnitudes = state.scene.star_band_magnitudes
+    if band_magnitudes is not None and "R" in band_magnitudes:
+        return float(band_magnitudes["R"]), "scene.star_band_magnitudes R"
+
     spectral_type = getattr(state.scene, "star_spectral_type", None)
     return (
         estimate_r_mag_from_j(
@@ -429,6 +518,50 @@ def _effective_guide_star_r_mag(
             default_spectral_type=params.guide_star_default_spectral_type,
         ),
         "scene.star.jmag + spectral-type R-J color",
+    )
+
+
+def _wfs_segment_budget(
+    state: SimulationState,
+    params: PyramidWFS.Params,
+) -> _WFSPhotonBudget | None:
+    """Integrate the scene star's SED over ``wfs_segments_um``."""
+
+    if not params.wfs_segments_um:
+        return None
+    jmag = state.scene.star_jmag
+    if jmag is None:
+        raise ValueError(
+            "ao.pyramid_wfs: wfs_segments_um needs scene.star_jmag; the "
+            "segmented WFS budget takes the scene star as the guide star."
+        )
+    band_magnitudes = state.scene.star_band_magnitudes
+    source = "scene.star_band_magnitudes SED over wfs_segments_um"
+    if band_magnitudes is None:
+        band_magnitudes = resolve_star_band_magnitudes(
+            jmag,
+            None,
+            state.scene.star_spectral_type,
+            derive_colors=True,
+            default_spectral_type=params.guide_star_default_spectral_type,
+        )
+        source = "scene.star.jmag + spectral-class colors SED over wfs_segments_um"
+    centers: list[NDArray[np.float64]] = []
+    widths: list[NDArray[np.float64]] = []
+    for start_um, stop_um in params.wfs_segments_um:
+        n_bins = max(1, math.ceil((stop_um - start_um) / _WFS_SEGMENT_BIN_UM))
+        edges = np.linspace(start_um, stop_um, n_bins + 1)
+        centers.append(0.5 * (edges[:-1] + edges[1:]))
+        widths.append(np.diff(edges))
+    wavelength_um = np.concatenate(centers)
+    rates = sed_photon_rate_per_m2_per_bin(
+        band_magnitudes, wavelength_um, np.concatenate(widths)
+    )
+    total = float(np.sum(rates))
+    return _WFSPhotonBudget(
+        rate_per_m2_hz=total,
+        sensing_wavelength_um=total / float(np.sum(rates / wavelength_um)),
+        source=source,
     )
 
 
@@ -526,6 +659,34 @@ def _derive_piston_subaperture_diameter_m(
     return d_sub
 
 
+def _physical_subaperture_diameter_m(
+    params: PyramidWFS.Params, aperture_diameter_m: float, state: SimulationState
+) -> float | None:
+    """Diameter of the physical photonic sub-aperture (the lenslet feed).
+
+    Precedence: this stage's packed or template geometry; then the per-mode
+    diameters ``telescope.pupil_modes`` published upstream (their mean),
+    when this stage packs nothing; then an explicit
+    ``piston_subaperture_diameter_m``, which otherwise only sets the piston
+    filter.
+    """
+
+    physical = _resolve_piston_subaperture_diameter_m(
+        params.model_copy(update={"piston_subaperture_diameter_m": None}),
+        aperture_diameter_m,
+    )
+    if physical is not None:
+        return physical
+    pupil_modes = state.geometry.components.get("pupil_modes")
+    if isinstance(pupil_modes, dict) and pupil_modes.get("mode_diameters_m") is not None:
+        return float(np.mean(np.asarray(pupil_modes["mode_diameters_m"], dtype=np.float64)))
+    return (
+        None
+        if params.piston_subaperture_diameter_m is None
+        else float(params.piston_subaperture_diameter_m)
+    )
+
+
 def _resolve_piston_subaperture_diameter_m(
     params: PyramidWFS.Params,
     aperture_diameter_m: float,
@@ -620,19 +781,21 @@ def _ao_residual_arrays(
     wind_speed_m_s: float,
     guide_star_R_mag: float | None = None,
     airmass: float = 1.0,
+    wfs_budget: _WFSPhotonBudget | None = None,
 ) -> _ResidualArrays:
     fitting_rad2 = _fitting_phase_variance_rad2(actuator_pitch_m, r0_airmass_m)
     temporal_rad2 = _temporal_phase_variance_rad2(
         wind_speed_m_s,
         r0_airmass_m,
         params.loop_frequency_hz,
-    )
+    ) / params.servo_lag_variance_reduction
     wfs_noise_rad2 = _wfs_noise_phase_variance_rad2(
         params=params,
         aperture_diameter_m=aperture_diameter_m,
         wavelength_grid_m=wavelength_grid_m,
         guide_star_R_mag=guide_star_R_mag,
         airmass=airmass,
+        wfs_budget=wfs_budget,
     )
     static_rad2 = np.square(
         2.0 * math.pi * params.static_wfe_nm_rms / _M_TO_NM / wavelength_grid_m
@@ -679,6 +842,7 @@ def _wfs_noise_phase_variance_rad2(
     wavelength_grid_m: np.ndarray,
     guide_star_R_mag: float | None = None,
     airmass: float = 1.0,
+    wfs_budget: _WFSPhotonBudget | None = None,
 ) -> np.ndarray:
     """KILO pwfs.py photon-noise term, scaled from WFS to science wavelength."""
 
@@ -687,8 +851,9 @@ def _wfs_noise_phase_variance_rad2(
         aperture_diameter_m=aperture_diameter_m,
         guide_star_R_mag=guide_star_R_mag,
         airmass=airmass,
+        wfs_budget=wfs_budget,
     )
-    wfs_wavelength_m = params.wfs_wavelength_um * _MICRON_TO_M
+    wfs_wavelength_m = _wfs_sensing_wavelength_um(params, wfs_budget) * _MICRON_TO_M
     return sigma2_at_wfs_rad2 * np.square(wfs_wavelength_m / wavelength_grid_m)
 
 
@@ -698,12 +863,14 @@ def _wfs_noise_phase_variance_at_wfs_rad2(
     aperture_diameter_m: float,
     guide_star_R_mag: float | None = None,
     airmass: float = 1.0,
+    wfs_budget: _WFSPhotonBudget | None = None,
 ) -> float:
     photons_per_frame = _wfs_photons_per_subap_per_frame(
         params=params,
         aperture_diameter_m=aperture_diameter_m,
         guide_star_R_mag=guide_star_R_mag,
         airmass=airmass,
+        wfs_budget=wfs_budget,
     )
     if photons_per_frame <= 0.0:
         return math.inf
@@ -720,19 +887,23 @@ def _wfs_photons_per_subap_per_frame(
     aperture_diameter_m: float,
     guide_star_R_mag: float | None = None,
     airmass: float = 1.0,
+    wfs_budget: _WFSPhotonBudget | None = None,
 ) -> float:
-    # Allow callers to pass an effective R-mag (e.g. derived from
-    # scene.star.jmag); fall back to the Params default otherwise.
-    effective_r_mag = (
-        float(guide_star_R_mag)
-        if guide_star_R_mag is not None
-        else params.guide_star_R_mag
-    )
-    flux_top_atm_ph_s_m2 = (
-        _VEGA_R_ZEROPOINT_PH_S_M2_UM
-        * 10.0 ** (-0.4 * effective_r_mag)
-        * params.wfs_bandwidth_um
-    )
+    if wfs_budget is not None:
+        flux_top_atm_ph_s_m2 = wfs_budget.rate_per_m2_hz
+    else:
+        # Allow callers to pass an effective R-mag (e.g. derived from
+        # scene.star.jmag); fall back to the Params default otherwise.
+        effective_r_mag = (
+            float(guide_star_R_mag)
+            if guide_star_R_mag is not None
+            else params.guide_star_R_mag
+        )
+        flux_top_atm_ph_s_m2 = (
+            _VEGA_R_ZEROPOINT_PH_S_M2_UM
+            * 10.0 ** (-0.4 * effective_r_mag)
+            * params.wfs_bandwidth_um
+        )
     collecting_area_m2 = (
         math.pi
         * (aperture_diameter_m / 2.0) ** 2
@@ -750,6 +921,14 @@ def _wfs_photons_per_subap_per_frame(
     )
     n_subap = max(1, _n_subap_illuminated(params))
     return rate_at_detector_hz / (n_subap * params.loop_frequency_hz)
+
+
+def _wfs_sensing_wavelength_um(
+    params: PyramidWFS.Params, wfs_budget: _WFSPhotonBudget | None
+) -> float:
+    if wfs_budget is not None:
+        return wfs_budget.sensing_wavelength_um
+    return params.wfs_wavelength_um
 
 
 def _n_subap_illuminated(params: PyramidWFS.Params) -> int:
@@ -791,6 +970,72 @@ def _ao_piston_arrays(
     )
 
 
+def _subaperture_tilt_payload(
+    *,
+    residuals: _ResidualArrays,
+    wavelength_grid_um: tuple[float, ...],
+    actuator_pitch_m: float,
+    subaperture_diameter_m: float | None,
+    iris_fraction: float = 1.0,
+) -> dict[str, Any]:
+    """Single-axis tip/tilt residual over one photonic sub-aperture.
+
+    With an iris the tilt is filtered over the stopped pupil, and published
+    as an angle in ``lambda / d_sub`` of the full sub-aperture (and its
+    edge-to-edge OPD across the full sub-aperture), the units the mode,
+    matched to the full sub-aperture, responds in.
+
+    The dynamic residual terms (temporal, fitting, WFS noise; not the static
+    WFE) are filtered by the Noll single-axis tilt filter instead of the
+    piston filter, on the same power-law PSD shapes and k ranges as
+    ``_piston_filter_fractions``. Published in ``lambda / d_sub`` per
+    wavelength bin and as the edge-to-edge OPD, which is wavelength
+    independent.
+
+    Only the marginal variance per sub-aperture is published, and consumers
+    draw the sub-apertures independently. Two things are neglected: the tilt
+    common to all sub-apertures is not removed, and the spatial covariance
+    the same PSD implies between sub-aperture tilts is dropped (pair
+    correlations of about -0.18 to +0.07 on the NAYRA J pupil). Depending on
+    the chip row, the true leak variance can be smaller or larger than the
+    independent-draw value; it is not a bound either way.
+    """
+
+    if subaperture_diameter_m is None:
+        return {}
+    d = float(subaperture_diameter_m)
+    d_stop = d * float(iris_fraction)
+    k_dm = 1.0 / (2.0 * actuator_pitch_m)
+    fractions = {
+        "temporal": tilt_filter_fraction(
+            d_stop, psd_exponent=-5.0 / 3.0, k_low_m_inv=0.0, k_high_m_inv=k_dm
+        ),
+        "fitting": tilt_filter_fraction(
+            d_stop, psd_exponent=-11.0 / 3.0, k_low_m_inv=k_dm, k_high_m_inv=200.0
+        ),
+        "wfs_noise": tilt_filter_fraction(
+            d_stop, psd_exponent=0.0, k_low_m_inv=0.0, k_high_m_inv=k_dm
+        ),
+    }
+    tilt_rad2 = (
+        fractions["temporal"] * residuals.temporal_rad2
+        + fractions["fitting"] * residuals.fitting_rad2
+        + fractions["wfs_noise"] * residuals.wfs_noise_rad2
+    )
+    coefficient = np.sqrt(np.asarray(tilt_rad2, dtype=np.float64))
+    wavelengths_m = np.asarray(wavelength_grid_um, dtype=np.float64) * _MICRON_TO_M
+    return {
+        "subaperture_tilt_diameter_m": d,
+        "subaperture_tilt_filter_fraction": fractions,
+        "subaperture_tilt_rms_lambda_over_d": _float_tuple(
+            tilt_lambda_over_d(coefficient) / float(iris_fraction)
+        ),
+        "subaperture_tilt_rms_edge_opd_nm": _float_tuple(
+            tilt_edge_opd_m(coefficient, wavelengths_m) * _M_TO_NM / float(iris_fraction)
+        ),
+    }
+
+
 def _piston_filter_fractions(
     piston_subaperture_diameter_m: float | None,
     actuator_pitch_m: float,
@@ -828,26 +1073,31 @@ def _piston_filter_fractions(
     if piston_subaperture_diameter_m is None:
         return 1.0, 0.03, 1.0
 
+    spectra = _residual_spatial_spectra(actuator_pitch_m)
+    frac = {
+        term: _piston_filter_fraction(
+            piston_subaperture_diameter_m,
+            psd_exponent=p,
+            k_low_m_inv=k_low,
+            k_high_m_inv=k_high,
+        )
+        for term, (p, k_low, k_high) in spectra.items()
+    }
+    return frac["temporal"], frac["fitting"], frac["wfs_noise"]
+
+
+def _residual_spatial_spectra(
+    actuator_pitch_m: float,
+) -> dict[str, tuple[float, float, float]]:
+    """``term -> (psd_exponent, k_low, k_high)`` in cycles per meter, the
+    spatial PSDs of ``_piston_filter_fractions`` (docstring there)."""
+
     dm_cutoff_m_inv = 1.0 / (2.0 * actuator_pitch_m)
-    frac_fitting = _piston_filter_fraction(
-        piston_subaperture_diameter_m,
-        psd_exponent=-11.0 / 3.0,
-        k_low_m_inv=dm_cutoff_m_inv,
-        k_high_m_inv=200.0,
-    )
-    frac_temporal = _piston_filter_fraction(
-        piston_subaperture_diameter_m,
-        psd_exponent=-5.0 / 3.0,
-        k_low_m_inv=0.0,
-        k_high_m_inv=dm_cutoff_m_inv,
-    )
-    frac_wfs_noise = _piston_filter_fraction(
-        piston_subaperture_diameter_m,
-        psd_exponent=0.0,
-        k_low_m_inv=0.0,
-        k_high_m_inv=dm_cutoff_m_inv,
-    )
-    return frac_temporal, frac_fitting, frac_wfs_noise
+    return {
+        "fitting": (-11.0 / 3.0, dm_cutoff_m_inv, 200.0),
+        "temporal": (-5.0 / 3.0, 0.0, dm_cutoff_m_inv),
+        "wfs_noise": (0.0, 0.0, dm_cutoff_m_inv),
+    }
 
 
 @lru_cache(maxsize=256)
@@ -992,6 +1242,7 @@ def _updated_opd_budget(
 
 def _wavefront_component(
     *,
+    state: SimulationState,
     params: PyramidWFS.Params,
     aperture_diameter_m: float,
     actuator_pitch_m: float,
@@ -1004,6 +1255,7 @@ def _wavefront_component(
     piston_subaperture_diameter_m: float | None,
     effective_r_mag: float | None = None,
     effective_r_mag_source: str = "params.guide_star_R_mag",
+    wfs_budget: _WFSPhotonBudget | None = None,
     airmass: float = 1.0,
     airmass_source: str = "params.airmass",
 ) -> dict[str, Any]:
@@ -1015,6 +1267,15 @@ def _wavefront_component(
     # 2001, coupling with residual phase variance; Marechal form).
     subaperture_rad2 = residuals.total_rad2 - piston.total_rad2
     return {
+        **_subaperture_tilt_payload(
+            residuals=residuals,
+            wavelength_grid_um=wavelength_grid_um,
+            actuator_pitch_m=actuator_pitch_m,
+            subaperture_diameter_m=_physical_subaperture_diameter_m(
+                params, aperture_diameter_m, state
+            ),
+            iris_fraction=float(params.iris_fraction),
+        ),
         "aperture_diameter_m": aperture_diameter_m,
         "actuator_pitch_m": actuator_pitch_m,
         "n_actuators": params.n_actuators,
@@ -1031,6 +1292,7 @@ def _wavefront_component(
         "airmass": float(airmass),
         "airmass_source": airmass_source,
         "loop_frequency_hz": params.loop_frequency_hz,
+        "servo_lag_variance_reduction": params.servo_lag_variance_reduction,
         "guide_star_R_mag": (
             float(effective_r_mag)
             if effective_r_mag is not None
@@ -1040,17 +1302,29 @@ def _wavefront_component(
         "guide_star_default_spectral_type": params.guide_star_default_spectral_type,
         "wfs_wavelength_um": params.wfs_wavelength_um,
         "wfs_bandwidth_um": params.wfs_bandwidth_um,
+        "wfs_segments_um": params.wfs_segments_um,
+        "wfs_sensing_wavelength_um": _wfs_sensing_wavelength_um(params, wfs_budget),
+        "wfs_photon_rate_per_m2_hz": (
+            None if wfs_budget is None else wfs_budget.rate_per_m2_hz
+        ),
+        "wfs_photon_budget_source": (
+            "params.wfs_wavelength_um x wfs_bandwidth_um, R-band zero point"
+            if wfs_budget is None
+            else wfs_budget.source
+        ),
         "wfs_photons_per_subap_per_frame": _wfs_photons_per_subap_per_frame(
             params=params,
             aperture_diameter_m=aperture_diameter_m,
             guide_star_R_mag=effective_r_mag,
             airmass=airmass,
+            wfs_budget=wfs_budget,
         ),
         "wfs_noise_phase_variance_at_wfs_rad2": _wfs_noise_phase_variance_at_wfs_rad2(
             params=params,
             aperture_diameter_m=aperture_diameter_m,
             guide_star_R_mag=effective_r_mag,
             airmass=airmass,
+            wfs_budget=wfs_budget,
         ),
         "residual_phase_variance_rad2": {
             "fitting": _float_scalar_or_tuple(residuals.fitting_rad2),
@@ -1079,6 +1353,14 @@ def _wavefront_component(
             "total": _float_scalar_or_tuple(piston.total_opd_m * _M_TO_NM),
         },
         "piston_subaperture_diameter_m": piston_subaperture_diameter_m,
+        "piston_temporal_model": _piston_temporal_model(
+            params=params,
+            actuator_pitch_m=actuator_pitch_m,
+            effective_wind_speed_m_s=effective_wind_speed_m_s,
+            wavelength_grid_um=wavelength_grid_um,
+            residuals=residuals,
+            piston_subaperture_diameter_m=piston_subaperture_diameter_m,
+        ),
         "n_subapertures_per_aperture": params.n_subapertures_per_aperture,
         "pupil_template": params.pupil_template,
         "strehl_ratio": _float_tuple(residuals.strehl_ratio),
@@ -1097,6 +1379,74 @@ def _wavefront_component(
             np.max(residuals.total_rad2) > 2.0
         ),
         "source_model": "kilo.atmosphere.ao_residual_variance+piston_components",
+    }
+
+
+def _piston_temporal_model(
+    *,
+    params: PyramidWFS.Params,
+    actuator_pitch_m: float,
+    effective_wind_speed_m_s: float,
+    wavelength_grid_um: tuple[float, ...],
+    residuals: _ResidualArrays,
+    piston_subaperture_diameter_m: float | None,
+) -> dict[str, Any] | None:
+    """Inputs for the temporal spectrum of one sub-aperture's residual piston.
+
+    Per term, the unfiltered residual OPD variance (at the grid's middle
+    wavelength; the terms are achromatic in OPD) and the spatial PSD of
+    ``_residual_spatial_spectra``. Fitting and servo lag are frozen
+    turbulence moving at the effective wind speed
+    (``physics.aperture_filters.frozen_flow_piston_psd``). WFS noise is not
+    a moving screen: it is white in time up to the loop's servo bandwidth,
+    ``loop_frequency_hz / 10`` (the servo frequency of the temporal term),
+    with the piston variance this stage publishes. None without a piston
+    sub-aperture.
+
+    Limitations: the servo-lag spatial PSD has no outer scale and is
+    isotropic (a finite L0 and the lag rejection's wind-direction factor make
+    the piston faster and smaller); the WFS rectangle carries the per-frame
+    variance with no closed-loop noise-transfer shape.
+    """
+
+    if piston_subaperture_diameter_m is None:
+        return None
+    mid = len(wavelength_grid_um) // 2
+    to_opd_m2 = (wavelength_grid_um[mid] * _MICRON_TO_M / (2.0 * math.pi)) ** 2
+    unfiltered = {
+        "fitting": residuals.fitting_rad2,
+        "temporal": residuals.temporal_rad2,
+        "wfs_noise": residuals.wfs_noise_rad2,
+    }
+    frac_temporal, frac_fitting, frac_wfs_noise = _piston_filter_fractions(
+        piston_subaperture_diameter_m, actuator_pitch_m
+    )
+    fraction = {
+        "fitting": frac_fitting,
+        "temporal": frac_temporal,
+        "wfs_noise": frac_wfs_noise,
+    }
+    return {
+        "subaperture_diameter_m": float(piston_subaperture_diameter_m),
+        "wind_speed_m_s": float(effective_wind_speed_m_s),
+        "wfs_noise_bandwidth_hz": float(
+            params.loop_frequency_hz / _SERVO_BANDWIDTH_DIVISOR
+        ),
+        "terms": {
+            term: {
+                "unfiltered_opd_variance_m2": float(unfiltered[term][mid] * to_opd_m2),
+                "piston_opd_variance_m2": float(
+                    unfiltered[term][mid] * to_opd_m2 * fraction[term]
+                ),
+                "psd_exponent": p,
+                "k_low_m_inv": k_low,
+                "k_high_m_inv": k_high,
+                "temporal_model": "white" if term == "wfs_noise" else "frozen_flow",
+            }
+            for term, (p, k_low, k_high) in _residual_spatial_spectra(
+                actuator_pitch_m
+            ).items()
+        },
     }
 
 

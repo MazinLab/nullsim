@@ -285,3 +285,38 @@ def test_ao_subaperture_strehl_drives_coupling_over_full_pupil_strehl() -> None:
     expected_eta = UNOBSTRUCTED_GEOMETRIC_COUPLING_LIMIT * np.asarray(subaperture_strehl)
     np.testing.assert_allclose(np.abs(out.field.amplitudes[0, :, 0]) ** 2, expected_eta)
     assert out.wavefront.strehl_ratio == pytest.approx(subaperture_strehl)
+
+
+def _iris_state(x: float) -> SimulationState:
+    state = _state(n_modes=2, strehl=(1.0, 1.0, 1.0))
+    return replace(state, geometry=state.geometry.add_component("ao_iris", {"iris_fraction": x}))
+
+
+def test_iris_with_chromatic_rolloff_follows_the_mode_ratio_bin_by_bin() -> None:
+    """Behind an iris the varying-rho mode sees |c(0; x, rho(lambda))|^2, not a
+    fixed-rho iris factor times the open-pupil rolloff."""
+
+    from nullsim.physics.ruilier_cassaing import (
+        OPTIMAL_PUPIL_RADIUS_TO_MODE_FIELD_RADIUS_RATIO as RHO,
+        pupil_mode_overlap,
+    )
+
+    x = 0.45
+    stage = IdealInjection(
+        params={"n_modes": 2, "chromatic_coupling_rolloff": True, "coupling_design_wavelength_um": 1.25},
+        context=_ctx(),
+    )
+    out = stage.apply(_iris_state(x))
+    rho = RHO * 1.25 / np.array([1.2, 1.25, 1.3])
+    expected = np.abs(pupil_mode_overlap(np.zeros((3, 2)), iris_fraction=x, pupil_to_mode_ratio=rho)) ** 2
+    np.testing.assert_allclose(np.abs(out.field.amplitudes[0, :, 0]) ** 2, expected, rtol=1e-12)
+    diffuse = out.throughput.components["injection_ideal"]["diffuse_transmission_fraction"]
+    np.testing.assert_allclose(
+        diffuse, (1 - np.exp(-2 * (rho * x) ** 2)) / (1 - np.exp(-2 * rho**2)), rtol=1e-12
+    )
+
+
+def test_iris_rejects_disabled_point_source_coupling() -> None:
+    stage = IdealInjection(params={"n_modes": 2, "apply_strehl_coupling": False}, context=_ctx())
+    with pytest.raises(ValueError, match="apply_strehl_coupling"):
+        stage.apply(_iris_state(0.5))

@@ -23,16 +23,24 @@ Model choices worth knowing before reading the payload:
 
 - The planet spectrum is reflected starlight: ``contrast x stellar_flux x
   chip throughput x planet-to-star coupling ratio x albedo x telluric shape``,
-  Doppler shifted as a whole by ``scene.planet_radial_velocity_kms``. It
-  therefore carries the stellar line forest as well as the planet's own albedo
+  Doppler shifted as a whole by ``star_telluric_rv_kms +
+  scene.planet_radial_velocity_kms`` against the tellurics. It therefore
+  carries the stellar line forest as well as the planet's own albedo
   features.
 - The leaked stellar spectrum is ``leak_fraction x stellar_flux x telluric
-  shape`` at zero radial velocity. Its *mean* never contributes signal (the
+  shape``, shifted by ``star_telluric_rv_kms``. Its *mean* never contributes signal (the
   bright port measures it); what it contributes is shot noise and, through the
   null-instability amplitude ``eps_systematic``, the systematic term. The
   template projection of the filtered leak (``systematic_ccf_leakage``) is the
   CCF-space replacement for the broadband leakage rate, and its ratio to the
   raw leak (``ccf_systematic_rejection``) is the HDC systematic gain.
+- ``ccf_snr`` is a whole-planet detection statistic: it counts every
+  structure in the detected planet spectrum, including the reflected stellar
+  lines and the telluric imprint. ``species_detection_snr`` (with
+  ``planet_template_without_species``) is the significance of one species'
+  lines alone; see `_species_budget`. It is the achieved significance of the
+  weighted cross correlation with weights ``H dP / v``, not the optimal
+  generalized-least-squares filter, so it is conservative.
 - Both are renormalized to the band totals actually *detected* behind the
   spectrograph. For an AWG that means the ``awg_total_*`` rates, which already
   carry the AWG throughput and free-spectral-range losses -- normalizing to
@@ -50,6 +58,29 @@ Model choices worth knowing before reading the payload:
   check: the atmosphere stage no-ops when ``atmospheric_transmission`` is
   None, and a config that never set it gets telluric line structure on an
   unattenuated continuum.
+- Native-content templates (``line_content: native``, the ``*_o2``
+  snapshots) take a different normalization: fixed intrinsic brightness
+  rather than a renormalized band total (`_RateDensities._build_native`). A
+  featureless source reproduces the upstream rate, and line structure in
+  the product then changes the detected rate as it physically would, so a
+  planet line Doppler shifted into a saturated telluric core loses its
+  photons and epochs are comparable. Their products are formed at native
+  resolution and the instrument profile is applied to the product, and the
+  telluric template is Beer-Lambert rescaled to the scene airmass
+  (``telluric_airmass_rescale``). Two approximations remain. The product is
+  broadened from the lowest content resolving power as though every factor
+  shared one Gaussian line-spread function; the inputs do not (SkyCalc
+  line-by-line, PSG at R = 5e5, PHOENIX at its own), so for a narrow line
+  the profile applied is 97% of the instrument width at R = 120000 and 88%
+  at 240000, and results above 120000 are template limited. And each
+  channel is one resolution element: the two detector pixels per element
+  are binned before matching, which loses about 1.6% in SNR against
+  matching at the pixel scale.
+- ``ccf_*_rate_hz_total`` are the sums of the per-channel rates, the rates
+  every SNR here is built from. ``upstream_window_*`` are the spectro
+  stage's window budget (full-band rates scaled by the window's fractional
+  width), the normalization input; on native templates the two differ by
+  the spectral structure across the band.
 - The radial-velocity scan therefore correlates trial templates against the
   *leak-subtracted* dark-port residual, with the leak's shot noise retained in
   the per-channel variance. Without that subtraction the statistic would peak
@@ -97,6 +128,7 @@ from nullsim.physics.spectra import (
     packaged_spectrum_path,
     provenance_number,
     resample_flux_conserving,
+    rescale_transmission_airmass,
 )
 from nullsim.physics.systematic_bandwidth import (
     integration_time_for_snr_with_drift,
@@ -174,6 +206,33 @@ class HdcCcfStage(BaseStage):
         snr_vs_r_points: int = PydanticField(default=12, ge=0)
         rv_scan_halfwidth_kms: float = PydanticField(default=150.0, gt=0.0)
         rv_scan_points: int = PydanticField(default=61, ge=0)
+        # Radial velocity of the star relative to the telluric (observatory)
+        # frame: systemic velocity plus the barycentric correction at the
+        # epoch. It moves the stellar lines, in the leak and in the reflected
+        # light, against the tellurics. scene.planet.radial_velocity_kms is
+        # the planet relative to the star and adds to it for the planet.
+        star_telluric_rv_kms: float = 0.0
+        # The same planet with one species removed and nothing else changed
+        # (packaged "earth_o2_no_o2": the frozen PSG request with the O2
+        # abundance set to 0). When set, the stage publishes
+        # species_detection_snr, the significance of that species' lines
+        # alone. None skips it. It is the achieved significance of one stated
+        # cross correlation, weights H dP / v (the continuum-filtered spectral
+        # difference over the per-channel variance), not the optimal
+        # generalized-least-squares filter, so it is conservative.
+        # Reflected stellar and telluric lines modulate even a featureless
+        # albedo difference and leak into it slightly.
+        planet_template_without_species: str | None = None
+        # Sky radiance whose spectral shape distributes the upstream sky over
+        # the detector band ("armazones_radiance", "maunakea_radiance", or a
+        # CSV path). None keeps the flat allocation by width.
+        sky_template: str | None = None
+        # Beer-Lambert rescale of the telluric template from the airmass in
+        # its header (skycalc_airmass) to the scene's (scene.altitude_deg).
+        # Exact only for line-resolved curves, so None means on for native
+        # templates whose header states the airmass and off otherwise; the
+        # R = 30000 path never rescales by default.
+        telluric_airmass_rescale: bool | None = None
 
     def apply(self, state: SimulationState) -> SimulationState:
         params = self.params_model
@@ -268,7 +327,11 @@ class HdcCcfStage(BaseStage):
             band.lambda_min_um, band.lambda_max_um, r_grid
         )
 
-        max_shift_kms = abs(planet_rv_kms) + float(params.rv_scan_halfwidth_kms)
+        max_shift_kms = (
+            abs(planet_rv_kms)
+            + float(params.rv_scan_halfwidth_kms)
+            + abs(float(params.star_telluric_rv_kms))
+        )
         templates = _Templates.load(
             params=params,
             state=state,
@@ -277,6 +340,52 @@ class HdcCcfStage(BaseStage):
             lambda_max_um=float(grid_um[-1]),
             max_shift_kms=max_shift_kms,
         )
+        # Native-content templates (``line_content: native``) are multiplied
+        # at their own resolution and the instrument profile is applied to
+        # the product: a saturated telluric line hides a coincident planet
+        # line completely only if the product is formed before blurring. The
+        # analysis grid then has to sample that content, and the densities
+        # are normalized over the whole detector band so that a spectrograph
+        # window narrower than the band receives its true share of the light
+        # (stellar shape and telluric absorption included) rather than a
+        # flat share. Light outside the window is not dispersed and does not
+        # enter the statistic.
+        normalization_band = band
+        normalization_scale = 1.0
+        if templates.native:
+            r_grid = max(r_grid, templates.min_grid_resolving_power)
+            normalization_band = _CoarseBand.from_spectro(spectro)
+            normalization_scale = 1.0 / _dispersed_fraction(spectro)
+            grid_um = constant_r_grid(
+                normalization_band.lambda_min_um,
+                normalization_band.lambda_max_um,
+                r_grid,
+            )
+            templates = _Templates.load(
+                params=params,
+                state=state,
+                config_dir=_config_dir_from_context(self.context),
+                lambda_min_um=normalization_band.lambda_min_um,
+                lambda_max_um=float(grid_um[-1]),
+                max_shift_kms=max_shift_kms,
+            )
+        scene_airmass = _scene_airmass(state)
+        template_airmass = templates.telluric_airmass()
+        airmass_rescale = (
+            templates.native and template_airmass is not None
+            if params.telluric_airmass_rescale is None
+            else bool(params.telluric_airmass_rescale)
+        )
+        if airmass_rescale and templates.telluric is not None:
+            templates = templates.with_telluric_airmass(scene_airmass)
+        if templates.planet_reference is not None and not templates.native:
+            raise ValueError(
+                "characterization.hdc_ccf: planet_template_without_species needs "
+                "native-content templates (line_content: native). The R = 30000 "
+                "path renormalizes each planet spectrum to the band rate, so a "
+                "with/without pair there would not share one intrinsic "
+                "normalization."
+            )
         content_resolving_power = templates.content_resolving_power(r_grid)
         if content_resolving_power < resolving_power:
             raise ValueError(
@@ -287,17 +396,31 @@ class HdcCcfStage(BaseStage):
             )
         # Only now is the cap known: the scan cannot ask for a resolving power
         # the templates and the analysis grid do not jointly carry.
-        r_scan = _r_scan_values(params.snr_vs_r_points, content_resolving_power)
+        r_scan = _r_scan_values(
+            params.snr_vs_r_points,
+            content_resolving_power,
+            r_ceiling=max(_R_SCAN_MAX, resolving_power),
+        )
 
         densities = _RateDensities.build(
-            band=band,
+            band=normalization_band,
             grid_um=grid_um,
             templates=templates,
             r_grid=r_grid,
             planet_contrast=_planet_contrast(state),
-            planet_signal_rate_hz=detection_budget.planet_rate_hz,
-            leakage_rate_hz=detection_budget.leak_rate_hz,
+            planet_signal_rate_hz=detection_budget.planet_rate_hz * normalization_scale,
+            leakage_rate_hz=detection_budget.leak_rate_hz * normalization_scale,
             planet_rv_kms=planet_rv_kms,
+            star_rv_kms=float(params.star_telluric_rv_kms),
+        )
+        sky_density, sky_source = _sky_density(
+            params.sky_template,
+            config_dir=_config_dir_from_context(self.context),
+            grid_um=grid_um,
+            full_band=_CoarseBand.from_spectro(spectro),
+            full_band_sky_rate_hz=(
+                detection_budget.sky_rate_hz / _dispersed_fraction(spectro)
+            ),
         )
 
         channel_builder = _ChannelBuilder(
@@ -306,6 +429,7 @@ class HdcCcfStage(BaseStage):
             densities=densities,
             content_resolving_power=content_resolving_power,
             budget=detection_budget,
+            sky_density=sky_density,
         )
         channels = channel_builder.channels(resolving_power, planet_rv_kms)
         telluric_per_channel = channel_builder.telluric_per_channel(resolving_power)
@@ -324,12 +448,20 @@ class HdcCcfStage(BaseStage):
             "leakage_drift_correlation_time_s": drift_tau_s,
         }
         budget = matched_filter_ccf(channels, **mf_kwargs)
+        species = _species_budget(
+            channel_builder,
+            channels,
+            resolving_power=resolving_power,
+            planet_rv_kms=planet_rv_kms,
+            mf_kwargs=mf_kwargs,
+        )
 
         snr_vs_r, snr_vs_r_photon_limited = _snr_vs_r(
             r_scan,
             channel_builder=channel_builder,
             planet_rv_kms=planet_rv_kms,
             mf_kwargs=mf_kwargs,
+            headline_resolving_power=resolving_power,
         )
         rv_scan, rv_localization, rv_leak_contamination_value = _ccf_vs_rv(
             params=params,
@@ -353,8 +485,21 @@ class HdcCcfStage(BaseStage):
             self.context.instance_id,
         )
         payload = {
+            # Whole-planet detection statistic: every structure in the
+            # detected planet spectrum counts as signal -- its own molecular
+            # lines, the reflected stellar lines, and the telluric imprint.
             "ccf_snr": float(budget.ccf_snr),
             "ccf_snr_photon_limited": float(budget.ccf_snr_photon_limited),
+            # Significance of one species' lines alone; NaN without
+            # planet_template_without_species. See _species_budget.
+            "species_detection_snr": species.snr,
+            "species_detection_snr_photon_limited": species.snr_photon_limited,
+            "species_signal_counts": species.signal_counts,
+            "species_photon_var_counts": species.photon_var_counts,
+            "species_systematic_var_counts": species.systematic_var_counts,
+            "species_leakage_drift_var_counts": species.drift_var_counts,
+            "species_planet_rate_deficit_hz": species.rate_deficit_hz,
+            "species_template_weights_per_channel": species.weights,
             "ccf_signal_counts": float(budget.signal_counts),
             "ccf_photon_var_counts": float(budget.photon_var_counts),
             "ccf_systematic_var_counts": float(budget.systematic_var_counts),
@@ -480,6 +625,15 @@ class HdcCcfStage(BaseStage):
             ),
             "telluric_mask_threshold": float(params.telluric_mask_threshold),
             "planet_radial_velocity_kms": float(planet_rv_kms),
+            "star_telluric_rv_kms": float(params.star_telluric_rv_kms),
+            "scene_airmass": float(scene_airmass),
+            "telluric_template_airmass": (
+                float("nan") if template_airmass is None else template_airmass
+            ),
+            "telluric_airmass_rescaled": bool(
+                airmass_rescale and templates.telluric is not None
+            ),
+            "sky_density_source": sky_source,
             "leak_normalization": float(densities.leak_normalization),
             "planet_normalization": float(densities.planet_normalization),
             "eps_systematic_used": eps_systematic,
@@ -493,6 +647,21 @@ class HdcCcfStage(BaseStage):
             "leakage_drift_correlation_time_s": drift_tau_s,
             "with_fringe_tracking": bool(ccf_with_fringe_tracking),
             "systematic_branch_source": systematic_branch_source,
+            # What the channels carry and what every SNR above is built from:
+            # the sums of the published per-channel rates.
+            "ccf_planet_rate_hz_total": float(np.sum(channels.planet_rate_hz)),
+            "ccf_leak_rate_hz_total": float(np.sum(channels.leak_rate_hz)),
+            "ccf_sky_rate_hz_total": float(np.sum(channels.sky_rate_hz)),
+            # The upstream AWG window budget: characterization.spectro's
+            # full-band rates scaled by the window's fractional width, with no
+            # spectral shape. It is the normalization input, not what the
+            # channels receive; on native templates the two differ by the
+            # star, albedo, telluric, and sky structure across the band.
+            "upstream_window_planet_rate_hz": float(detection_budget.planet_rate_hz),
+            "upstream_window_leak_rate_hz": float(detection_budget.leak_rate_hz),
+            "upstream_window_sky_rate_hz": float(detection_budget.sky_rate_hz),
+            # Deprecated aliases of the three upstream_window_* keys, kept for
+            # existing consumers.
             "detected_planet_rate_hz": float(detection_budget.planet_rate_hz),
             "detected_leak_rate_hz": float(detection_budget.leak_rate_hz),
             "sky_rate_hz_total": float(detection_budget.sky_rate_hz),
@@ -513,6 +682,11 @@ class HdcCcfStage(BaseStage):
                 templates.telluric.provenance
                 if templates.telluric is not None
                 else "none (no telluric absorption applied)"
+            ),
+            "planet_template_without_species_provenance": (
+                templates.planet_reference.provenance
+                if templates.planet_reference is not None
+                else None
             ),
             "planet_template_sha256": _template_sha256(templates.planet.path),
             "star_template_sha256": _template_sha256(templates.star.path),
@@ -546,7 +720,9 @@ class HdcCcfStage(BaseStage):
                 "matched-filter CCF SNR rebuilt at each resolving power: new "
                 "constant-R channel grid, re-convolved and re-channelized "
                 "planet/leak/sky densities, dark held fixed per channel so its "
-                "band total grows with the channel count. Capped at the resolving power the "
+                "band total grows with the channel count, and the continuum "
+                "filter held at the headline's physical width (its channel "
+                "count scales with R). Capped at the resolving power the "
                 "templates and the analysis grid jointly carry. "
                 "snr_vs_resolving_power_photon_limited is the same scan with "
                 "the null-instability variance off, taken from the same budget "
@@ -670,6 +846,10 @@ class HdcCcfStage(BaseStage):
             entries.append(
                 ("telluric_template", _resolve_template_path(telluric, config_dir))
             )
+        for role in ("planet_template_without_species", "sky_template"):
+            name = _normalized_optional_template(getattr(params, role))
+            if name is not None:
+                entries.append((role, _resolve_template_path(name, config_dir)))
 
         dependencies: list[ExternalDependency] = []
         for role, path in entries:
@@ -693,11 +873,16 @@ _CCF_MODEL = (
     "characterization.spectro. Planet spectrum = contrast x stellar flux x "
     "chip planet throughput x planet-to-star coupling ratio "
     "(spectro_planet_to_star_ratio_per_wavelength) x albedo x telluric shape, "
-    "Doppler shifted as a whole by scene.planet_radial_velocity_kms; leaked "
+    "Doppler shifted as a whole by star_telluric_rv_kms + "
+    "scene.planet_radial_velocity_kms against the tellurics; leaked "
     "starlight = leak fraction (static leak + realized floor) x stellar flux "
-    "x telluric shape at zero radial velocity. Both are renormalized so their "
+    "x telluric shape, shifted by star_telluric_rv_kms. On the R = 30000 "
+    "templates both are renormalized so their "
     "band integrals equal the DETECTED band totals behind the spectrograph "
-    "(see detection_budget_source), then continuum filtered by a linear "
+    "(see detection_budget_source); on native-content templates they are "
+    "normalized at fixed intrinsic brightness instead, so a featureless "
+    "source reproduces those totals and telluric absorption of shifted lines "
+    "removes real photons. Then continuum filtered by a linear "
     "boxcar high-pass (identity minus a normalized boxcar smoother, applied "
     "blockwise on each contiguous run of admitted channels so it never bridges "
     "a telluric gap) before the template-weighted sum. Telluric absorption "
@@ -721,7 +906,14 @@ _CCF_MODEL = (
     "null-instability amplitude eps_systematic multiplies that surviving "
     "projection rather than the whole band leak. Do not read it as a ratio to "
     "the raw dark-port leak rate: that earlier definition scaled with the "
-    "weight normalization and could go negative."
+    "weight normalization and could go negative. "
+    "ccf_snr is a whole-planet detection statistic (reflected stellar lines "
+    "and telluric imprint included); species_detection_snr is the matched "
+    "filter for the planet with one species against the same planet without "
+    "it, at one intrinsic normalization, through the same filter, mask, and "
+    "variances: the achieved significance of the cross correlation weighted "
+    "H dP / v, not the optimal generalized-least-squares filter, so it is "
+    "conservative."
 )
 
 
@@ -752,6 +944,19 @@ _REJECTED_NAN_KEYS: tuple[str, ...] = (
     "leak_normalization",
     "planet_normalization",
     "channel_band_coverage_fraction",
+    "species_detection_snr",
+    "species_detection_snr_photon_limited",
+    "species_signal_counts",
+    "species_photon_var_counts",
+    "species_systematic_var_counts",
+    "species_leakage_drift_var_counts",
+    "species_planet_rate_deficit_hz",
+    "ccf_planet_rate_hz_total",
+    "ccf_leak_rate_hz_total",
+    "ccf_sky_rate_hz_total",
+    "upstream_window_planet_rate_hz",
+    "upstream_window_leak_rate_hz",
+    "upstream_window_sky_rate_hz",
 )
 
 # Every array key an accepted payload publishes, with the dtype it publishes it
@@ -766,6 +971,7 @@ _REJECTED_EMPTY_ARRAY_KEYS: dict[str, np.dtype[Any]] = {
     "ccf_sky_rate_hz_per_channel": np.dtype(np.float64),
     "ccf_variance_rate_hz_per_channel": np.dtype(np.float64),
     "template_weights_per_channel": np.dtype(np.float64),
+    "species_template_weights_per_channel": np.dtype(np.float64),
     "ccf_admitted_mask_per_channel": np.dtype(bool),
     "noise_weights_per_channel": np.dtype(np.float64),
     "ccf_island_channel_counts": np.dtype(np.int64),
@@ -976,6 +1182,12 @@ class _Template:
         self.grid_resolving_power = grid_resolving_power
         self.path = path
 
+    @property
+    def native(self) -> bool:
+        """The snapshot carries native line content (``line_content: native``)."""
+
+        return "line_content: native" in self.spectrum.provenance
+
     def as_energy_flux_shape(self) -> _Template:
         """Divide out the photon-flux lambda factor: F_lambda * lambda -> F_lambda.
 
@@ -1013,9 +1225,13 @@ class _Template:
 
 
 class _Templates:
-    """The loaded planet / star / telluric templates, cropped to the band."""
+    """The loaded planet / star / telluric templates, cropped to the band.
 
-    __slots__ = ("planet", "star", "telluric", "resolving_powers")
+    ``planet_reference`` is the optional same planet without one species
+    (``planet_template_without_species``), normalized with the planet.
+    """
+
+    __slots__ = ("planet", "star", "telluric", "planet_reference", "resolving_powers")
 
     def __init__(
         self,
@@ -1023,10 +1239,12 @@ class _Templates:
         planet: _Template,
         star: _Template,
         telluric: _Template | None,
+        planet_reference: _Template | None = None,
     ) -> None:
         self.planet = planet
         self.star = star
         self.telluric = telluric
+        self.planet_reference = planet_reference
         self.resolving_powers = {
             "planet": planet.content_resolving_power,
             "star": star.content_resolving_power,
@@ -1036,6 +1254,10 @@ class _Templates:
                 else math.inf
             ),
         }
+        if planet_reference is not None:
+            self.resolving_powers["planet_reference"] = (
+                planet_reference.content_resolving_power
+            )
 
     @classmethod
     def load(
@@ -1062,6 +1284,15 @@ class _Templates:
         planet = _load_cropped(
             params.planet_template, "albedo", config_dir, lo, hi, "planet"
         )
+        # performance.hdc shares this loader with its own Params model.
+        reference_name = _normalized_optional_template(
+            getattr(params, "planet_template_without_species", None)
+        )
+        planet_reference = (
+            _load_cropped(reference_name, "albedo", config_dir, lo, hi, "planet_reference")
+            if reference_name is not None
+            else None
+        )
         # The packaged PHOENIX snapshots store a PHOTON-flux shape, F_lambda *
         # lambda (scripts/generate_hdc_spectra.py drops h c). The coarse
         # detected rates this shape multiplies are ALREADY photon rates, and
@@ -1084,12 +1315,76 @@ class _Templates:
             if telluric_name is not None
             else None
         )
-        return cls(planet=planet, star=star, telluric=telluric)
+        return cls(
+            planet=planet,
+            star=star,
+            telluric=telluric,
+            planet_reference=planet_reference,
+        )
+
+    def _all(self) -> tuple[_Template, ...]:
+        return tuple(
+            t
+            for t in (self.planet, self.star, self.telluric, self.planet_reference)
+            if t is not None
+        )
+
+    def telluric_airmass(self) -> float | None:
+        """Airmass the telluric template was computed at (``skycalc_airmass``)."""
+
+        if self.telluric is None:
+            return None
+        return provenance_number(self.telluric.provenance, "skycalc_airmass")
+
+    def with_telluric_airmass(self, airmass: float) -> _Templates:
+        """Beer-Lambert rescale of the telluric template to ``airmass``."""
+
+        telluric = self.telluric
+        source = self.telluric_airmass()
+        if telluric is None or source is None:
+            raise ValueError(
+                "characterization.hdc_ccf: telluric_airmass_rescale needs a "
+                "telluric template whose header states skycalc_airmass; "
+                f"{getattr(telluric, 'path', None)} does not. Set "
+                "telluric_airmass_rescale = false to use it as is."
+            )
+        spectrum = telluric.spectrum
+        rescaled = _Template(
+            spectrum=TemplateSpectrum(
+                wavelength_um=spectrum.wavelength_um,
+                values=rescale_transmission_airmass(spectrum.values, source, airmass),
+                kind=spectrum.kind,
+                provenance=(
+                    f"{spectrum.provenance}; rescaled by characterization.hdc_ccf "
+                    f"from airmass {source:g} to the scene's {airmass:.4g} "
+                    "(T ** (X_scene / X_template))"
+                ),
+            ),
+            spectral_resolving_power=telluric.spectral_resolving_power,
+            grid_resolving_power=telluric.grid_resolving_power,
+            path=telluric.path,
+        )
+        return _Templates(
+            planet=self.planet,
+            star=self.star,
+            telluric=rescaled,
+            planet_reference=self.planet_reference,
+        )
 
     def content_resolving_power(self, r_grid: float) -> float:
         """Resolving power the analysis grid actually carries after sampling."""
 
         return min(min(self.resolving_powers.values()), float(r_grid))
+
+    @property
+    def native(self) -> bool:
+        """Every template present carries native line content."""
+
+        return all(t.native for t in self._all())
+
+    @property
+    def min_grid_resolving_power(self) -> float:
+        return min(t.grid_resolving_power for t in self._all())
 
 
 class _RateDensities:
@@ -1104,6 +1399,7 @@ class _RateDensities:
         "leak_normalization",
         "planet_normalization",
         "_planet_density_at_rv",
+        "_reference_density_at_rv",
     )
 
     def __init__(
@@ -1117,6 +1413,7 @@ class _RateDensities:
         leak_normalization: float,
         planet_normalization: float,
         planet_density_at_rv: Any,
+        reference_density_at_rv: Any = None,
     ) -> None:
         self.grid_um = grid_um
         # Absolute transmission in [0, 1]: what the telluric mask thresholds on.
@@ -1130,10 +1427,23 @@ class _RateDensities:
         self.leak_normalization = leak_normalization
         self.planet_normalization = planet_normalization
         self._planet_density_at_rv = planet_density_at_rv
+        self._reference_density_at_rv = reference_density_at_rv
 
-    def planet_density(self, rv_kms: float) -> NDArray[np.float64]:
-        """Planet rate density (Hz/um) with the whole spectrum shifted by rv."""
+    @property
+    def has_reference(self) -> bool:
+        return self._reference_density_at_rv is not None
 
+    def planet_density(
+        self, rv_kms: float, *, reference: bool = False
+    ) -> NDArray[np.float64]:
+        """Planet rate density (Hz/um) with the whole spectrum shifted by rv.
+
+        ``reference`` selects the planet without the species under test, at
+        the same intrinsic normalization.
+        """
+
+        if reference:
+            return self._reference_density_at_rv(rv_kms)
         return self._planet_density_at_rv(rv_kms)
 
     @classmethod
@@ -1148,6 +1458,7 @@ class _RateDensities:
         planet_signal_rate_hz: float,
         leakage_rate_hz: float,
         planet_rv_kms: float,
+        star_rv_kms: float = 0.0,
     ) -> _RateDensities:
         # Coarse detector budgets, interpolated and then windowed to the band:
         # outside the detector band there is no flux, and a hard window keeps
@@ -1182,7 +1493,23 @@ class _RateDensities:
         # multiplying would leave the sharper ones' lines unbroadened whenever
         # the instrument R reaches the coarsest template (review row 51).
         r_content = templates.content_resolving_power(r_grid)
-        star_shape = _shape_on_grid(templates.star, grid_um, r_content, 0.0)
+        # Native templates are laid on the grid at their own resolution; the
+        # products below are formed there, and _ChannelBuilder applies the
+        # instrument profile from r_content to the product.
+        r_shape = math.inf if templates.native else r_content
+        if templates.native:
+            return cls._build_native(
+                grid_um=grid_um,
+                templates=templates,
+                coarse_density=coarse_density,
+                throughput=throughput,
+                leak_fraction=leak_fraction,
+                planet_contrast=planet_contrast,
+                planet_signal_rate_hz=planet_signal_rate_hz,
+                leakage_rate_hz=leakage_rate_hz,
+                star_rv_kms=star_rv_kms,
+            )
+        star_shape = _shape_on_grid(templates.star, grid_um, r_shape, star_rv_kms)
         star_norm = _weighted_mean(star_shape, coarse_density, grid_um)
         star_shape = star_shape / star_norm
         stellar_density = coarse_density * star_shape
@@ -1207,7 +1534,7 @@ class _RateDensities:
         # The mask, by contrast, thresholds on ABSOLUTE transmission, so it
         # keeps the raw curve.
         telluric_transmission = (
-            np.clip(_shape_on_grid(templates.telluric, grid_um, r_content, 0.0), 0.0, 1.0)
+            np.clip(_shape_on_grid(templates.telluric, grid_um, r_shape, 0.0), 0.0, 1.0)
             if templates.telluric is not None
             else np.ones_like(grid_um)
         )
@@ -1224,7 +1551,7 @@ class _RateDensities:
         )
         leak_density = leak_density_raw * leak_normalization
 
-        albedo_rest = _shape_on_grid(templates.planet, grid_um, r_content, 0.0)
+        albedo_rest = _shape_on_grid(templates.planet, grid_um, r_shape, 0.0)
         # Weight the albedo by everything it actually multiplies, telluric shape
         # included. For an Earth analogue seen through Earth's atmosphere the
         # albedo dips and the telluric dips are the same molecules, so leaving
@@ -1236,11 +1563,14 @@ class _RateDensities:
         )
 
         def planet_density_raw(rv_kms: float) -> NDArray[np.float64]:
-            albedo = _shape_on_grid(templates.planet, grid_um, r_content, rv_kms)
+            # rv_kms is the planet relative to the star; the star itself sits
+            # at star_rv_kms in the telluric frame.
+            total_rv = star_rv_kms + rv_kms
+            albedo = _shape_on_grid(templates.planet, grid_um, r_shape, total_rv)
             star_rv = (
                 star_shape
                 if rv_kms == 0.0
-                else _shape_on_grid(templates.star, grid_um, r_content, rv_kms)
+                else _shape_on_grid(templates.star, grid_um, r_shape, total_rv)
                 / star_norm
             )
             return (
@@ -1271,6 +1601,115 @@ class _RateDensities:
             planet_density_at_rv=planet_density,
         )
 
+    @classmethod
+    def _build_native(
+        cls,
+        *,
+        grid_um: NDArray[np.float64],
+        templates: _Templates,
+        coarse_density: NDArray[np.float64],
+        throughput: NDArray[np.float64],
+        leak_fraction: NDArray[np.float64],
+        planet_contrast: float,
+        planet_signal_rate_hz: float,
+        leakage_rate_hz: float,
+        star_rv_kms: float,
+    ) -> _RateDensities:
+        """Densities at fixed intrinsic brightness, for native-content templates.
+
+        Each component is ``K F(lambda) s(lambda) T(lambda)``: ``F`` its
+        featureless upstream density (coarse stellar rate times the chip's
+        leak fraction or planet throughput and contrast), ``s`` its intrinsic
+        spectral shape, ``T`` the absolute telluric transmission. ``K`` is
+        fixed by one condition: a featureless source (``s = 1``) reproduces
+        the upstream rate, ``K = rate / int F T dlambda``. The upstream rates
+        carry the atmosphere stage's band-mean transmission, and ``K``
+        replaces that scalar with ``T(lambda)`` instead of applying both.
+        Structure in ``s T`` then changes the detected rate as it physically
+        would: a planet line Doppler shifted into a saturated telluric core
+        loses its photons, so ``K`` does not depend on any velocity and
+        epochs share one intrinsic brightness.
+
+        Intrinsic shapes are normalized in the rest frame and never against
+        the telluric: the star to unit band mean (its photometric magnitude
+        fixes the band integral), the albedo to unit mean over the reflected
+        stellar light (the scene contrast is the band-integrated intrinsic
+        contrast). The planet without the species under test shares the
+        planet's albedo normalization, so the pair differs only by that
+        species' lines.
+        """
+
+        telluric_transmission = (
+            np.clip(_shape_on_grid(templates.telluric, grid_um, math.inf, 0.0), 0.0, 1.0)
+            if templates.telluric is not None
+            else np.ones_like(grid_um)
+        )
+        star_rest = _shape_on_grid(templates.star, grid_um, math.inf, 0.0)
+        star_norm = _weighted_mean(star_rest, coarse_density, grid_um)
+        star_rest = star_rest / star_norm
+
+        def star_at(rv_kms: float) -> NDArray[np.float64]:
+            if rv_kms == 0.0:
+                return star_rest
+            return _shape_on_grid(templates.star, grid_um, math.inf, rv_kms) / star_norm
+
+        leak_featureless = coarse_density * leak_fraction
+        leak_normalization = _normalization(
+            leakage_rate_hz, leak_featureless * telluric_transmission, grid_um
+        )
+        leak_density = (
+            leak_normalization
+            * leak_featureless
+            * star_at(star_rv_kms)
+            * telluric_transmission
+        )
+
+        planet_featureless = planet_contrast * coarse_density * throughput
+        planet_normalization = _normalization(
+            planet_signal_rate_hz, planet_featureless * telluric_transmission, grid_um
+        )
+        albedo_norm = _weighted_mean(
+            _shape_on_grid(templates.planet, grid_um, math.inf, 0.0),
+            planet_featureless * star_rest,
+            grid_um,
+        )
+
+        def density_for(template: _Template) -> Any:
+            def density(rv_kms: float) -> NDArray[np.float64]:
+                total_rv = star_rv_kms + rv_kms
+                albedo = _shape_on_grid(template, grid_um, math.inf, total_rv)
+                return (
+                    planet_normalization
+                    * planet_featureless
+                    * star_at(total_rv)
+                    * albedo
+                    / albedo_norm
+                    * telluric_transmission
+                )
+
+            return density
+
+        # Published for reference only on this path: the curve normalized by
+        # its featureless-weighted band mean.
+        telluric_shape = telluric_transmission / _weighted_mean(
+            telluric_transmission, coarse_density, grid_um
+        )
+        return cls(
+            grid_um=grid_um,
+            telluric_transmission=telluric_transmission,
+            telluric_shape=telluric_shape,
+            has_telluric=templates.telluric is not None,
+            leak_density=leak_density,
+            leak_normalization=leak_normalization,
+            planet_normalization=planet_normalization,
+            planet_density_at_rv=density_for(templates.planet),
+            reference_density_at_rv=(
+                density_for(templates.planet_reference)
+                if templates.planet_reference is not None
+                else None
+            ),
+        )
+
 
 class _ChannelBuilder:
     """Turns the analysis-grid densities into `ChannelSpectra` at any R."""
@@ -1292,6 +1731,7 @@ class _ChannelBuilder:
         densities: _RateDensities,
         content_resolving_power: float,
         budget: _DetectionBudget,
+        sky_density: NDArray[np.float64] | None = None,
     ) -> None:
         self.band = band
         self.grid_um = grid_um
@@ -1306,10 +1746,14 @@ class _ChannelBuilder:
         # share the other components do. An allocation rule cannot match that:
         # at coarse R the LSF pulls flux from just outside the retained span
         # back into it, so the retained fraction is not the geometric
-        # bandwidth ratio.
+        # bandwidth ratio. A caller with a sky radiance spectrum passes its
+        # density instead (see `_sky_density`).
+        if sky_density is not None:
+            self.sky_density = sky_density
+            return
         band_width_um = band.lambda_max_um - band.lambda_min_um
         self.sky_density = np.where(
-            grid_um <= band.lambda_max_um,
+            (grid_um >= band.lambda_min_um) & (grid_um <= band.lambda_max_um),
             budget.sky_rate_hz / band_width_um,
             0.0,
         )
@@ -1437,6 +1881,17 @@ class _ChannelBuilder:
             ),
         )
 
+    def reference_planet_rates(
+        self, resolving_power: float, rv_kms: float
+    ) -> NDArray[np.float64]:
+        """Channel rates of the planet without the species under test."""
+
+        return self._channelize(
+            self.densities.planet_density(rv_kms, reference=True),
+            self.edges(resolving_power),
+            resolving_power,
+        )
+
     def channelize_density(
         self,
         density: NDArray[np.float64],
@@ -1486,8 +1941,14 @@ def _snr_vs_r(
     channel_builder: _ChannelBuilder,
     planet_rv_kms: float,
     mf_kwargs: dict[str, Any],
+    headline_resolving_power: float,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """CCF SNR across the resolving-power scan, remasking tellurics at each R.
+
+    The continuum filter keeps the headline's physical width: its channel
+    count scales as ``R / R_headline``, so the scan changes the instrument and
+    not the filter. A width fixed in channels would span 0.77 nm at 120000 and
+    3.06 nm at 30000.
 
     Returns ``(ccf_snr, ccf_snr_photon_limited)`` on the same axis. The photon
     limit is R dependent for the same reason the realized SNR is -- both are
@@ -1515,10 +1976,15 @@ def _snr_vs_r(
 
     values = np.full(r_values.size, np.nan, dtype=np.float64)
     photon_limited = np.full(r_values.size, np.nan, dtype=np.float64)
+    width = int(mf_kwargs["continuum_filter_width_channels"])
     for index, resolving_power in enumerate(r_values):
         if not channel_builder.supports(float(resolving_power)):
             continue
         kwargs = dict(mf_kwargs)
+        if width > 0:
+            kwargs["continuum_filter_width_channels"] = max(
+                1, round(width * float(resolving_power) / headline_resolving_power)
+            )
         kwargs["telluric_transmission_per_channel"] = (
             channel_builder.telluric_per_channel(float(resolving_power))
         )
@@ -1529,6 +1995,138 @@ def _snr_vs_r(
         values[index] = budget.ccf_snr
         photon_limited[index] = budget.ccf_snr_photon_limited
     return values, photon_limited
+
+
+class _SpeciesBudget:
+    """The species detection statistic, or NaN fields when not requested."""
+
+    __slots__ = (
+        "snr",
+        "snr_photon_limited",
+        "signal_counts",
+        "photon_var_counts",
+        "systematic_var_counts",
+        "drift_var_counts",
+        "rate_deficit_hz",
+        "weights",
+    )
+
+    def __init__(self, budget: Any = None, rate_deficit_hz: float = math.nan) -> None:
+        nan = float("nan")
+        self.snr = nan if budget is None else float(budget.ccf_snr)
+        self.snr_photon_limited = (
+            nan if budget is None else float(budget.ccf_snr_photon_limited)
+        )
+        self.signal_counts = nan if budget is None else float(budget.signal_counts)
+        self.photon_var_counts = (
+            nan if budget is None else float(budget.photon_var_counts)
+        )
+        self.systematic_var_counts = (
+            nan if budget is None else float(budget.systematic_var_counts)
+        )
+        self.drift_var_counts = nan if budget is None else float(budget.drift_var_counts)
+        self.rate_deficit_hz = float(rate_deficit_hz)
+        self.weights = (
+            np.empty(0, dtype=np.float64)
+            if budget is None
+            else budget.template_weights.astype(np.float64, copy=True)
+        )
+
+
+def _species_budget(
+    channel_builder: _ChannelBuilder,
+    channels: ChannelSpectra,
+    *,
+    resolving_power: float,
+    planet_rv_kms: float,
+    mf_kwargs: dict[str, Any],
+) -> _SpeciesBudget:
+    """Matched-filter significance of one species' lines in the planet spectrum.
+
+    Estimator: with ``P1`` the detected planet channel rates and ``P0`` the
+    same planet without the species, both at one intrinsic normalization, the
+    template is ``D = P1 - P0`` and the statistic is the production cross
+    correlation applied to it: ``SNR = t w . (H D) / sqrt(t sum u_i^2 v_i +
+    V_sys + V_drift)`` with ``w = H D / v``, ``u = H^T w``, ``H`` the
+    continuum filter on the admitted islands, ``v`` the per-channel variance
+    of the data (planet with the species, leak, sky, dark), and ``V_sys`` and
+    ``V_drift`` the configured leak systematic and drift through ``B_w = w .
+    (H L)``. It is the significance of the species' lines given that the
+    planet's continuum and every other feature are fit, i.e. known: they are
+    common to both hypotheses and cancel in ``D``.
+
+    ``ccf_snr`` stays the whole-planet detection statistic, which also counts
+    the reflected stellar lines and the telluric imprint.
+    """
+
+    if not channel_builder.densities.has_reference:
+        return _SpeciesBudget()
+    without = channel_builder.reference_planet_rates(resolving_power, planet_rv_kms)
+    difference = channels.planet_rate_hz - without
+    budget = matched_filter_ccf(channels, template_rate_hz=difference, **mf_kwargs)
+    return _SpeciesBudget(budget, rate_deficit_hz=-float(np.sum(difference)))
+
+
+def _sky_density(
+    sky_template: str | None,
+    *,
+    config_dir: Path | None,
+    grid_um: NDArray[np.float64],
+    full_band: _CoarseBand,
+    full_band_sky_rate_hz: float,
+) -> tuple[NDArray[np.float64] | None, str]:
+    """Sky photon-rate density (Hz/um) from a radiance spectrum's shape.
+
+    ``characterization.spectro`` allocates the band's sky to the AWG window
+    by fractional width; the radiance spectrum is not flat (Armazones puts
+    22.8% of the O2 band's sky photons in the P+R window, against 36% by
+    width). The full-band total (the window rate divided by the dispersed
+    fraction) is spread over the full detector band in proportion to the
+    radiance, normalized on the template's own grid, so the window receives
+    its radiance-weighted share on either template path. The packaged radiance files carry
+    R = 30000 content: adequate for distributing the sky across the band, not
+    a line-resolved airglow model at higher R. Returns ``(None, reason)`` for
+    the flat allocation when no template is configured.
+    """
+
+    name = _normalized_optional_template(sky_template)
+    if name is None:
+        return None, "flat over the observed band (upstream allocation by width)"
+    path = _resolve_template_path(name, config_dir)
+    spectrum = load_template_csv(path)
+    lo, hi = full_band.lambda_min_um, full_band.lambda_max_um
+    wl, values = spectrum.wavelength_um, spectrum.values
+    if wl[0] > lo or wl[-1] < hi:
+        raise ValueError(
+            f"characterization.hdc_ccf sky_template {path} does not cover the "
+            f"detector band [{lo:.4g}, {hi:.4g}] um."
+        )
+    inside = (wl > lo) & (wl < hi)
+    nodes = np.concatenate(([lo], wl[inside], [hi]))
+    integral = float(np.trapezoid(np.interp(nodes, wl, values), nodes))
+    if not integral > 0.0:
+        raise ValueError(
+            f"characterization.hdc_ccf sky_template {path} has no positive "
+            "radiance over the detector band."
+        )
+    in_band = (grid_um >= lo) & (grid_um <= hi)
+    density = np.where(in_band, np.interp(grid_um, wl, values), 0.0)
+    return full_band_sky_rate_hz * density / integral, (
+        f"radiance shape of {path.name} over the detector band [{lo:.5g}, "
+        f"{hi:.5g}] um, scaled to the full-band upstream sky"
+    )
+
+
+def _scene_airmass(state: SimulationState) -> float:
+    """Plane-parallel airmass from scene.altitude_deg; 1.0 when unset.
+
+    The same convention as ``atmosphere.kolmogorov``.
+    """
+
+    altitude_deg = state.scene.altitude_deg
+    if altitude_deg is None:
+        return 1.0
+    return max(1.0, 1.0 / math.sin(math.radians(float(altitude_deg))))
 
 
 def _ccf_vs_rv(
@@ -1832,6 +2430,20 @@ class _DetectionBudget:
                 "instead of leaving their lines in it."
             ),
         )
+
+
+def _dispersed_fraction(spectro: dict[str, Any]) -> float:
+    """Share of the spectro band the AWG disperses (its window), as it scaled
+    the published ``awg_total_*`` rates."""
+
+    awg = spectro.get("awg")
+    fraction = float(awg.get("free_spectral_range_fraction", 1.0)) if isinstance(awg, dict) else 1.0
+    if not 0.0 < fraction <= 1.0:
+        raise ValueError(
+            f"characterization.hdc_ccf: AWG free_spectral_range_fraction {fraction} "
+            "is outside (0, 1]."
+        )
+    return fraction
 
 
 def _awg_observed_band_um(awg: dict[str, Any]) -> tuple[float, float] | None:
@@ -2213,7 +2825,7 @@ def _clip_tiny_negatives(values: NDArray[np.float64]) -> NDArray[np.float64]:
 
 
 def _r_scan_values(
-    n_points: int, content_resolving_power: float
+    n_points: int, content_resolving_power: float, r_ceiling: float = _R_SCAN_MAX
 ) -> NDArray[np.float64]:
     """Log-spaced scan axis, capped at what the templates and grid carry.
 
@@ -2224,7 +2836,7 @@ def _r_scan_values(
 
     if n_points <= 1:
         return np.empty(0, dtype=np.float64)
-    r_max = min(_R_SCAN_MAX, content_resolving_power)
+    r_max = min(r_ceiling, content_resolving_power)
     if r_max <= _R_SCAN_MIN:
         return np.empty(0, dtype=np.float64)
     return np.logspace(

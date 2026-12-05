@@ -2918,6 +2918,9 @@ def _canon_coord_value(v: Any) -> tuple:
         return ("f", round(float(v), 12))
     if isinstance(v, (list, tuple)):
         return ("seq", tuple(_canon_coord_value(x) for x in v))
+    # Structured sweep values (TOML tables) group by sorted key/value pairs.
+    if isinstance(v, dict):
+        return ("map", tuple(sorted((str(k), _canon_coord_value(x)) for k, x in v.items())))
     return ("o", v)
 
 

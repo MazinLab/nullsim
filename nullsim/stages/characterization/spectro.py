@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from typing import Any, Literal
 
 import numpy as np
@@ -26,6 +27,7 @@ from nullsim.physics.characterization import (
 )
 from nullsim.physics.clements import PhysicalMZIChromaticity
 from nullsim.physics.mkid import mkid_resolving_power
+from nullsim.physics.offset_pointing import ModeAcceptance
 from nullsim.physics.photometry import photon_rate_per_m2_per_bin
 from nullsim.physics.planet_throughput import planet_input_field
 from nullsim.physics.pupil_geometry import keck_sector_angular_coupling_amplitude
@@ -44,16 +46,20 @@ from nullsim.physics.spectroscopy import (
 from nullsim.physics.systematic_bandwidth import (
     SystematicBandwidthSplit,
     equivalent_bandwidth_at_exposure_hz,
+    leakage_drift_variance,
     split_systematic_bandwidth_hz,
 )
 from nullsim.pipeline import BaseStage, SimulationState, register_stage
+from nullsim.stages._science_bands import band_magnitude, warn_if_band_mismatch
 from nullsim.stages._static_field import power_normalized_factors
 from nullsim.stages.background.nayra_sky import _diffuse_port_routing
+from nullsim.stages.injection.grating_coupler import JITTER_TERMS
 from nullsim.stages.sensitivity.detection_curve import (
     _fiber_effective_bandwidths_from_chip,
     _piston_dc_leakage_static_fraction,
 )
 from nullsim.stages._utils import (
+    mode_acceptance_from_state,
     mode_origin_positions_m,
     project_aperture_positions_for_pointing,
     sector_bisector_angles_from_state,
@@ -96,6 +102,14 @@ class SpectroCharacterization(BaseStage):
     family = "characterization"
     consumes = frozenset({"results", "geometry", "scene", "throughput", "field"})
     produces = frozenset({"results"})
+
+    def required_consumes(self) -> frozenset[str]:
+        # Planet pointing reads the AO residual, actuator pitch, and wind;
+        # the chromatic piston reads r0, the outer scale, and the wind.
+        p = self.params_model
+        if p.pointing == "planet" or p.chromatic_piston:
+            return self.consumes | {"wavefront"}
+        return self.consumes
 
     class Params(PhysicalMZIChromaticityParams):
         """Validated parameters for spectro-port characterization.
@@ -191,6 +205,13 @@ class SpectroCharacterization(BaseStage):
         )
         awg_order: int = PydanticField(default=1, ge=1)
         awg_pixels_per_resolution_element: int = PydanticField(default=2, ge=1)
+        # Wavelength span (um) the AWG disperses, when it covers only part of
+        # the detector grid (e.g. an R ~ 1e5 port on the O2 lines). Light on
+        # the port outside it is not dispersed and not detected. Sets the
+        # dispersed centre and fraction; leave the free spectral range at 1.
+        # The window's rates are the band's at flat spectral density
+        # (_awg_spectrograph_payload). AWG only.
+        awg_window_um: tuple[float, float] | None = None
         spectrograph: Literal["awg", "mkid"] = "awg"
         band_bandwidth_um: float | None = PydanticField(default=None, gt=0.0)
         band: str = "J"
@@ -208,6 +229,43 @@ class SpectroCharacterization(BaseStage):
         backend: str = "auto"
         compile_objective: bool = False
 
+        # Where every mode's single-mode acceptance points during the retune.
+        # "planet" centers it on the known planet: the planet couples fully,
+        # the star couples c(-p) (common to all sub-apertures, chromatic), and
+        # the AO halo and static speckle the off-axis modes collect are
+        # independent between sub-apertures (_pointing_terms). Detection
+        # stays star-centered.
+        pointing: Literal["star", "planet"] = "star"
+        # Grating dispersion axis against the star-planet line; 90 keeps the
+        # walk-off out of the star's offset to first order.
+        grating_dispersion_axis_offset_deg: float = 90.0
+        # Assumed spectrum of the static WFE allowance (see _pointing_terms);
+        # k_low None is 1 / telescope diameter.
+        static_speckle_psd_exponent: float = -2.0
+        static_speckle_k_low_m_inv: float | None = PydanticField(default=None, gt=0.0)
+        # Fixed seed of the static screen: every cell sees the same optics.
+        static_speckle_seed: int = PydanticField(default=0, ge=0)
+        # Share of the static speckle power that changes within one
+        # calibration (left un-nulled); 0 assumes the static term is static.
+        static_speckle_drift_fraction: float = PydanticField(default=0.0, ge=0.0, le=1.0)
+        # Time over which the chip's own bright-port photons estimate the
+        # star's input field it nulls (the trim loop period), and the number
+        # of spectral coefficients estimated per physical input
+        # (_calibration_noise_leak).
+        calibration_time_s: float = PydanticField(default=1.0, gt=0.0)
+        calibration_n_spectral_coefficients: int = PydanticField(default=2, ge=1)
+        # Piston between this band and the other pooled tracker bands from
+        # air's dispersion (_tracker_and_chromatic_terms). The water fraction
+        # is humidity's share of the refractivity fluctuation (about 4% at a
+        # dry 3 km site, tests/physics/notes/offset_pointing.md).
+        chromatic_piston: bool = False
+        chromatic_piston_feed_forward: bool = True
+        # Fractional error of the fed-forward dry term: the calibration
+        # accuracy of the raw atmospheric piston reconstructed from the
+        # deformable mirror commands plus the measured residuals.
+        chromatic_piston_feed_forward_error: float = PydanticField(default=0.05, ge=0.0)
+        chromatic_piston_water_fraction: float = PydanticField(default=0.036, ge=0.0, le=1.0)
+
         @model_validator(mode="after")
         def _resolve_compile_env(self) -> SpectroCharacterization.Params:
             # Fold NULLSIM_TORCH_COMPILE into the validated param so the
@@ -215,6 +273,24 @@ class SpectroCharacterization(BaseStage):
             # (review 2026-06-10 Issue 25).
             if not self.compile_objective and torch_compile_env_enabled():
                 object.__setattr__(self, "compile_objective", True)
+            return self
+
+        @model_validator(mode="after")
+        def _check_awg_window(self) -> SpectroCharacterization.Params:
+            if self.awg_window_um is not None:
+                lo, hi = self.awg_window_um
+                if not 0.0 < lo < hi:
+                    raise ValueError("awg_window_um must satisfy 0 < lo < hi.")
+                if self.awg_free_spectral_range_fraction != 1.0:
+                    raise ValueError(
+                        "awg_window_um sets the dispersed span; leave "
+                        "awg_free_spectral_range_fraction at 1."
+                    )
+                if self.spectrograph != "awg":
+                    raise ValueError(
+                        "awg_window_um applies to the AWG spectrograph only; the "
+                        "MKID spectrograph resolves the whole band."
+                    )
             return self
 
         @model_validator(mode="after")
@@ -306,6 +382,14 @@ class SpectroCharacterization(BaseStage):
                 "scene.planet_position_angle_deg",
             )
         )
+        acceptance = _mode_acceptance(
+            state,
+            params,
+            subaperture_shape=subaperture_shape,
+            separation_rad=separation_rad,
+            position_angle_rad=position_angle_rad,
+            wl_design_m=wl_design_m,
+        )
         planet_field = planet_input_field(
             positions_m=positions_m,
             coupling_per_sub=coupling_per_sub,
@@ -317,6 +401,7 @@ class SpectroCharacterization(BaseStage):
             subaperture_shape=subaperture_shape,
             sector_bisector_angles_rad=sector_bisector_angles_rad,
             sector_design_wavelength_m=sector_design_wavelength_m,
+            acceptance=acceptance,
         )
         planet_field = _with_static_factor(planet_field, arms, design_index)
 
@@ -327,7 +412,57 @@ class SpectroCharacterization(BaseStage):
             band=params.band,
             band_bandwidth_um_override=params.band_bandwidth_um,
         )
+        # Every field and leak fraction below is referred to the star-centered
+        # coupled star, whose rate this is. An off-axis pointing's star (its
+        # coherent part plus the static speckle) couples star_power_ratio of
+        # it; no field is divided by the star's offset overlap.
         detected_stellar_rate_hz = float(np.sum(detected_stellar_rate_by_wavelength_hz))
+        coupled_stellar_rate_hz = detected_stellar_rate_hz
+        pointing_terms = None
+        if params.pointing == "planet":
+            pointing_terms = _pointing_terms(
+                state,
+                params,
+                acceptance,
+                sub_diameters_m=sub_diameters_m,
+                aperture_weight=coupling_per_sub * sub_areas_m2,
+                wavelengths_m=wavelengths_m,
+                extra_wavelengths_m=np.append(broadband_wavelengths_m, wl_design_m),
+                wl_design_m=wl_design_m,
+                positions_m=positions_m,
+                base_amplitudes=base_amplitudes,
+            )
+            acceptance = pointing_terms.acceptance
+            coupled_stellar_rate_hz = float(
+                detected_stellar_rate_by_wavelength_hz @ pointing_terms.star_power_ratio
+            )
+        # null_floor is relative to the band-mean coupled star (1 on the star).
+        null_reference_ratio = coupled_stellar_rate_hz / detected_stellar_rate_hz
+        piston_delta, chromatic, tracker_diag = (
+            _tracker_and_chromatic_terms(
+                state,
+                sensitivity,
+                params,
+                pointing=pointing_terms,
+                star_centered_rate_by_wavelength_hz=detected_stellar_rate_by_wavelength_hz,
+                coupled_stellar_rate_hz=coupled_stellar_rate_hz,
+                positions_m=positions_m,
+                sub_diameters_m=sub_diameters_m,
+                wavelengths_m=wavelengths_m,
+                wl_design_m=wl_design_m,
+                iris_fraction=1.0 if acceptance is None else acceptance.iris_fraction,
+            )
+            if pointing_terms is not None or params.chromatic_piston
+            else (None, None, {})
+        )
+        if pointing_terms is not None or chromatic is not None or piston_delta is not None:
+            sensitivity = _with_pointing_terms(
+                sensitivity,
+                pointing=pointing_terms,
+                chromatic=chromatic,
+                piston_delta_m2=piston_delta,
+                tracker_diag=tracker_diag,
+            )
         optimization_stellar_weights = _representative_rate_weights(
             representative_wavelengths_m=broadband_wavelengths_m,
             full_wavelengths_m=wavelengths_m,
@@ -361,6 +496,7 @@ class SpectroCharacterization(BaseStage):
             subaperture_shape=subaperture_shape,
             sector_bisector_angles_rad=sector_bisector_angles_rad,
             sector_design_wavelength_m=sector_design_wavelength_m,
+            acceptance=acceptance,
         )
         stellar_stack = _with_static_factor(stellar_stack, arms, design_index)
         selection_stellar_fields_per_wl = [
@@ -380,6 +516,7 @@ class SpectroCharacterization(BaseStage):
                     subaperture_shape=subaperture_shape,
                     sector_bisector_angles_rad=sector_bisector_angles_rad,
                     sector_design_wavelength_m=sector_design_wavelength_m,
+                    acceptance=acceptance,
                 ),
                 arms,
                 wl_index,
@@ -399,6 +536,7 @@ class SpectroCharacterization(BaseStage):
                     subaperture_shape=subaperture_shape,
                     sector_bisector_angles_rad=sector_bisector_angles_rad,
                     sector_design_wavelength_m=sector_design_wavelength_m,
+                    acceptance=acceptance,
                 ),
                 arms,
                 wl_index,
@@ -450,6 +588,7 @@ class SpectroCharacterization(BaseStage):
                         subaperture_shape=subaperture_shape,
                         sector_bisector_angles_rad=sector_bisector_angles_rad,
                         sector_design_wavelength_m=sector_design_wavelength_m,
+                        acceptance=acceptance,
                     ),
                     arms,
                     int(wl_index),
@@ -471,6 +610,7 @@ class SpectroCharacterization(BaseStage):
                         subaperture_shape=subaperture_shape,
                         sector_bisector_angles_rad=sector_bisector_angles_rad,
                         sector_design_wavelength_m=sector_design_wavelength_m,
+                        acceptance=acceptance,
                     ),
                     arms,
                     int(wl_index),
@@ -551,7 +691,7 @@ class SpectroCharacterization(BaseStage):
             deployment_wavelengths_m=wavelengths_m,
             chromaticity=_physical_mzi_chromaticity(params),
             stellar_reference_power=(
-                float(np.sum(base_amplitudes ** 2))
+                float(np.sum(base_amplitudes ** 2)) * null_reference_ratio
                 if disk_weighting == "physical"
                 else None
             ),
@@ -592,6 +732,22 @@ class SpectroCharacterization(BaseStage):
         arm_disk_stacks: dict[int, list[NDArray[np.complex128]]] = {}
         arm_opt_stacks: dict[int, list[NDArray[np.complex128]]] = {}
 
+        # The point star's input field over base_amplitudes (coherent star
+        # plus static speckle) folds into the stacks that evaluate a point
+        # star; the disk evaluators rebuild it from the acceptance.
+        star_factor_wl = None if pointing_terms is None else pointing_terms.star_factors
+        star_factor_opt = (
+            None
+            if pointing_terms is None
+            else np.array([
+                acceptance.star_amplitude(0.0, 0.0, sub_diameters_m, float(w))
+                for w in opt_grid.wavelengths_m
+            ])
+        )
+
+        def star_stack(u: NDArray[np.complex128], factors: NDArray[np.complex128] | None):
+            return u if factors is None else u * factors.T[np.newaxis]
+
         def evaluate(
             u_eval: NDArray[np.complex128],
             arm_index: int = 0,
@@ -616,8 +772,10 @@ class SpectroCharacterization(BaseStage):
                 u_az_list = [u_eval]
                 mc_u_stack = u_eval
                 mc_stellar_factors = None
-            arm_disk_stacks[arm_index] = u_az_list
             u_opt_list = opt_grid.stacks_for_arm(arms, arm_index)
+            u_az_star_list = [star_stack(u, star_factor_wl) for u in u_az_list]
+            u_opt_star_list = [star_stack(u, star_factor_opt) for u in u_opt_list]
+            arm_disk_stacks[arm_index] = u_az_list
             arm_opt_stacks[arm_index] = u_opt_list
 
             mode_group_indices_arm = _optional_index_array(
@@ -625,7 +783,9 @@ class SpectroCharacterization(BaseStage):
                 n_modes=params.n_modes,
             )
             az_results: list[dict[str, Any]] = []
-            for u_az, u_opt in zip(u_az_list, u_opt_list, strict=True):
+            for u_az, u_az_star, u_opt, u_opt_star in zip(
+                u_az_list, u_az_star_list, u_opt_list, u_opt_star_list, strict=True
+            ):
                 _, az_band_disk_leak_per_wl = spectro_disk_leak_from_stack(
                     u_stack=u_az,
                     positions_m=positions_m,
@@ -639,6 +799,7 @@ class SpectroCharacterization(BaseStage):
                     subaperture_shape=subaperture_shape,
                     sector_bisector_angles_rad=sector_bisector_angles_rad,
                     sector_design_wavelength_m=sector_design_wavelength_m,
+                    acceptance=acceptance,
                 )
                 if params.broadband_n_wavelengths > 1:
                     if np.allclose(
@@ -664,6 +825,7 @@ class SpectroCharacterization(BaseStage):
                             subaperture_shape=subaperture_shape,
                             sector_bisector_angles_rad=sector_bisector_angles_rad,
                             sector_design_wavelength_m=sector_design_wavelength_m,
+                            acceptance=acceptance,
                         )
                 else:
                     if math.isclose(
@@ -689,23 +851,27 @@ class SpectroCharacterization(BaseStage):
                             subaperture_shape=subaperture_shape,
                             sector_bisector_angles_rad=sector_bisector_angles_rad,
                             sector_design_wavelength_m=sector_design_wavelength_m,
+                            acceptance=acceptance,
                         )
                     az_disk_leak_per_wl = np.array([az_disk_leak], dtype=np.float64)
                 on_axis_field = base_amplitudes.astype(np.complex128)
                 on_axis_total = float(np.sum(np.abs(on_axis_field) ** 2))
                 if on_axis_total > 0.0:
-                    on_axis_output = u_opt[:, :, opt_grid.design_position] @ on_axis_field
+                    on_axis_output = (
+                        u_opt_star[:, :, opt_grid.design_position] @ on_axis_field
+                    )
                     az_on_axis_null = float(
                         np.sum(np.abs(on_axis_output[spectro_idx]) ** 2)
                     ) / on_axis_total
                 else:
                     az_on_axis_null = 0.0
-                az_results.append({
+                az_result = {
                     "disk_leak_per_wl": az_disk_leak_per_wl,
                     "band_disk_leak_per_wl": az_band_disk_leak_per_wl,
                     "on_axis_null": az_on_axis_null,
                     "band_metrics": _band_evaluated_spectro_metrics(
                         u_stack=u_az,
+                        stellar_u_stack=u_az_star,
                         wavelengths_m=wavelengths_m,
                         detected_stellar_rate_by_wavelength_hz=(
                             arm_cond_rate_wl_char[arm_index]
@@ -730,14 +896,62 @@ class SpectroCharacterization(BaseStage):
                         subaperture_shape=subaperture_shape,
                         sector_bisector_angles_rad=sector_bisector_angles_rad,
                         sector_design_wavelength_m=sector_design_wavelength_m,
+                        acceptance=acceptance,
                     ),
-                })
+                }
+                az_results.append(az_result)
 
             if len(az_results) == 1:
                 combined_az = az_results[0]
             else:
                 az_weights = np.full(len(az_results), 1.0 / len(az_results), dtype=np.float64)
                 combined_az = _weighted_combine(az_results, az_weights)
+            if pointing_terms is not None or chromatic is not None:
+                b2_sum = float(np.sum(base_amplitudes**2))
+
+                def line(field, variance, remove_mean=False):
+                    return _incoherent_port_leak(
+                        u_az_list, field, mode_group_indices_arm, spectro_idx, variance,
+                        reference_power=b2_sum, remove_mean=remove_mean,
+                    )
+
+                lines: dict[str, NDArray[np.float64]] = {}
+                if pointing_terms is not None:
+                    # The halo and the speckle ensemble are fields of their
+                    # own, relative to the star-centered star.
+                    for term, v in pointing_terms.halo_relative_variance.items():
+                        lines[term] = line(base_amplitudes, v)
+                    lines["static"] = line(
+                        base_amplitudes, pointing_terms.static_relative_variance
+                    )
+                if chromatic is not None:
+                    # Piston rides on the coupled star's own field.
+                    star_field = base_amplitudes * (
+                        1.0 if star_factor_wl is None else star_factor_wl
+                    )
+                    k2 = (2.0 * math.pi / wavelengths_m) ** 2
+                    lines["chromatic"] = line(star_field, k2 * chromatic.tracked_m2, True)
+                    lines["chromatic_slope"] = line(star_field, k2 * chromatic.slope_m2, True)
+                combined_az["incoherent_leak_per_wl"] = lines
+            if pointing_terms is not None:
+                halo_only = _retuned_spectro_dynamic_floor(
+                    sensitivity=sensitivity,
+                    u_stack=mc_u_stack,
+                    base_amplitudes=base_amplitudes,
+                    spectro_idx=spectro_idx,
+                    wavelengths_m=wavelengths_m,
+                    stellar_rate_weights=arm_cond_rate_wl_char[arm_index],
+                    arm_index=arm_index,
+                    n_arms=len(arms.weights) if arms is not None else 1,
+                    stellar_field_factors=mc_stellar_factors,
+                    include_piston=False,
+                    include_fiber=False,
+                    include_amplitude=False,
+                    include_fiber_phase_noise=False,
+                )
+                combined_az["halo_mc_floor"] = (
+                    None if halo_only is None or halo_only[2] is None else float(halo_only[0])
+                )
             combined_az["realized_floor_detail"] = _realized_spectro_floor_detail_for_stack(
                 sensitivity=sensitivity,
                 u_stack=mc_u_stack,
@@ -806,6 +1020,8 @@ class SpectroCharacterization(BaseStage):
             subaperture_shape=subaperture_shape,
             sector_bisector_angles_rad=sector_bisector_angles_rad,
             sector_design_wavelength_m=sector_design_wavelength_m,
+            acceptance=acceptance,
+            star_point_factors=star_factor_wl,
             scene_diameter_mas=state.scene.star_angular_diameter_mas,
         )
         (
@@ -829,6 +1045,9 @@ class SpectroCharacterization(BaseStage):
             subaperture_shape=subaperture_shape,
             sector_bisector_angles_rad=sector_bisector_angles_rad,
             sector_design_wavelength_m=sector_design_wavelength_m,
+            acceptance=acceptance,
+            star_point_factors=star_factor_opt,
+            null_reference_ratio=null_reference_ratio,
             scene_diameter_mas=state.scene.star_angular_diameter_mas,
         )
         disk_leak_per_wl_vs_diameter = disk_leak_per_wl_vs_diameter[0]
@@ -844,6 +1063,49 @@ class SpectroCharacterization(BaseStage):
         static_leak_fraction_for_rates = float(
             band_metrics["static_leak_fraction"]
         )
+        coherent_static_leak_for_rates = static_leak_fraction_for_rates
+        static_leak_per_wl = np.asarray(
+            band_metrics["static_leak_fraction_per_wavelength"], dtype=np.float64
+        )
+        incoherent = metrics.get("incoherent_leak_per_wl", {})
+        rate_weights = detected_stellar_rate_by_wavelength_hz / detected_stellar_rate_hz
+        nulled_static_per_wl = static_leak_per_wl.copy()
+        extra_static: dict[str, NDArray[np.float64]] = {}
+        if pointing_terms is not None:
+            # The static speckle is in the star's field the chip nulled; what
+            # it cannot null is the drift within a calibration and the error
+            # of the field estimate the chip nulls against.
+            extra_static["drift"] = params.static_speckle_drift_fraction * incoherent["static"]
+            extra_static["calibration"] = np.full(
+                wavelengths_m.size,
+                _calibration_noise_leak(
+                    u_stack,
+                    base_amplitudes,
+                    spectro_idx,
+                    _optional_index_array(
+                        sensitivity.get("realized_null_mode_group_indices"),
+                        n_modes=params.n_modes,
+                    ),
+                    n_arms=len(arms.weights) if arms is not None else 1,
+                    stellar_rate_hz=detected_stellar_rate_hz,
+                    calibration_time_s=params.calibration_time_s,
+                    n_coefficients=params.calibration_n_spectral_coefficients,
+                ),
+            )
+            for values in extra_static.values():
+                static_leak_per_wl = static_leak_per_wl + values
+                static_leak_fraction_for_rates += float(rate_weights @ values)
+        mc_ran = all(d.get("mc_result") is not None for d in metrics["realized_floor_details"])
+        # The MC carries the halo and the tracked chromatic piston when it
+        # runs; the chromatic slope (an OPD that changes with wavelength) is
+        # never in it.
+        dynamic_lines = [
+            incoherent[t]
+            for t in ((*_HALO_TERMS, "chromatic") if not mc_ran else ()) + ("chromatic_slope",)
+            if t in incoherent
+        ]
+        if dynamic_lines:
+            realized_spectro_floor += float(rate_weights @ sum(dynamic_lines))
         planet_signal_rate_hz = float(band_metrics["planet_signal_rate_hz"])
         spectro_design_leak_fraction = static_leak_fraction + realized_spectro_floor
         spectro_leak_fraction = (
@@ -907,6 +1169,25 @@ class SpectroCharacterization(BaseStage):
             drift_eps=float(params.leakage_drift_fraction),
             drift_correlation_time_s=float(params.leakage_drift_correlation_time_s),
         )
+        speckle_drift_var = 0.0
+        if pointing_terms is not None and params.static_speckle_drift_fraction > 0.0:
+            # The drifted speckle is a circular Gaussian field in the port, so
+            # its leak fluctuates by its own mean, and each calibration resets
+            # it: a slow OU term with the calibration time as its correlation
+            # time, beside the configured leakage drift. The AWG per-bin SNR
+            # and characterization.hdc_ccf see only the configured drift.
+            speckle_drift_var = leakage_drift_variance(
+                drift_fraction=1.0,
+                leakage_rate_hz=float(rate_weights @ extra_static["drift"])
+                * detected_stellar_rate_hz,
+                integration_time_s=float(detector["integration_time_s"]),
+                correlation_time_s=float(params.calibration_time_s),
+            )
+            noise_var = speckle_drift_var + sum(
+                float(snr_breakdown[k])
+                for k in ("S", "B", "D", "Sky", "systematic_var", "leakage_drift_var")
+            )
+            snr_breakdown["snr"] = float(snr_breakdown["S"]) / math.sqrt(noise_var)
 
         band_bandwidth_m = _resolve_band_bandwidth_m(
             wavelengths_m,
@@ -969,6 +1250,7 @@ class SpectroCharacterization(BaseStage):
                 sky_rate_hz_per_spectro_port=sky_rate_hz_per_spectro_port,
                 snr_limited_max_r=snr_limited_max_r,
                 n_pol_arms=n_pol_arms,
+                wavelengths_m=wavelengths_m,
             )
 
         component_name = unique_component_name(
@@ -1091,11 +1373,15 @@ class SpectroCharacterization(BaseStage):
             # reflects design-bin feasibility only (review 2026-06-10
             # Issue 22).
             "full_band_constraint_margin": float(
-                params.null_floor - float(static_leak_fraction_for_rates)
+                params.null_floor - float(coherent_static_leak_for_rates) / null_reference_ratio
             ),
             "full_band_constraint_margin_model": (
-                "full detector-grid static spectro leakage: "
-                "null_floor - spectro_band_static_leak_fraction"
+                "full detector-grid static spectro leakage the chip's null "
+                "constraint sees, the nulled star alone (without the drift and "
+                "calibration-noise lines that spectro_band_static_leak_fraction "
+                "adds under planet pointing): null_floor - "
+                "spectro_nulled_static_leak_fraction / null_floor_reference_ratio "
+                "(both 1 and spectro_band_static_leak_fraction on the star)"
             ),
             "spectro_band_leak_fraction": float(spectro_leak_fraction),
             "spectro_band_on_axis_null_depth": float(
@@ -1105,10 +1391,7 @@ class SpectroCharacterization(BaseStage):
                 band_metrics["on_axis_null_per_wavelength"],
                 dtype=np.float64,
             ),
-            "spectro_static_leak_fraction_per_wavelength": np.asarray(
-                band_metrics["static_leak_fraction_per_wavelength"],
-                dtype=np.float64,
-            ),
+            "spectro_static_leak_fraction_per_wavelength": static_leak_per_wl,
             "spectro_planet_throughput_per_wavelength": np.asarray(
                 band_metrics["planet_throughput_per_wavelength"],
                 dtype=np.float64,
@@ -1134,6 +1417,7 @@ class SpectroCharacterization(BaseStage):
             "sky_rate_source": sky_rate_source,
             "systematic_var": float(snr_breakdown["systematic_var"]),
             "leakage_drift_var": float(snr_breakdown["leakage_drift_var"]),
+            "static_speckle_drift_var": float(speckle_drift_var),
             "leakage_drift_fraction": float(params.leakage_drift_fraction),
             "leakage_drift_correlation_time_s": float(
                 params.leakage_drift_correlation_time_s
@@ -1214,8 +1498,831 @@ class SpectroCharacterization(BaseStage):
             ),
         }
         payload.update(spectrograph_payload)
+        if pointing_terms is not None or params.chromatic_piston:
+            payload.update(
+                _pointing_payload(
+                    params=params,
+                    acceptance=acceptance,
+                    pointing=pointing_terms,
+                    incoherent=incoherent,
+                    rate_weights=rate_weights,
+                    coherent_static_leak=coherent_static_leak_for_rates,
+                    nulled_static_per_wl=nulled_static_per_wl,
+                    extra_static=extra_static,
+                    null_reference_ratio=null_reference_ratio,
+                    coupled_stellar_rate_hz=coupled_stellar_rate_hz,
+                    halo_mc_floor=metrics.get("halo_mc_floor"),
+                    tracker_diag=tracker_diag,
+                )
+            )
         results = state.results.add_component(component_name, payload)
         return replace(state, results=results)
+
+
+# Stage-local keys that _with_pointing_terms adds to its copy of the
+# sensitivity payload, which carries every MC input down the call chain.
+_HALO_RELATIVE_RMS_KEY = "characterization_halo_relative_rms"
+_HALO_BANDWIDTH_KEY = "characterization_halo_bandwidth_hz"
+_STAR_FACTOR_KEY = "characterization_star_field_factors"
+_CHROMATIC_FREQUENCY_HZ = np.geomspace(1.0e-4, 200.0, 400)
+_HALO_TERMS = ("temporal", "wfs_noise", "fitting")
+_HALO_MAX_K_TIMES_D = 60.0  # |c(s)|^2 falls as s^-3; the fitting tail beyond is negligible
+_HALO_NODES = 5  # wavelengths the halo integral is evaluated at, then interpolated
+
+
+@dataclass(frozen=True)
+class _PointingTerms:
+    """Stellar coupling terms of an off-axis pointing, per detector bin.
+
+    Every field and leak here is referred to the star-centered coupled star,
+    ``base_amplitudes`` (the mode's on-axis coupling), which stays finite at
+    every pointing. ``acceptance`` carries the drawn static speckle as its
+    ``star_static_field``, so the star's input field from disk point ``q`` is
+    ``base * acceptance.star_amplitude(q)``: the coherent ``c(q - p) / c(0)``
+    plus the speckle. ``star_factors`` is that field at the disk center over
+    ``base``, ``(n_wl, M)``; ``star_power_ratio`` is its power over the
+    star-centered star's, ``coherent_power_ratio`` the coherent part's. The
+    relative variances are per sub-aperture field variances over the
+    star-centered coupled star, by AO term, and for the static allowance's
+    ensemble (the un-nulled diagnostic).
+    """
+
+    acceptance: ModeAcceptance
+    star_factors: NDArray[np.complex128]
+    star_power_ratio: NDArray[np.float64]
+    coherent_power_ratio: NDArray[np.float64]
+    halo_relative_variance: dict[str, NDArray[np.float64]]
+    static_relative_variance: NDArray[np.float64]
+    halo_correlation_time_s: float
+    static_speckle_model: str
+
+    @property
+    def halo_bandwidth_hz(self) -> float:
+        """``1 / (2 tau_I)``, the ``sigma^2 / (2 f T)`` convention."""
+
+        return 0.5 / self.halo_correlation_time_s
+
+
+@dataclass(frozen=True)
+class _ChromaticPiston:
+    """Chromatic piston on this chip, as OPD variances per unit differential
+    direction (sub-aperture pistons relative to their mean, ``(I - J/n)``):
+    ``tracked_m2`` what this chip's own tracker leaves of the design-bin
+    remainder, ``slope_m2`` per detector bin what no scalar trim removes."""
+
+    tracked_m2: float
+    slope_m2: NDArray[np.float64]
+
+
+def _mode_acceptance(
+    state: SimulationState,
+    params: Any,
+    *,
+    subaperture_shape: str,
+    separation_rad: float,
+    position_angle_rad: float,
+    wl_design_m: float,
+) -> ModeAcceptance | None:
+    """The modes' acceptance: pointed at the planet for ``pointing =
+    "planet"``, else the star-centered iris (``None`` when it is open).
+
+    The grating's walk-off uses the nominal coupler of an upstream
+    ``injection.grating_coupler``; its dispersion axis lies at
+    ``grating_dispersion_axis_offset_deg`` from the star-planet line. Field
+    rotation turns the line against the chip over a track unless the chip
+    is derotated; the angle here is the one held.
+    """
+
+    iris = mode_acceptance_from_state(state)
+    if params.pointing == "star":
+        return iris
+    if subaperture_shape == "sector":
+        raise ValueError("characterization.spectro: pointing = 'planet' needs circular sub-apertures.")
+    center_m = length_m = None
+    for payload in state.field.components.values():
+        if isinstance(payload, Mapping) and "passband_length_um" in payload:
+            center_m = float(payload["center_wavelength_um"]) * 1.0e-6
+            length_m = float(payload["passband_length_um"]) * 1.0e-6
+    return ModeAcceptance(
+        pointing_rad=(
+            separation_rad * math.sin(position_angle_rad),
+            separation_rad * math.cos(position_angle_rad),
+        ),
+        iris_fraction=1.0 if iris is None else iris.iris_fraction,
+        mode_matched_wavelength_m=wl_design_m,
+        dispersion_axis_pa_rad=position_angle_rad
+        + math.radians(params.grating_dispersion_axis_offset_deg),
+        grating_center_wavelength_m=center_m,
+        grating_passband_length_m=length_m,
+    )
+
+
+def _wavefront_component_with(state: SimulationState, key: str) -> Mapping[str, Any]:
+    for payload in state.wavefront.components.values():
+        if isinstance(payload, Mapping) and key in payload:
+            return payload
+    raise ValueError(f"characterization.spectro: no wavefront component publishes {key!r}.")
+
+
+def _wind_speed_m_s(state: SimulationState, ao: Mapping[str, Any]) -> float:
+    model = ao.get("piston_temporal_model", {}) or {}
+    return float(
+        model.get("wind_speed_m_s")
+        or _wavefront_component_with(state, "wind_speed_m_s")["wind_speed_m_s"]
+    )
+
+
+def _pointing_terms(
+    state: SimulationState,
+    params: Any,
+    acceptance: ModeAcceptance,
+    *,
+    sub_diameters_m: NDArray[np.float64],
+    aperture_weight: NDArray[np.float64],
+    wavelengths_m: NDArray[np.float64],
+    extra_wavelengths_m: NDArray[np.float64],
+    wl_design_m: float,
+    positions_m: NDArray[np.float64],
+    base_amplitudes: NDArray[np.float64],
+) -> _PointingTerms:
+    """Star coupling, AO halo, and static speckle of an off-axis pointing.
+
+    The static speckle is the field one fixed screen (``static_speckle_seed``,
+    the same optics in every sweep cell) couples into each off-axis mode, by
+    direct overlap (``screen_coupled_field``): part of the star's static input
+    field (the acceptance's ``star_static_field``, tabulated on the detector
+    grid and ``extra_wavelengths_m``), which the retuned chip nulls with the
+    coherent star. What survives is its chromatic part that one chip setting
+    cannot follow, the calibration noise, and ``static_speckle_drift_fraction``
+    of it (``_pointing_payload``).
+
+    The halo is the first-order field the residual phase couples into the
+    off-axis mode (``phase_screen_coupling_variance``), with each AO term's
+    spatial PSD from ``ao.pyramid_wfs``. It is taken independent between
+    sub-apertures: for the servo-lag spectrum at Proxima b's 1.69 lambda/d the
+    translated aperture kernels of nearest neighbours (7.24 m) correlate at
+    about 0.3% along the offset and 3% across it. Its leak decorrelates with
+    the intensity correlation time of ``halo_intensity_correlation_time_s``
+    (frozen flow at the AO wind speed, all three terms; the WFS noise
+    decorrelates faster than frozen flow, so this is conservative for it).
+    The static wavefront allowance has no spectrum upstream; it is assigned
+    ``k^p`` on ``[static_speckle_k_low_m_inv, k_dm]`` (default ``p = -2``,
+    the slope of polishing and non-common-path errors, from
+    ``1 / D_telescope``). That spectrum is an assumption, and the speckle
+    scales with it.
+
+    Approximations. The static screen is evaluated at the stellar disk's
+    center and its field added to every disk point; each point would couple
+    the screen through its own overlap, which matters where the coherent
+    coupling has a zero inside the disk. The halo and the static field are
+    computed without the grating walk-off; that holds to first order with the
+    dispersion axis perpendicular to the offset
+    (``grating_dispersion_axis_offset_deg = 90``). The halo uses the
+    aperture-weighted mean diameter for every mode, so unequal diameters
+    straddling a coupling zero lose their per-aperture signs.
+    """
+
+    from nullsim.physics.offset_pointing import (
+        StaticStarField,
+        halo_intensity_correlation_time_s,
+        phase_screen_coupling_variance,
+        power_law_phase_psd,
+        power_law_phase_screen,
+        screen_coupled_field,
+    )
+    from nullsim.physics.ruilier_cassaing import pupil_mode_overlap
+    from nullsim.stages.ao.pyramid_wfs import _residual_spatial_spectra
+
+    weights = aperture_weight / float(np.sum(aperture_weight))
+    diameters = np.asarray(sub_diameters_m, dtype=np.float64)
+    d = float(weights @ diameters)
+    coherent_power_ratio = np.array(
+        [
+            sum(
+                float(np.sum(weights[diameters == dd])) * acceptance.star_power_ratio(float(dd), wl)
+                for dd in np.unique(diameters)
+            )
+            for wl in wavelengths_m
+        ]
+    )
+
+    ao = _wavefront_component_with(state, "residual_phase_variance_rad2")
+    ao_grid_m = np.asarray(ao["wavelength_grid_um"], dtype=np.float64) * 1.0e-6
+    residual = ao["residual_phase_variance_rad2"]
+    strehl = np.asarray(
+        ao.get("subaperture_strehl_ratio", ao.get("strehl_ratio")), dtype=np.float64
+    )
+    spectra = _residual_spatial_spectra(float(ao["actuator_pitch_m"]))
+    k_dm = spectra["temporal"][2]
+    k_low_static = params.static_speckle_k_low_m_inv
+    if k_low_static is None:
+        k_low_static = 1.0 / float(
+            _wavefront_component_with(state, "aperture_diameter_m")["aperture_diameter_m"]
+        )
+    spectra = {**spectra, "static": (params.static_speckle_psd_exponent, k_low_static, k_dm)}
+    offset_rad = math.hypot(*acceptance.pointing_rad)
+    iris = acceptance.iris_fraction
+
+    def strehl_at(wl: float) -> float:
+        return float(np.interp(wl, ao_grid_m, np.atleast_1d(strehl)))
+
+    def on_axis(wl: float) -> float:
+        """The star-centered coupled amplitude per incident light, no walk-off."""
+        rho = acceptance.pupil_to_mode_ratio(wl)
+        return math.sqrt(strehl_at(wl)) * float(
+            pupil_mode_overlap((0.0, 0.0), iris_fraction=iris, pupil_to_mode_ratio=rho).real
+        )
+
+    def term_psd(term: str, wl: float):
+        exponent, k_low, k_high = spectra[term]
+        variance = float(np.interp(wl, ao_grid_m, np.atleast_1d(residual[term])))
+        return power_law_phase_psd(variance, exponent, k_low, k_high), variance, k_high
+
+    nodes = np.unique(np.round(np.linspace(0, wavelengths_m.size - 1, min(_HALO_NODES, wavelengths_m.size))))
+    node_wl = wavelengths_m[nodes.astype(int)]
+    relative: dict[str, NDArray[np.float64]] = {}
+    for term in (*_HALO_TERMS, "static"):
+        values = []
+        for wl in node_wl:
+            psd, variance, k_high = term_psd(term, float(wl))
+            v = phase_screen_coupling_variance(
+                offset_rad * d / wl,
+                psd,
+                sub_diameter_m=d,
+                k_max_m_inv=min(k_high, _HALO_MAX_K_TIMES_D / d),
+                iris_fraction=iris,
+                pupil_to_mode_ratio=acceptance.pupil_to_mode_ratio(wl),
+            ) if variance > 0.0 else 0.0
+            values.append(v / on_axis(float(wl)) ** 2)
+        relative[term] = np.interp(wavelengths_m, node_wl, values)
+
+    halo_psds = [term_psd(t, wl_design_m)[0] for t in _HALO_TERMS]
+    halo_tau_s = halo_intensity_correlation_time_s(
+        offset_rad * d / wl_design_m,
+        lambda k: sum(psd(k) for psd in halo_psds),
+        sub_diameter_m=d,
+        k_max_m_inv=_HALO_MAX_K_TIMES_D / d,
+        wind_speed_m_s=_wind_speed_m_s(state, ao),
+        iris_fraction=iris,
+        pupil_to_mode_ratio=acceptance.pupil_to_mode_ratio(wl_design_m),
+    )
+
+    # The static screen: one draw over the whole pupil, so neighbours share
+    # its large scales. Extent four times the lowest frequency's period;
+    # pixels resolve both the sub-aperture and the DM cutoff.
+    mid = len(ao_grid_m) // 2
+    static_opd_m = math.sqrt(float(np.atleast_1d(residual["static"])[mid])) * ao_grid_m[mid] / (
+        2.0 * math.pi
+    )
+    extent = 4.0 / k_low_static
+    n_grid = int(2 ** math.ceil(math.log2(extent / min(d / 32.0, 0.5 / k_dm))))
+    unit_screen = power_law_phase_screen(
+        power_law_phase_psd(1.0, params.static_speckle_psd_exponent, k_low_static, k_dm),
+        extent_m=extent,
+        n_grid=n_grid,
+        seed=params.static_speckle_seed,
+    )
+    ap, bp = acceptance.pointing_rad
+
+    def speckle(wl: float) -> NDArray[np.complex128]:
+        return screen_coupled_field(
+            unit_screen * (2.0 * math.pi * static_opd_m / wl),
+            extent,
+            positions_m,
+            sub_diameter_m=d,
+            offset_lambda_over_d=(-ap * d / wl, -bp * d / wl),
+            iris_fraction=iris,
+            pupil_to_mode_ratio=acceptance.pupil_to_mode_ratio(wl),
+        ) / on_axis(wl)
+
+    table_wl = np.unique(np.concatenate([wavelengths_m, np.atleast_1d(extra_wavelengths_m)]))
+    speckled = replace(
+        acceptance,
+        star_static_field=StaticStarField(
+            wavelengths_m=tuple(float(w) for w in table_wl),
+            values=tuple(tuple(complex(v) for v in speckle(float(w))) for w in table_wl),
+        ),
+    )
+    star_factors = np.array(
+        [speckled.star_amplitude(0.0, 0.0, diameters, float(wl)) for wl in wavelengths_m]
+    )
+    b2 = np.asarray(base_amplitudes, dtype=np.float64) ** 2
+    return _PointingTerms(
+        acceptance=speckled,
+        star_factors=star_factors,
+        star_power_ratio=(np.abs(star_factors) ** 2 @ b2) / float(np.sum(b2)),
+        coherent_power_ratio=coherent_power_ratio,
+        halo_relative_variance={t: relative[t] for t in _HALO_TERMS},
+        static_relative_variance=relative["static"],
+        halo_correlation_time_s=halo_tau_s,
+        static_speckle_model=(
+            f"static WFE allowance ({static_opd_m * 1e9:.1f} nm) as one screen "
+            f"k^{params.static_speckle_psd_exponent:g} on [{k_low_static:.4g}, "
+            f"{k_dm:.4g}] cycles/m (assumed spectrum, seed "
+            f"{params.static_speckle_seed}), coupled by direct overlap at the disk "
+            "center, added to every disk point, and nulled with the star"
+        ),
+    )
+
+
+def _with_star_factors(
+    sensitivity: Mapping[str, Any], field: NDArray[np.complex128]
+) -> NDArray[np.complex128]:
+    """The MC's stellar field times the offset star's input factors
+    (``_STAR_FACTOR_KEY``, ``(n_wl, M)``, relative to the star-centered
+    coupled star), as an ``(n_az, n_wl, M)`` field."""
+
+    factors = sensitivity.get(_STAR_FACTOR_KEY)
+    if factors is None:
+        return field
+    f = np.asarray(field, dtype=np.complex128)
+    if f.ndim == 1:
+        f = f[np.newaxis, np.newaxis, :]
+    elif f.ndim == 2:
+        f = f[:, np.newaxis, :]
+    return f * np.asarray(factors, dtype=np.complex128)[np.newaxis]
+
+
+def _calibration_noise_leak(
+    u_stack: NDArray[np.complex128],
+    base_amplitudes: NDArray[np.float64],
+    spectro_idx: NDArray[np.intp],
+    mode_group_indices: NDArray[np.intp] | None,
+    *,
+    n_arms: int,
+    stellar_rate_hz: float,
+    calibration_time_s: float,
+    n_coefficients: int,
+) -> float:
+    """Spectro leak from nulling an estimated, not the true, stellar input field.
+
+    What the chip is assumed to know: its own unitary at every wavelength
+    exactly, and a fixed basis of ``n_coefficients`` spectral shapes, known
+    in advance, that spans each physical input's field across the band (the
+    subspace analysis of tests/physics/notes/offset_pointing.md needs two
+    for the planet-centered O2 field). What it estimates: the complex
+    coefficient of every shape at every physical input, from its own
+    bright-port photons over one calibration, quantum-limited (heterodyne,
+    ``E|da|^2 = 1`` photon per coefficient; an ideal measurement of only the
+    needed quadratures halves it), errors independent between coefficients
+    and inputs, no photons spent on probing beyond the calibration exposure.
+    Errors split over duplicated inputs in proportion to their amplitudes.
+    Nulling the estimate leaves ``n_coefficients sum_g |sum_{m in g} U_sm
+    b_m|^2 / sum_{m in g} b_m^2`` photons in the spectro ports per
+    calibration and arm, whatever the star's brightness. Returned as a
+    fraction of ``stellar_rate_hz`` (both arms) over the band:
+    ``n_arms n_coefficients G / (R T)``, ``G`` averaged over the band.
+    """
+
+    b = np.asarray(base_amplitudes, dtype=np.float64)
+    groups = np.arange(b.size) if mode_group_indices is None else np.asarray(mode_group_indices)
+    rows = np.asarray(u_stack)[np.asarray(spectro_idx)]  # (n_s, M, n_wl)
+    g_sum = 0.0
+    for g in np.unique(groups):
+        members = groups == g
+        proj = np.einsum("smk,m->sk", rows[:, members], b[members])
+        g_sum += np.sum(np.abs(proj) ** 2, axis=0) / float(np.sum(b[members] ** 2))
+    return float(
+        n_arms * n_coefficients * np.mean(g_sum) / (stellar_rate_hz * calibration_time_s)
+    )
+
+
+def _incoherent_port_leak(
+    stacks: Sequence[NDArray[np.complex128]],
+    field: NDArray[np.complex128],
+    mode_group_indices: NDArray[np.intp] | None,
+    port_indices: NDArray[np.intp],
+    variance: NDArray[np.float64],
+    *,
+    reference_power: float,
+    remove_mean: bool = False,
+) -> NDArray[np.float64]:
+    """Mean port leak of a fluctuation independent between physical inputs.
+
+    Input ``m`` of physical group ``g`` carries ``field_m z_g`` with
+    ``E|z_g|^2 = variance`` per bin and ``z_g`` shared by the duplicated
+    copies of one physical input, so the copies interfere:
+    ``sum_p sum_g |sum_{m in g} U_pm field_m|^2 variance``. With
+    ``remove_mean`` the ``z_g`` have covariance ``variance (I - J/n_g)``
+    (pistons referred to their mean), which subtracts
+    ``|sum_g sum_{m in g} U_pm field_m|^2 variance / n_g``. Divided by
+    ``reference_power`` and averaged over the transport states in ``stacks``
+    (static factors folded in). ``field`` is ``(M,)`` or ``(n_wl, M)``.
+    """
+
+    m = np.asarray(stacks[0]).shape[1]
+    groups = np.arange(m) if mode_group_indices is None else np.asarray(mode_group_indices)
+    one_hot = (groups[:, np.newaxis] == np.unique(groups)[np.newaxis, :]).astype(np.float64)
+    amp = np.asarray(field, dtype=np.complex128)
+    amp = np.broadcast_to(amp if amp.ndim == 2 else amp[np.newaxis], (np.asarray(stacks[0]).shape[2], m))
+    per_state = []
+    for u in stacks:
+        rows = np.asarray(u)[port_indices]  # (n_p, M, n_wl)
+        grouped = np.einsum("pmk,km,mg->pkg", rows, amp, one_hot)
+        leak = np.sum(np.abs(grouped) ** 2, axis=(0, 2))
+        if remove_mean:
+            leak = leak - np.sum(np.abs(np.sum(grouped, axis=2)) ** 2, axis=0) / one_hot.shape[1]
+        per_state.append(leak)
+    return np.mean(per_state, axis=0) / float(reference_power) * np.asarray(variance)
+
+
+def _unique_physical_positions(positions_m: NDArray[np.float64]) -> NDArray[np.float64]:
+    return np.unique(np.round(np.asarray(positions_m, dtype=np.float64)[:, :2], 9), axis=0)
+
+
+@lru_cache(maxsize=8)
+def _mean_referenced_raw_piston_psd(
+    positions_bytes: bytes, n: int, r0_m: float, outer_scale_m: float, wind_m_s: float, d_m: float
+) -> NDArray[np.float64]:
+    from nullsim.physics.chromatic_piston import mean_referenced_piston_psd_m2_per_hz
+
+    positions = np.frombuffer(positions_bytes, dtype=np.float64).reshape(n, 2)
+    return mean_referenced_piston_psd_m2_per_hz(
+        _CHROMATIC_FREQUENCY_HZ,
+        positions,
+        r0_500nm_m=r0_m,
+        outer_scale_m=outer_scale_m,
+        wind_speed_m_s=wind_m_s,
+        aperture_diameter_m=d_m,
+    )
+
+
+def _fringe_observability_payload(state: SimulationState) -> tuple[str, Mapping[str, Any]]:
+    """The tracker's observability payload, found as ``sensitivity.detection_curve``
+    finds it. Planet pointing and the chromatic piston need its pooled band
+    shares, so a missing payload raises rather than assuming this band tracks
+    alone."""
+
+    from nullsim.stages.sensitivity.detection_curve import _find_fringe_observability_payload
+
+    try:
+        return _find_fringe_observability_payload(state, "characterization.spectro")
+    except ValueError as exc:
+        raise ValueError(
+            "characterization.spectro: pointing = 'planet' and chromatic_piston "
+            "need the fringe tracker's per-band information shares "
+            "(pooled_band_information_share), published by an upstream "
+            "diagnostics.fringe_observability stage; none was found in the results."
+        ) from exc
+
+
+def _tracker_and_chromatic_terms(
+    state: SimulationState,
+    sensitivity: Mapping[str, Any],
+    params: Any,
+    *,
+    pointing: _PointingTerms | None,
+    star_centered_rate_by_wavelength_hz: NDArray[np.float64],
+    coupled_stellar_rate_hz: float,
+    positions_m: NDArray[np.float64],
+    sub_diameters_m: NDArray[np.float64],
+    wavelengths_m: NDArray[np.float64],
+    wl_design_m: float,
+    iris_fraction: float,
+) -> tuple[NDArray[np.float64] | None, _ChromaticPiston | None, dict[str, Any]]:
+    """Extra common-to-arms piston covariance of the retuned chip, its
+    chromatic piston, and diagnostics.
+
+    Tracker: with an off-axis pointing this chip contributes only its star
+    coupling ratio ``r`` of its pooled photons. The CRLB scales by
+    ``kappa = 1 / ((1 - s) + s r)`` with ``s`` this band's share of the pooled
+    Fisher information (``diagnostics.fringe_observability``), and the
+    covariance is re-solved through sensitivity's causal Wiener estimator (or
+    scaled by ``kappa`` for the other predictive models), each solution
+    bounded by sensitivity's piston RMS floor before differencing. The rescale is exact
+    only when this band's Fisher matrix is a multiple of the pooled one; the
+    general update is ``F' = F - F_b + r F_b`` before the temporal estimator,
+    and a retuned chip or the speckle can redistribute this band's
+    information between differential directions.
+
+    Chromatic piston (``physics.chromatic_piston.chromatic_piston_fractions``):
+    the tracker's achromatic correction, referred to the information-weighted
+    refractivity of the other pooled bands, leaves a fraction of the raw
+    atmospheric piston on this band; optional feed-forward of the dry term
+    from that estimate is one scalar trim at the design bin with a fractional
+    calibration error. This chip tracks the design-bin remainder on its own
+    starlight with the causal Wiener error plus the tracker loop latency's
+    structure function. Its sensor is ideal: each physical input's phase is
+    measured with variance one over the photons that input delivers (the
+    detected coupled stellar rate of both arms over the inputs), so every
+    unit differential direction has noise density ``2 (lambda / 2 pi)^2 n /
+    R``. The raw piston is the pupil-mean-referenced von Karman spectrum of
+    the sub-apertures (through the iris when one is set) under frozen flow,
+    whose per-aperture value is ``(n - 1) / n`` of a unit differential
+    direction's. The dispersion slope across the band is untracked.
+    """
+
+    from nullsim.physics.chromatic_piston import (
+        chromatic_piston_fractions,
+        ciddor_refractivity,
+    )
+    from nullsim.physics.fringe_tracking import (
+        causal_wiener_dc_error_density,
+        causal_wiener_mmse,
+        half_variance_frequency_hz,
+        structure_function,
+    )
+    from nullsim.stages.sensitivity.detection_curve import (
+        _causal_wiener_covariance_m2,
+        _floor_piston_covariance_m2,
+    )
+
+    stage = "characterization.spectro"
+    shared = _optional_matrix(sensitivity.get("shared_piston_opd_covariance_m2"))
+    if shared is None:
+        shared = _optional_matrix(sensitivity.get("ao_piston_opd_covariance_m2"))
+    obs_name, obs = _fringe_observability_payload(state)
+    shares = np.asarray(obs.get("pooled_band_information_share", ()), dtype=np.float64)
+    is_current = np.asarray(obs.get("pooled_band_is_current", ()), dtype=bool)
+    diag: dict[str, Any] = {}
+    delta: NDArray[np.float64] | None = None
+    tracker_var_m2 = tracker_bw_hz = None
+
+    if pointing is not None:
+        rates = np.asarray(star_centered_rate_by_wavelength_hz, dtype=np.float64)
+        r = float(rates @ pointing.star_power_ratio / np.sum(rates))
+        s_band = float(shares[is_current].sum()) if shares.size else 1.0
+        # (1 - s) + s r, not 1 - s (1 - r): the latter rounds to zero for s = 1
+        # and r below machine epsilon.
+        information = (1.0 - s_band) + s_band * r
+        if information <= 0.0:
+            raise ValueError(
+                f"{stage}: the offset pointing leaves the fringe tracker no "
+                f"information (this band carries share {s_band:.3g} of the pooled "
+                f"tracker information and couples star power ratio {r:.3g}); "
+                "point closer to the star or pool another tracker band."
+            )
+        kappa = 1.0 / information
+        piston_diag = sensitivity.get("ao_piston_residual") or {}
+        model = piston_diag.get("fringe_observability_predictive_model")
+        crlb = obs.get("piston_crlb_covariance_m2")
+        if model == "causal_wiener" and crlb is not None:
+            crlb = np.asarray(crlb, dtype=np.float64)
+            # Sensitivity's RMS floor bounds each solution on its own before
+            # they are differenced; scaling the difference by the base floor
+            # scale would magnify a binding floor.
+            floor_nm = float(piston_diag.get("fringe_observability_floor_nm", 0.0))
+            base_w, _ = _causal_wiener_covariance_m2(
+                state=state, payload=dict(obs), covariance_m2=crlb,
+                temporal_sample_time_s=None, stage_name=stage,
+            )
+            scaled_w, scaled_diag = _causal_wiener_covariance_m2(
+                state=state, payload=dict(obs), covariance_m2=kappa * crlb,
+                temporal_sample_time_s=None, stage_name=stage,
+            )
+            base_w, _ = _floor_piston_covariance_m2(base_w, floor_nm)
+            scaled_w, _ = _floor_piston_covariance_m2(scaled_w, floor_nm)
+            scale = float(piston_diag.get("ao_piston_scale", 1.0)) ** 2
+            delta = scale * (scaled_w - base_w)
+            tracker_var_m2 = scale * float(np.trace(scaled_w))
+            tracker_bw_hz = float(scaled_diag["fringe_observability_causal_wiener_bandwidth_hz"])
+            method = "causal Wiener re-solved at kappa x CRLB"
+        elif shared is not None:
+            delta = (kappa - 1.0) * shared
+            method = f"{model or 'published'} covariance scaled by kappa"
+        else:
+            method = "scalar piston RMS scaled by sqrt(kappa)"
+        diag.update({
+            "tracker_band_information_share": s_band,
+            "tracker_band_information_share_source": (
+                f"results.{obs_name}.pooled_band_information_share"
+                if shares.size
+                else f"results.{obs_name}: unpooled tracker, this band is the only tracker"
+            ),
+            "tracker_information_scale": float(kappa),
+            "tracker_piston_rescale_method": method,
+            "tracker_piston_delta_rms_nm": (
+                None if delta is None
+                else float(math.sqrt(max(np.trace(delta), 0.0) / delta.shape[0]) * 1.0e9)
+            ),
+        })
+
+    chromatic = None
+    if params.chromatic_piston:
+        others = ~is_current if shares.size else np.zeros(0, dtype=bool)
+        if not np.any(others):
+            raise ValueError(
+                "characterization.spectro: chromatic_piston needs pooled tracker "
+                "bands other than this one (diagnostics.fringe_observability "
+                "simultaneous_science_band_specs)."
+            )
+        centers_m = np.asarray(obs["pooled_band_center_um"], dtype=np.float64)[others] * 1.0e-6
+        w = shares[others]
+        tracked, slope, ff_error = chromatic_piston_fractions(
+            wavelengths_m,
+            wl_design_m,
+            centers_m,
+            w,
+            water_fraction=params.chromatic_piston_water_fraction,
+            feed_forward=params.chromatic_piston_feed_forward,
+            feed_forward_error=params.chromatic_piston_feed_forward_error,
+        )
+        # The von Karman piston is path at 500 nm; the tracked path is at N_t.
+        to_tracked = float(np.average(ciddor_refractivity(centers_m), weights=w)) / float(
+            ciddor_refractivity(500.0e-9)
+        )
+        atmosphere = _wavefront_component_with(state, "r0_500nm_m")
+        r0 = float(atmosphere["r0_500nm_m"]) * float(atmosphere.get("airmass", 1.0)) ** -0.6
+        positions = _unique_physical_positions(positions_m)
+        n_phys = positions.shape[0]
+        raw_psd = _mean_referenced_raw_piston_psd(
+            np.ascontiguousarray(positions).tobytes(), n_phys, r0,
+            float(atmosphere["L0_m"]), float(atmosphere["wind_speed_m_s"]),
+            float(np.mean(sub_diameters_m)) * float(iris_fraction),
+        )
+        f = _CHROMATIC_FREQUENCY_HZ
+        mode_psd = raw_psd * to_tracked**2 * n_phys / (n_phys - 1.0)
+        noise = (wl_design_m / (2.0 * math.pi)) ** 2 * 2.0 * n_phys / max(
+            coupled_stellar_rate_hz, 1.0e-300
+        )
+        ft = _latest_fringe_tracking_payload(state) or {}
+        latency_s = float(ft.get("loop_latency_s", 0.0) or 0.0)
+        psd = tracked**2 * mode_psd
+        tracked_m2 = causal_wiener_mmse(f, psd, noise) + (
+            structure_function(f, psd, latency_s) if latency_s > 0.0 else 0.0
+        )
+        mode_var = float(np.trapezoid(mode_psd, f) + f[0] * mode_psd[0])
+        chromatic = _ChromaticPiston(tracked_m2=float(tracked_m2), slope_m2=slope**2 * mode_var)
+        chrom_cov = None
+        if shared is not None:
+            n = shared.shape[0]
+            chrom_cov = tracked_m2 * (np.eye(n) - np.full((n, n), 1.0 / n))
+            delta = chrom_cov if delta is None else delta + chrom_cov
+        if tracker_var_m2 is not None and tracker_bw_hz:
+            # One piston leg: the re-solved tracker residual and the chromatic
+            # residual, variance-weighted harmonically (sigma^2 / (2 f T)).
+            chrom_var = tracked_m2 * (n_phys - 1.0)
+            density = causal_wiener_dc_error_density(float(psd[0]), noise)
+            chrom_bw = tracked_m2 / density if density > 0.0 else math.inf
+            tracker_bw_hz = (tracker_var_m2 + chrom_var) / (
+                tracker_var_m2 / tracker_bw_hz + chrom_var / chrom_bw
+            )
+        diag.update({
+            "chromatic_piston_feed_forward": bool(params.chromatic_piston_feed_forward),
+            "chromatic_piston_feed_forward_error": float(params.chromatic_piston_feed_forward_error),
+            "chromatic_piston_fraction": float(tracked),
+            "chromatic_piston_feed_forward_error_fraction": float(ff_error),
+            "chromatic_piston_slope_fraction_per_wavelength": slope.astype(np.float64),
+            "chromatic_piston_raw_rms_nm": math.sqrt(mode_var * (n_phys - 1.0) / n_phys) * 1.0e9,
+            "chromatic_piston_untracked_rms_nm": (
+                tracked * math.sqrt(mode_var * (n_phys - 1.0) / n_phys) * 1.0e9
+            ),
+            "chromatic_piston_feed_forward_error_rms_nm": (
+                ff_error * math.sqrt(mode_var * (n_phys - 1.0) / n_phys) * 1.0e9
+            ),
+            "chromatic_piston_residual_rms_nm": math.sqrt(tracked_m2 * (n_phys - 1.0) / n_phys) * 1.0e9,
+            "chromatic_piston_slope_rms_nm_per_wavelength": (
+                np.sqrt(chromatic.slope_m2 * (n_phys - 1.0) / n_phys) * 1.0e9
+            ),
+            "chromatic_piston_half_variance_frequency_hz": half_variance_frequency_hz(f, raw_psd),
+            "chromatic_piston_tracking_rate_per_input_hz": float(coupled_stellar_rate_hz / n_phys),
+            "chromatic_piston_latency_s": latency_s,
+        })
+    if tracker_bw_hz:
+        diag["tracker_piston_bandwidth_hz"] = float(tracker_bw_hz)
+    return delta, chromatic, diag
+
+
+def _with_pointing_terms(
+    sensitivity: Mapping[str, Any],
+    *,
+    pointing: _PointingTerms | None,
+    chromatic: _ChromaticPiston | None,
+    piston_delta_m2: NDArray[np.float64] | None,
+    tracker_diag: Mapping[str, Any],
+) -> dict[str, Any]:
+    """A copy of the sensitivity payload carrying this stage's extra MC inputs:
+    the halo's relative RMS and bandwidth, the star's input factors, and the
+    extra piston of the retuned tracker and the chromatic piston. The extra
+    covariance goes on every published covariance the MC may draw from, and
+    the chromatic part also on the scalar piston RMS (with the tracker's
+    ``sqrt(kappa)`` when no covariance exists); the MC uses a covariance
+    when one is set, so either path counts it once. The piston leg's
+    bandwidth follows the re-solved tracker."""
+
+    out = dict(sensitivity)
+    rms = np.asarray(
+        _optional_array_or_scalar(out.get("ao_piston_opd_rms_per_sub_m"), default=0.0),
+        dtype=np.float64,
+    )
+    if str(tracker_diag.get("tracker_piston_rescale_method", "")).startswith("scalar"):
+        rms = rms * math.sqrt(float(tracker_diag["tracker_information_scale"]))
+    if chromatic is not None:
+        rms = np.sqrt(rms**2 + chromatic.tracked_m2)
+    out["ao_piston_opd_rms_per_sub_m"] = rms
+    if pointing is not None:
+        out[_HALO_RELATIVE_RMS_KEY] = np.sqrt(sum(pointing.halo_relative_variance.values()))
+        out[_HALO_BANDWIDTH_KEY] = float(pointing.halo_bandwidth_hz)
+        out[_STAR_FACTOR_KEY] = pointing.star_factors
+    if piston_delta_m2 is not None:
+        n = piston_delta_m2.shape[0]
+        for key in ("ao_piston_opd_covariance_m2", "shared_piston_opd_covariance_m2"):
+            m = _optional_matrix(out.get(key))
+            if m is not None and m.shape == (n, n):
+                out[key] = m + piston_delta_m2
+        joint = _optional_matrix(out.get("total_piston_opd_covariance_m2_joint"))
+        if joint is not None and joint.shape[0] % n == 0:
+            k = joint.shape[0] // n
+            out["total_piston_opd_covariance_m2_joint"] = joint + np.tile(piston_delta_m2, (k, k))
+    bw = tracker_diag.get("tracker_piston_bandwidth_hz")
+    bw_diag = out.get("effective_systematic_bandwidth_diagnostics")
+    if bw and isinstance(bw_diag, Mapping) and bw_diag.get("f_piston_hz") is not None:
+        out["effective_systematic_bandwidth_diagnostics"] = {
+            **bw_diag, "f_piston_hz": float(bw), "piston_fast_bandwidth_hz": float(bw),
+        }
+    return out
+
+
+def _pointing_payload(
+    *,
+    params: Any,
+    acceptance: ModeAcceptance | None,
+    pointing: _PointingTerms | None,
+    incoherent: Mapping[str, NDArray[np.float64]],
+    rate_weights: NDArray[np.float64],
+    coherent_static_leak: float,
+    nulled_static_per_wl: NDArray[np.float64],
+    extra_static: Mapping[str, NDArray[np.float64]],
+    null_reference_ratio: float,
+    coupled_stellar_rate_hz: float,
+    halo_mc_floor: float | None,
+    tracker_diag: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Budget lines of the pointing and chromatic piston terms.
+
+    Every leak fraction is spectro-port power over the star-centered coupled
+    star (the stage's ``detected_stellar_rate_hz``), the normalization of
+    ``spectro_leak_fraction``; it stays finite wherever the planet sits. The
+    halo and tracked chromatic piston lines are analytic means that the MC
+    (in ``realized_spectro_floor``) also carries; the chromatic slope line is
+    not in the MC. The static speckle is part of the star's field the chip
+    nulls, so after nulling it is inside ``spectro_nulled_static_leak_fraction``
+    (the whole star's static leak) and cannot be separated from the coherent
+    part: the chip nulls their sum, not each. ``_unnulled`` is what a chip
+    ignorant of it would leak (the ensemble mean). Drift and calibration
+    noise are static leak.
+    """
+
+    def band(values: NDArray[np.float64]) -> float:
+        return float(rate_weights @ values)
+
+    out: dict[str, Any] = {
+        "pointing": params.pointing,
+        "leak_fraction_reference": "star-centered coupled star (detected_stellar_rate_hz)",
+        **tracker_diag,
+    }
+    if pointing is not None:
+        halo = sum(incoherent[t] for t in _HALO_TERMS)
+        out.update({
+            "pointing_offset_mas": tuple(v / _RAD_PER_MAS for v in acceptance.pointing_rad),
+            "grating_dispersion_axis_offset_deg": float(params.grating_dispersion_axis_offset_deg),
+            "star_coupling_ratio_per_wavelength": pointing.star_power_ratio.copy(),
+            "star_coupling_ratio": band(pointing.star_power_ratio),
+            "star_coherent_coupling_ratio_per_wavelength": pointing.coherent_power_ratio.copy(),
+            "star_coherent_coupling_ratio": band(pointing.coherent_power_ratio),
+            "detected_coupled_stellar_rate_hz": float(coupled_stellar_rate_hz),
+            # null_floor and the optimizer's constraint margins are relative
+            # to this multiple of the star-centered star (the band-mean
+            # coupled star), so a config's null_floor keeps its meaning.
+            "null_floor_reference_ratio": float(null_reference_ratio),
+            "spectro_nulled_static_leak_fraction": float(coherent_static_leak),
+            "spectro_nulled_static_leak_fraction_per_wavelength": nulled_static_per_wl.copy(),
+            "spectro_halo_leak_fraction_per_wavelength": halo,
+            "spectro_halo_leak_fraction": band(halo),
+            "spectro_halo_leak_fraction_by_term": {t: band(incoherent[t]) for t in _HALO_TERMS},
+            "spectro_halo_leak_fraction_mc": halo_mc_floor,
+            "halo_correlation_time_s": float(pointing.halo_correlation_time_s),
+            "halo_bandwidth_hz": float(pointing.halo_bandwidth_hz),
+            "spectro_static_speckle_leak_fraction_unnulled_per_wavelength": (
+                incoherent["static"].copy()
+            ),
+            "spectro_static_speckle_leak_fraction_unnulled": band(incoherent["static"]),
+            "spectro_static_speckle_drift_leak_fraction": band(extra_static["drift"]),
+            "static_speckle_drift_fraction": float(params.static_speckle_drift_fraction),
+            "spectro_calibration_noise_leak_fraction": band(extra_static["calibration"]),
+            "calibration_time_s": float(params.calibration_time_s),
+            "calibration_n_spectral_coefficients": int(params.calibration_n_spectral_coefficients),
+            "static_speckle_model": pointing.static_speckle_model,
+            "pointing_model": (
+                "Single-mode acceptance centered on the planet, every field "
+                "referred to the star-centered coupled star: coherent star "
+                "c(-p)/c(0) common to all sub-apertures (Ruilier overlap with "
+                "grating walk-off, mode size fixed at the design wavelength) "
+                "plus the static speckle of one drawn screen, nulled together; "
+                "the AO halo an independent per-sub-aperture field "
+                "(phase_screen_coupling_variance) decorrelating with the "
+                "frozen-flow intensity correlation time; the grating sky-tilt "
+                "decenter jitter is superseded by the halo."
+            ),
+        })
+    if params.chromatic_piston:
+        out["spectro_chromatic_piston_leak_fraction_per_wavelength"] = incoherent["chromatic"].copy()
+        out["spectro_chromatic_piston_leak_fraction"] = band(incoherent["chromatic"])
+        out["spectro_chromatic_piston_slope_leak_fraction_per_wavelength"] = (
+            incoherent["chromatic_slope"].copy()
+        )
+        out["spectro_chromatic_piston_slope_leak_fraction"] = band(incoherent["chromatic_slope"])
+    return out
 
 
 def _snr_limited_max_spectral_resolution(
@@ -1498,7 +2605,10 @@ def _retuned_servo_bw_split(
         sensitivity.get("scintillation_index_per_sub"), default=0.0,
     )
     has_scint = bool(np.any(np.asarray(raw_scint, dtype=np.float64) > 0.0))
-    if has_scint:
+    # Grating coupler jitter rides in the amplitude leg at its bandwidth, as in
+    # sensitivity (same limitations: tied to the amplitude servo settings,
+    # and the piston-grating beat has no bandwidth of its own).
+    if has_scint or sensitivity.get("grating_jitter_log_basis_per_arm") is not None:
         v_amp = _leg_variance(
             include_piston=False,
             include_fiber=False,
@@ -1506,6 +2616,18 @@ def _retuned_servo_bw_split(
         )
     else:
         v_amp = 0.0
+    # The AO halo of an off-axis pointing decorrelates as the residual screen
+    # moves across the mode's acceptance (_HALO_BANDWIDTH_KEY).
+    v_halo = (
+        _leg_variance(
+            include_piston=False,
+            include_fiber=False,
+            include_amplitude=False,
+            include_halo=True,
+        )
+        if sensitivity.get(_HALO_RELATIVE_RMS_KEY) is not None
+        else 0.0
+    )
     v_cross = 0.0
     if has_fiber_split:
         v_pf = _leg_variance(
@@ -1643,13 +2765,17 @@ def _retuned_servo_bw_split(
         f_cross_hz=f_cross_resolved,
         piston_static_variance_fraction=piston_static_frac,
         piston_fast_bandwidth_hz=piston_fast_bw_hz,
+        extra_legs=(
+            ((v_halo, float(sensitivity[_HALO_BANDWIDTH_KEY])),) if v_halo > 0.0 else ()
+        ),
     )
     # The split's fraction is relative to its leg sum; publish the static
     # share of the whole retuned fluctuation variance, as sensitivity does.
     return replace(
         split,
         static_variance_fraction=mc.share_of_total(
-            split.static_variance_fraction * (v_piston + v_amp + v_fiber + v_cross)
+            split.static_variance_fraction
+            * (v_piston + v_amp + v_fiber + v_cross + v_halo)
         ),
     )
 
@@ -1817,6 +2943,7 @@ class _RetunedArmMC:
         include_fiber: bool,
         include_amplitude: bool,
         include_common_local_cross: bool = True,
+        include_halo: bool = False,
     ) -> float:
         leg_details = [
             _realized_spectro_floor_detail_for_stack(
@@ -1836,6 +2963,7 @@ class _RetunedArmMC:
                 include_amplitude=include_amplitude,
                 include_fiber_phase_noise=False,
                 include_common_local_cross=include_common_local_cross,
+                include_halo=include_halo,
             )
             for arm_idx in range(self.n_arms)
         ]
@@ -1922,6 +3050,7 @@ def _retuned_arm_mc(
             fields = [base] * n_arms
     if len(realized_floor_details) != len(mc_u_stacks):
         return None
+    fields = [_with_star_factors(sensitivity, f) for f in fields]
     arm_share_wl, arm_weights, arm_cond_rate_wl = _chromatic_arm_rate_split(
         state, arms, detected_stellar_rate_by_wavelength_hz,
     )
@@ -2344,10 +3473,16 @@ def _disk_leak_per_wl_vs_diameter(
     subaperture_shape: Literal["circle", "sector"],
     sector_bisector_angles_rad: NDArray[np.float64] | None,
     sector_design_wavelength_m: float | None,
+    acceptance: ModeAcceptance | None = None,
+    star_point_factors: NDArray[np.complex128] | None = None,
     scene_diameter_mas: float | None,
 ) -> tuple[NDArray[np.float64], NDArray[np.intp]]:
     """Static spectro leak per wavelength vs stellar diameter, ``(n_chips, n_d, n_wl)``,
     and the disk quadrature used at each diameter.
+
+    ``star_point_factors`` (``(n_wl, M)``, an offset pointing) is the point
+    star's field over ``base_amplitudes``; the disk rebuilds its own fields
+    from ``acceptance``. Every leak is relative to ``sum(base^2)``.
 
     Each chip is ``(arm_az_stacks, arms)``: per arm, the transport-state
     stacks the stage evaluated, with the arm weights it combined them with.
@@ -2415,6 +3550,7 @@ def _disk_leak_per_wl_vs_diameter(
                 subaperture_shape=subaperture_shape,
                 sector_bisector_angles_rad=sector_bisector_angles_rad,
                 sector_design_wavelength_m=sector_design_wavelength_m,
+                acceptance=acceptance,
             )
         return grid
 
@@ -2422,8 +3558,12 @@ def _disk_leak_per_wl_vs_diameter(
         [quadrature_for(float(d)) for d in diameters_mas], dtype=np.intp,
     ).reshape(-1, 2)
 
-    on_axis = np.asarray(base_amplitudes, dtype=np.complex128)
-    on_axis_total = float(np.sum(np.abs(on_axis) ** 2))
+    on_axis = np.broadcast_to(
+        np.asarray(base_amplitudes, dtype=np.complex128)
+        * (1.0 if star_point_factors is None else np.asarray(star_point_factors)),
+        (wavelengths_m.size, np.asarray(base_amplitudes).size),
+    )
+    on_axis_total = float(np.sum(np.asarray(base_amplitudes, dtype=np.float64) ** 2))
 
     def leak(
         u: NDArray[np.complex128], diameter_mas: float, n_radial_d: int, n_pa_d: int,
@@ -2431,7 +3571,7 @@ def _disk_leak_per_wl_vs_diameter(
         if diameter_mas <= 0.0:
             out = np.empty(wavelengths_m.size, dtype=np.float64)
             for index in range(wavelengths_m.size):
-                power = np.abs(u[:, :, index] @ on_axis) ** 2
+                power = np.abs(u[:, :, index] @ on_axis[index]) ** 2
                 out[index] = float(np.sum(power[spectro_idx])) / on_axis_total
             return out
         return spectro_disk_leak_from_stack(
@@ -2447,6 +3587,7 @@ def _disk_leak_per_wl_vs_diameter(
             subaperture_shape=subaperture_shape,
             sector_bisector_angles_rad=sector_bisector_angles_rad,
             sector_design_wavelength_m=sector_design_wavelength_m,
+            acceptance=acceptance,
         )[1]
 
     def mean_over(values: list[NDArray[np.float64]]) -> NDArray[np.float64]:
@@ -2602,6 +3743,9 @@ def _optimizer_disk_surfaces(
     subaperture_shape: Literal["circle", "sector"],
     sector_bisector_angles_rad: NDArray[np.float64] | None,
     sector_design_wavelength_m: float | None,
+    acceptance: ModeAcceptance | None = None,
+    star_point_factors: NDArray[np.complex128] | None = None,
+    null_reference_ratio: float = 1.0,
     scene_diameter_mas: float | None,
 ) -> tuple[NDArray[np.float64], NDArray[np.intp], NDArray[np.float64]]:
     """Disk responses at the optimizer's wavelengths, one row per chip.
@@ -2616,7 +3760,9 @@ def _optimizer_disk_surfaces(
     (``disk_weighting='physical'`` with disk rows on), otherwise the
     configured rows (on-axis only, or the equalized proxy with its own
     reference power) rebuilt at each diameter, which for on-axis-only
-    optimization does not depend on the diameter.
+    optimization does not depend on the diameter. ``physical`` is relative to
+    the star-centered coupled star, ``constraint`` to ``null_reference_ratio``
+    times it, the reference ``null_floor`` is held to.
     """
 
     grid = opt_grids[0]
@@ -2637,6 +3783,8 @@ def _optimizer_disk_surfaces(
             subaperture_shape=subaperture_shape,
             sector_bisector_angles_rad=sector_bisector_angles_rad,
             sector_design_wavelength_m=sector_design_wavelength_m,
+            acceptance=acceptance,
+            star_point_factors=star_point_factors,
             scene_diameter_mas=scene_diameter_mas,
         )
     if (
@@ -2644,10 +3792,10 @@ def _optimizer_disk_surfaces(
         and params.disk_n_rings > 0
         and params.disk_n_azimuths > 0
     ):
-        return physical, quadrature, physical
+        return physical, quadrature, physical / null_reference_ratio
 
     reference_power = (
-        float(np.sum(np.asarray(base_amplitudes, dtype=np.float64) ** 2))
+        float(np.sum(np.asarray(base_amplitudes, dtype=np.float64) ** 2)) * null_reference_ratio
         if disk_weighting == "physical"
         else None
     )
@@ -2672,6 +3820,7 @@ def _optimizer_disk_surfaces(
                     subaperture_shape=subaperture_shape,
                     sector_bisector_angles_rad=sector_bisector_angles_rad,
                     sector_design_wavelength_m=sector_design_wavelength_m,
+                    acceptance=acceptance,
                 ),
                 arms_rows,
                 int(wl_bin),
@@ -3041,27 +4190,62 @@ def _awg_spectrograph_payload(
     sky_rate_hz_per_spectro_port: float,
     snr_limited_max_r: float,
     n_pol_arms: int = 1,
+    wavelengths_m: NDArray[np.float64] | None = None,
 ) -> tuple[float, dict[str, Any]]:
+    """AWG spectrograph metrics. With ``awg_window_um`` the window must lie on
+    the detector grid (bin edges of ``wavelengths_m``), and its rates are the
+    band's scaled by the window's share of the band width: flat-density
+    estimates, not the resolved spectrum (characterization.hdc_ccf
+    integrates the resolved products over the same window)."""
+
     awg_resolving_power = (
         float(params.awg_resolving_power)
         if params.awg_resolving_power is not None
         else _DEFAULT_AWG_RESOLVING_POWER
     )
     n_arms = max(int(n_pol_arms), 1)
+    # A window disperses its own span: its centre and its share of the band.
+    # The share scales the band-total rates as a flat spectrum would;
+    # characterization.hdc_ccf redistributes them with the real shapes.
+    band_lambda_m = wl_design_m
+    dispersed_fraction = params.awg_free_spectral_range_fraction
+    if params.awg_window_um is not None:
+        lo_m, hi_m = (float(v) * 1.0e-6 for v in params.awg_window_um)
+        # One set of detector edges gives both the validation span and the
+        # share's denominator.
+        if wavelengths_m is not None and np.size(wavelengths_m) > 1:
+            widths_m = _bandwidth_per_bin_um(tuple(float(w) for w in wavelengths_m))
+            band_lo_m = float(wavelengths_m[0] - 0.5 * widths_m[0])
+            band_hi_m = float(wavelengths_m[-1] + 0.5 * widths_m[-1])
+        else:
+            center_m = wl_design_m if wavelengths_m is None else float(np.ravel(wavelengths_m)[0])
+            band_lo_m = center_m - 0.5 * band_bandwidth_m
+            band_hi_m = center_m + 0.5 * band_bandwidth_m
+        if lo_m < band_lo_m * (1.0 - 1.0e-9) or hi_m > band_hi_m * (1.0 + 1.0e-9):
+            raise ValueError(
+                f"characterization.spectro awg_window_um {params.awg_window_um} "
+                f"lies outside the detector band [{band_lo_m * 1e6:.5g}, "
+                f"{band_hi_m * 1e6:.5g}] um."
+            )
+        band_lambda_m = 0.5 * (lo_m + hi_m)
+        band_bandwidth_m = band_hi_m - band_lo_m
+        # A full-grid window passes the tolerance above but can exceed 1 by
+        # roundoff, which the AWG model rejects.
+        dispersed_fraction = min((hi_m - lo_m) / band_bandwidth_m, 1.0)
     awg = awg_spectrum(
         planet_rate_total_hz=planet_signal_rate_hz,
         leakage_rate_total_hz=leakage_rate_hz,
         sky_rate_total_hz=(sky_rate_hz_per_spectro_port * params.n_spectro_ports),
         throughput=params.awg_throughput,
         resolving_power=awg_resolving_power,
-        band_lambda_m=wl_design_m,
+        band_lambda_m=band_lambda_m,
         band_bandwidth_m=band_bandwidth_m,
         integration_time_s=integration_time_s,
         dark_rate_hz_per_pixel=params.n_dark_count_hz * n_arms,
         n_detector_pixels_per_bin=(
             params.n_spectro_pixels * params.n_spectro_ports
         ),
-        free_spectral_range_fraction=params.awg_free_spectral_range_fraction,
+        free_spectral_range_fraction=dispersed_fraction,
         order=params.awg_order,
         pixels_per_resolution_element=params.awg_pixels_per_resolution_element,
         null_instability=null_instability,
@@ -3080,6 +4264,12 @@ def _awg_spectrograph_payload(
         "awg_total_planet_rate_hz": float(awg_payload["total_planet_rate_hz"]),
         "awg_total_leakage_rate_hz": float(awg_payload["total_leakage_rate_hz"]),
         "awg_total_sky_rate_hz": float(awg_payload["total_sky_rate_hz"]),
+        "awg_rate_model": (
+            "band rates at flat spectral density"
+            if params.awg_window_um is None
+            else "window rates = band rates x window width / band width "
+            "(flat-density estimate; characterization.hdc_ccf resolves the window)"
+        ),
         "awg": awg_payload,
     }
 
@@ -3318,6 +4508,7 @@ def _realized_spectro_floor_detail_for_stack(
     include_amplitude: bool = True,
     include_fiber_phase_noise: bool = True,
     include_common_local_cross: bool = True,
+    include_halo: bool = True,
 ) -> dict[str, Any]:
     """Return per-arm retuned dynamic floor detail for exact multi-arm combination."""
 
@@ -3336,6 +4527,7 @@ def _realized_spectro_floor_detail_for_stack(
         include_amplitude=include_amplitude,
         include_fiber_phase_noise=include_fiber_phase_noise,
         include_common_local_cross=include_common_local_cross,
+        include_halo=include_halo,
     )
     override_extra = _spectro_override_extra(
         sensitivity=sensitivity,
@@ -3583,6 +4775,40 @@ def _mc_piston_opd_covariance_m2(
     )
 
 
+def _grating_jitter_for_arm(
+    sensitivity: Mapping[str, Any], arm_index: int, n_modes: int, n_wl: int
+) -> tuple[NDArray[np.complex128] | None, NDArray[np.complex128] | None, int | None]:
+    """Sensitivity's grating coupler jitter basis for one arm, with its stream.
+
+    The same basis, Hessian, and seed as sensitivity's realized-null MC, so
+    the retuned spectro port sees the same per-sub-aperture tilt draws. The
+    basis multiplies the chip input field, so it is independent of the chip.
+    """
+
+    per_arm = sensitivity.get("grating_jitter_log_basis_per_arm")
+    if per_arm is None:
+        return None, None, None
+    basis = np.asarray(per_arm, dtype=np.complex128)[int(arm_index)].copy()
+    if basis.shape[1:] != (n_wl, n_modes):
+        raise ValueError(
+            "characterization: sensitivity grating_jitter_log_basis_per_arm has "
+            f"per-arm shape {basis.shape}; expected (n_terms, {n_wl}, {n_modes})."
+        )
+    hessian = np.asarray(
+        sensitivity["grating_jitter_log_hessian_per_arm"], dtype=np.complex128
+    )[int(arm_index)].copy()
+    if sensitivity.get(_HALO_RELATIVE_RMS_KEY) is not None:
+        # An off-axis mode's sky-tilt response is the full overlap, which the
+        # halo carries (phase_screen_coupling_variance); the coupler's
+        # Gaussian decenter term is its on-axis approximation. Keep the draws
+        # (zeroed rows) so the pupil-shear term sees the same stream.
+        k = JITTER_TERMS.index("sky_tilt_decenter")
+        basis[k] = 0.0
+        hessian[k, :] = 0.0
+        hessian[:, k] = 0.0
+    return basis, hessian, int(sensitivity["grating_jitter_seed"])
+
+
 def _retuned_spectro_dynamic_floor(
     *,
     sensitivity: dict[str, Any],
@@ -3599,8 +4825,14 @@ def _retuned_spectro_dynamic_floor(
     include_amplitude: bool = True,
     include_fiber_phase_noise: bool = True,
     include_common_local_cross: bool = True,
+    include_halo: bool = True,
 ) -> tuple[float, float, Any, NDArray[np.float64] | None] | None:
     """Return the retuned port's band leakage statistics.
+
+    With a characterization pointing (``_with_pointing_terms``), the AO halo the
+    off-axis modes collect is an additive field (``include_halo``), and every
+    leak is referred to the star-centered coupled star (the MC's
+    ``reference_power``), not to the much weaker offset star.
 
     Returns ``(floor, var_mc, mc, band_samples)``. Both use per-realization
     band leakage ``L_r = sum_k w_k N_kr`` with ``w`` the normalized detected
@@ -3660,6 +4892,11 @@ def _retuned_spectro_dynamic_floor(
         if include_fiber_phase_noise
         else 0.0
     )
+    jitter_basis, jitter_hessian, jitter_seed = (
+        _grating_jitter_for_arm(sensitivity, arm_index, n_modes, wavelengths_m.size)
+        if include_amplitude
+        else (None, None, None)
+    )
     base_seed = _mc_seed(sensitivity)
     joint_seed = (
         None
@@ -3676,6 +4913,27 @@ def _retuned_spectro_dynamic_floor(
         )
     else:
         stellar_field_mc = np.asarray(base_amplitudes, dtype=np.complex128)
+    halo_rms = None
+    halo_rel = sensitivity.get(_HALO_RELATIVE_RMS_KEY)
+    if include_halo and halo_rel is not None:
+        factor_rms = (
+            np.sqrt(np.mean(np.abs(np.asarray(stellar_field_factors)) ** 2, axis=0))
+            if stellar_field_factors is not None
+            else 1.0
+        )
+        halo_rms = (
+            np.asarray(halo_rel, dtype=np.float64)[:, np.newaxis]
+            * np.abs(np.asarray(base_amplitudes, dtype=np.float64))[np.newaxis, :]
+            * factor_rms
+        )
+    # An offset pointing's star is a fraction of the star-centered one; its
+    # leaks are referred to the star-centered star (the transport-only field).
+    reference_power = (
+        None
+        if sensitivity.get(_STAR_FACTOR_KEY) is None
+        else np.sum(np.abs(np.asarray(stellar_field_mc)) ** 2, axis=-1)
+    )
+    stellar_field_mc = _with_star_factors(sensitivity, stellar_field_mc)
 
     arm_local_draws_m: NDArray[np.float64] | None = None
     # The joint covariances describe independent fiber runs per arm.
@@ -3760,6 +5018,11 @@ def _retuned_spectro_dynamic_floor(
             scintillation_index_per_sub=scintillation_index_per_sub,
             mode_group_indices=mode_group_indices,
             fiber_phase_noise_rms_rad=fiber_phase_rms,
+            field_jitter_log_basis=jitter_basis,
+            field_jitter_log_hessian=jitter_hessian,
+            field_jitter_seed=jitter_seed,
+            field_additive_rms=halo_rms,
+            reference_power=reference_power,
         )
 
     mc = run_mc(scintillation)
@@ -3770,10 +5033,12 @@ def _retuned_spectro_dynamic_floor(
     if stellar_field_mc.ndim == 3:
         out_3d = np.einsum("pmk,akm->akp", u_stack, stellar_field_mc)
         pwr_3d = np.abs(out_3d) ** 2
-        ideal_per_wl = np.mean(
-            np.sum(pwr_3d[:, :, spectro_idx], axis=2) / np.sum(pwr_3d, axis=2),
-            axis=0,
+        norm_3d = (
+            np.sum(pwr_3d, axis=2)
+            if reference_power is None
+            else np.broadcast_to(reference_power, pwr_3d.shape[:2])
         )
+        ideal_per_wl = np.mean(np.sum(pwr_3d[:, :, spectro_idx], axis=2) / norm_3d, axis=0)
         ideal_band = float(weights @ ideal_per_wl)
     else:
         out = np.einsum("pmk,m->kp", u_stack, stellar_field_mc)
@@ -3877,6 +5142,7 @@ def _angular_coupling_power(
     position_angle_rad: float | None = None,
     sector_bisector_angles_rad: NDArray[np.float64] | None = None,
     sector_design_wavelength_m: float | None = None,
+    acceptance: ModeAcceptance | None = None,
 ) -> NDArray[np.float64]:
     if subaperture_shape == "sector":
         if position_angle_rad is not None:
@@ -3904,6 +5170,16 @@ def _angular_coupling_power(
             )
         )
         return np.full(sub_diameters_m.shape, amp_scalar * amp_scalar, dtype=np.float64)
+    if acceptance is not None:
+        if position_angle_rad is None:
+            raise ValueError("an acceptance model needs the planet position angle.")
+        amp = acceptance.relative_amplitude(
+            separation_rad * math.sin(position_angle_rad),
+            separation_rad * math.cos(position_angle_rad),
+            sub_diameters_m,
+            float(wavelength_m),
+        )
+        return np.asarray(np.abs(amp) ** 2, dtype=np.float64)
     return np.asarray(
         angular_coupling_factor(separation_rad, sub_diameters_m, float(wavelength_m)),
         dtype=np.float64,
@@ -3913,6 +5189,7 @@ def _angular_coupling_power(
 def _band_evaluated_spectro_metrics(
     *,
     u_stack: NDArray[np.complex128],
+    stellar_u_stack: NDArray[np.complex128] | None = None,
     wavelengths_m: NDArray[np.float64],
     detected_stellar_rate_by_wavelength_hz: NDArray[np.float64],
     positions_m: NDArray[np.float64],
@@ -3932,6 +5209,7 @@ def _band_evaluated_spectro_metrics(
     subaperture_shape: Literal["circle", "sector"] = "circle",
     sector_bisector_angles_rad: NDArray[np.float64] | None = None,
     sector_design_wavelength_m: float | None = None,
+    acceptance: ModeAcceptance | None = None,
 ) -> dict[str, Any]:
     """Evaluate deployed spectro leakage and planet signal over the band.
 
@@ -3988,9 +5266,10 @@ def _band_evaluated_spectro_metrics(
     else:
         phase_noise_covariance = np.zeros((n_modes, n_modes), dtype=np.float64)
 
+    star_stack = u_stack if stellar_u_stack is None else stellar_u_stack
     for index, wavelength_m in enumerate(wavelengths_m):
         unitary = u_stack[:, :, index]
-        on_axis_output = unitary @ base_amplitudes.astype(np.complex128)
+        on_axis_output = star_stack[:, :, index] @ base_amplitudes.astype(np.complex128)
         on_axis_null[index] = (
             float(np.sum(np.abs(on_axis_output[spectro_idx]) ** 2)) / on_axis_total
         )
@@ -4010,6 +5289,7 @@ def _band_evaluated_spectro_metrics(
             subaperture_shape=subaperture_shape,
             sector_bisector_angles_rad=sector_bisector_angles_rad,
             sector_design_wavelength_m=sector_design_wavelength_m,
+            acceptance=acceptance,
         )
         planet_total = float(np.sum(np.abs(planet_field) ** 2))
         if planet_total > 0.0:
@@ -4029,6 +5309,7 @@ def _band_evaluated_spectro_metrics(
             position_angle_rad=position_angle_rad,
             sector_bisector_angles_rad=sector_bisector_angles_rad,
             sector_design_wavelength_m=sector_design_wavelength_m,
+            acceptance=acceptance,
         )
         planet_to_star_ratio[index] = (
             float(np.sum(aperture_weight * ang_power_planet)) / aperture_weight_sum
@@ -4217,6 +5498,10 @@ def _detected_stellar_rate_by_wavelength_hz(
 ) -> NDArray[np.float64]:
     if state.scene.star_jmag is None:
         raise ValueError("characterization.spectro requires scene.star_jmag.")
+    warn_if_band_mismatch(band, wavelength_grid_um, "characterization")
+    magnitude = band_magnitude(
+        float(state.scene.star_jmag), band.upper(), state.scene.star_band_magnitudes
+    )
     area_m2 = _resolve_collecting_area_m2(state)
     bandwidth_um = _bandwidth_per_bin_um(
         wavelength_grid_um,
@@ -4225,7 +5510,7 @@ def _detected_stellar_rate_by_wavelength_hz(
     rate_per_m2 = np.array(
         [
             photon_rate_per_m2_per_bin(
-                float(state.scene.star_jmag),
+                magnitude,
                 float(wavelength_um),
                 float(bin_width_um),
                 band=band,

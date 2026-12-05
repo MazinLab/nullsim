@@ -1,0 +1,142 @@
+# NAYRA Proxima Centauri b, J sub-band: one cell, plus high dispersion cross
+# correlation. Extends nayra_eelt.toml; the science case here is Earth's 1.27 um O2 band.
+#
+# Star: Proxima Centauri, M5.5Ve, 1.3020 pc, angular diameter 1.02 mas
+# (Demory et al. 2009), catalog magnitudes V 11.13, Rc 9.45, Ic 7.41,
+# 2MASS J 5.357, H 4.835, Ks 4.384. The catalog magnitudes price the star in
+# every band (science grid, WFS light, pooled tracker light);
+# derive_band_magnitudes is off so no class-letter color fills a band the
+# catalog lacks.
+#
+# Planet: Proxima b at maximum elongation, 0.04856 AU / 1.3020 pc =
+# 37.3 mas. Contrast from nullsim.physics.reflected_light: radius 1.1 Earth
+# radii (Earth-like composition for m sin i = 1.07 Earth masses, Faria et
+# al. 2022), geometric albedo 0.3, Lambert phase at quadrature (1/pi):
+# 0.3 x (1/pi) x (1.1 x 4.2587e-5 AU / 0.04856 AU)^2 = 0.3 x 0.3183 x
+# 9.306e-7 = 8.9e-8. (The earlier 1.2e-7 was a round number.) 8 h.
+#
+# Pointing: Proxima (dec -62.68 deg) from Armazones (lat -24.59 deg)
+# transits at altitude 51.9 deg (airmass 1.27) and is at 35.3 deg (airmass
+# 1.73) four hours either side. The scene altitude is the mean over an 8 h
+# track centered on transit, 45.86 deg (airmass 1.39 at that altitude; the
+# track's mean airmass is 1.41), so r0, the AO residual, and the atmospheric
+# transmission all see it.
+#
+# The AO loop runs at the inherited 4 kHz: of 500, 1000, 2000, and 4000 Hz
+# it gives the highest O2-band Strehl for this star at airmass 1.39 (0.712
+# against 0.706 at 2 kHz, 200 across).
+#
+# Cross correlation: the spectro port is dispersed by an AWG at R = 30000,
+# the content resolving power of the packaged templates (their line-spread
+# R; the sampling grid is R = 90000), because characterization.hdc_ccf
+# refuses MKID payloads. characterization.hdc_ccf uses the Earth albedo, the
+# M dwarf photosphere (from spectral_type), and the Armazones telluric
+# transmission. There is no detection-mode cross correlation: the dark
+# ports feed R ~ 30 MKIDs, which cannot resolve the lines.
+#
+# Telluric airmass: the telluric template is the packaged Armazones
+# transmission computed at airmass 1.15, while the scene is at airmass 1.39.
+# Only the native O2 templates are rescaled to the scene airmass; this
+# legacy template is used as is, so the telluric line depths here (and the
+# channels the telluric mask removes) are underestimated.
+#
+# The characterization contrast curve is skipped (skip_jmags holds this
+# star's J): it costs about 13 minutes and nothing reads it here.
+
+extends = "nayra_eelt.toml"
+
+sweep = []
+
+[run]
+name = "nayra_eelt_proxima_b"
+description = "NAYRA E-ELT J sub-band, Proxima Centauri b, grating coupler front end, with cross correlation."
+
+[scene.star]
+jmag = 5.357
+spectral_type = "M5.5Ve"
+derive_band_magnitudes = false
+magnitudes = { V = 11.13, Rc = 9.45, Ic = 7.41, J = 5.357, H = 4.835, Ks = 4.384 }
+angular_diameter_mas = 1.02
+distance_pc = 1.3020
+
+[scene.planet]
+contrast = 8.9e-8
+separation_mas = 37.3
+position_angle_deg = 0.0
+# Planet relative to star at the approaching quadrature for i = 60 deg:
+# -47.22 sin(60 deg) km/s (orbital speed from a = 0.04856 AU, P = 11.1868 d;
+# the inclination is unknown, 60 deg is the median of an isotropic prior).
+# With the -22.2 km/s systemic velocity this puts the planet's lines about
+# -63 km/s from the tellurics before the barycentric term (+-21 km/s).
+radial_velocity_kms = -40.9
+
+# Mean altitude of the 8 h track (header); azimuth of the southern transit.
+[[pipeline.stages]]
+id = "scene"
+altitude_deg = 45.86
+azimuth_deg = 180.0
+
+# Pooled-band transmissions at this target's airmass (1.39), the chain of
+# "fringe_tracking" in nayra_eelt.toml from the front-end smoke for this star:
+#   O2 0.851 x 0.980 x 0.581 x 0.791 = 0.384 (x 0.891 chip loss = 0.342 on the tracker)
+#   J  0.936 x 0.950 x 0.720 x 0.809 = 0.518
+#   H  0.971 x 0.922 x 0.756 x 0.828 = 0.560
+[[pipeline.stages]]
+id = "fringe_tracking"
+simultaneous_science_band_specs = [
+    { center_um = 0.7625, width_um = 0.035, zero_point_band = "I", transmission = 0.342 },
+    { center_um = 1.26, width_um = 0.12, zero_point_band = "J", transmission = 0.518 },
+    { center_um = 1.63, width_um = 0.16, zero_point_band = "H", transmission = 0.56 },
+]
+
+[[pipeline.stages]]
+id = "fringe_observability"
+simultaneous_science_band_specs = [
+    { center_um = 0.7625, width_um = 0.035, zero_point_band = "I", transmission = 0.342 },
+    { center_um = 1.26, width_um = 0.12, zero_point_band = "J", transmission = 0.518 },
+    { center_um = 1.63, width_um = 0.16, zero_point_band = "H", transmission = 0.56 },
+]
+
+[[pipeline.stages]]
+id = "sensitivity"
+simultaneous_science_band_specs = [
+    { center_um = 0.7625, width_um = 0.035, zero_point_band = "I", transmission = 0.384 },
+    { center_um = 1.26, width_um = 0.12, zero_point_band = "J", transmission = 0.518 },
+    { center_um = 1.63, width_um = 0.16, zero_point_band = "H", transmission = 0.56 },
+]
+
+[[pipeline.stages]]
+id = "characterization"
+spectrograph = "awg"
+awg_resolving_power = 30000.0
+resolving_power_cap = 30000.0
+
+[[pipeline.stages]]
+id = "characterization_curve"
+skip_jmags = [5.357]
+
+# The star sits at its systemic -22.204 km/s against the tellurics (zero
+# barycentric correction), as in nayra_eelt_o2_proxima.toml; the planet
+# moves at scene.planet.radial_velocity_kms relative to it.
+[[pipeline.stages]]
+id = "hdc"
+type = "characterization.hdc_ccf"
+planet_template = "earth"
+telluric_template = "armazones"
+star_telluric_rv_kms = -22.204
+integration_time_s = 28800.0
+
+[output]
+dir = "results/{run.name}/{timestamp}"
+plots = [
+    "detection_space",
+    "contrast_curve",
+    "null_transmission_map",
+    "chip_diagnostics",
+    "chip_diagnostics_characterization",
+    "fringe_observability",
+    "loss_budget",
+    "debug_report",
+    "hdc_ccf",
+]
+tables = ["performance_summary", "characterization_summary"]

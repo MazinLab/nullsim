@@ -31,8 +31,19 @@ from nullsim.stages.background.nayra_sky import (
     _sky_rate_per_bin_hz,
 )
 
+# I entries: the packaged SkyCalc radiance (nullsim/data/spectra/
+# sky_radiance_<site>.csv, photon radiance in ph/s/m2/um/arcsec2, airglow plus
+# atmospheric thermal, no moon or zodiacal light) averaged over the Cousins I
+# span 0.72-0.88 um (trapezoid integral divided by the span): 699 at Cerro
+# Armazones and 702 at Maunakea, which share SkyCalc's 3060 m site model.
+# Converted with the Cousins I zero point at 0.80 um,
+# m = -2.5 log10(699 / photon_rate_per_m2_per_bin(0, 0.80, 1, band="I"))
+# = 19.52, dominated by OH lines. A narrow grid inside I should set
+# sky_mag_arcsec2: the NAYRA O2 A band (0.745-0.780 um) averages 444, or
+# 19.96 at 0.7625 um (examples/nayra_eelt_o2.toml).
 SITE_SKY_MAG_ARCSEC2: dict[str, dict[str, float]] = {
     "cerro_armazones": {
+        "I": 19.52,
         "Y": 17.0,
         "J": 15.5,
         "H": 13.0,
@@ -42,6 +53,7 @@ SITE_SKY_MAG_ARCSEC2: dict[str, dict[str, float]] = {
     # mag/arcsec^2. These are intentionally defaults, not a substitute for a
     # site-specific observing-condition file.
     "maunakea": {
+        "I": 19.52,
         "Y": 17.3,
         "J": 16.0,
         "H": 14.0,
@@ -54,6 +66,7 @@ SITE_SKY_MAG_ARCSEC2: dict[str, dict[str, float]] = {
 # collecting area cannot be derived from geometry; the default path now uses
 # the single-mode etendue (see ``_single_mode_spaxel_arcsec2``).
 DEFAULT_SPAXEL_ARCSEC2 = {
+    "I": 0.002,  # J value scaled by (0.8 / 1.25)^2
     "Y": 0.0035,
     "J": 0.005,
     "H": 0.005,
@@ -153,7 +166,7 @@ class SkySurfaceBrightness(BaseStage):
         model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
         site_profile: Literal["cerro_armazones", "maunakea"] = "cerro_armazones"
-        band: Literal["Y", "J", "H", "K"] | None = None
+        band: Literal["I", "Y", "J", "H", "K"] | None = None
         sky_mag_arcsec2: float | None = PydanticField(default=None, gt=0.0)
         spaxel_arcsec2: float | None = PydanticField(default=None, gt=0.0)
         # Multiplier on the single-mode etendue (used only when
@@ -255,17 +268,14 @@ class SkySurfaceBrightness(BaseStage):
 def _resolve_band(
     band: str | None,
     wavelength_grid_um: tuple[float, ...],
-) -> Literal["Y", "J", "H", "K"]:
+) -> Literal["I", "Y", "J", "H", "K"]:
     if band is not None:
         return band
-    inferred = infer_band_from_wavelength_um(
-        float(wavelength_grid_um[len(wavelength_grid_um) // 2])
-    )
-    if inferred in {"Y", "J", "H", "K"}:
-        return inferred
-    raise ValueError(
-        "background.sky_surface_brightness could not infer a supported "
-        f"near-IR band from the wavelength grid (got {inferred!r})."
+    # Nearest band this stage tabulates, so an optical grid between R and I
+    # resolves to I rather than to a band without a sky value.
+    return infer_band_from_wavelength_um(
+        float(wavelength_grid_um[len(wavelength_grid_um) // 2]),
+        ("I", "Y", "J", "H", "K"),
     )
 
 

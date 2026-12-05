@@ -9,9 +9,14 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from nullsim.physics.photometry import (
+    normalize_band_magnitudes,
+    resolve_star_band_magnitudes,
+)
 from nullsim.pipeline import BaseStage, Scene, SimulationState, register_stage
+from nullsim.pipeline.state import STAR_BAND_MAGNITUDES_COMPONENT
 
 
 @register_stage
@@ -42,6 +47,12 @@ class PointSource(BaseStage):
         star_angular_diameter_mas: float | None = Field(default=None, ge=0.0)
         star_distance_pc: float | None = Field(default=None, gt=0.0)
         star_spectral_type: str | None = None
+        # Catalog magnitudes by band, colors relative to their J (see
+        # resolve_star_band_magnitudes), and the switch that fills the
+        # missing bands from the spectral-class color table. Both unset
+        # leaves state.scene.star_band_magnitudes None: the legacy path.
+        star_catalog_magnitudes: dict[str, float] | None = None
+        star_derive_band_magnitudes: bool = False
         planet_contrast: float = Field(default=1.0e-6, ge=0.0)
         planet_separation_mas: float = Field(default=100.0, ge=0.0)
         # Star-planet radial velocity in km/s, positive = receding. Sets the
@@ -53,8 +64,24 @@ class PointSource(BaseStage):
         altitude_deg: float | None = None
         azimuth_deg: float | None = None
 
+        @model_validator(mode="after")
+        def _catalog_magnitudes_valid(self) -> PointSource.Params:
+            if self.star_catalog_magnitudes is not None:
+                if "J" not in normalize_band_magnitudes(self.star_catalog_magnitudes):
+                    raise ValueError(
+                        "scene star catalog magnitudes must include J: they "
+                        "enter as colors relative to the catalog J."
+                    )
+            return self
+
     def apply(self, state: SimulationState) -> SimulationState:
         params = self.params_model
+        band_magnitudes = resolve_star_band_magnitudes(
+            params.star_jmag,
+            params.star_catalog_magnitudes,
+            params.star_spectral_type,
+            derive_colors=params.star_derive_band_magnitudes,
+        )
         scene = Scene(
             star_jmag=params.star_jmag,
             star_angular_diameter_mas=params.star_angular_diameter_mas,
@@ -83,6 +110,8 @@ class PointSource(BaseStage):
                 "azimuth_deg": params.azimuth_deg,
             },
         )
+        if band_magnitudes is not None:
+            scene = scene.add_component(STAR_BAND_MAGNITUDES_COMPONENT, band_magnitudes)
         return replace(state, scene=scene)
 
 

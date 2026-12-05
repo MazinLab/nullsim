@@ -200,6 +200,41 @@ def test_site_profile_changes_default_sky_brightness(tmp_path: Path) -> None:
     )
 
 
+def test_i_band_grid_infers_i_and_reproduces_skycalc_radiance(
+    tmp_path: Path,
+) -> None:
+    """The I-band sky entry is the packaged SkyCalc radiance averaged over
+    the Cousins I span, 0.72-0.88 um."""
+
+    from nullsim.physics.spectra import load_template_csv, packaged_spectrum_path
+
+    sky = load_template_csv(packaged_spectrum_path("armazones_radiance"))
+    wl_um, radiance = sky.wavelength_um, sky.values
+    window = (wl_um >= 0.72) & (wl_um <= 0.88)
+    mean_radiance = np.trapezoid(radiance[window], wl_um[window]) / (
+        wl_um[window][-1] - wl_um[window][0]
+    )
+
+    grid = (0.80,)
+    state = replace(
+        _state(),
+        field=Field(
+            amplitudes=np.ones((2, 1, 1), dtype=np.complex128),
+            wavelength_grid_um=grid,
+        ),
+        throughput=Throughput(wavelength_grid_um=grid, transmission_fraction=(1.0,)),
+    )
+    payload = SkySurfaceBrightness(
+        {"site_profile": "cerro_armazones", "spaxel_arcsec2": 1.0},
+        _context(tmp_path),
+    ).apply(state).results.components["background.sky_surface_brightness"]
+
+    assert payload["band"] == "I"
+    # Single-bin grids use a bin width equal to the wavelength.
+    density = payload["sky_rate_hz_per_bin"][0] / (0.80 * 10.0)
+    assert density == pytest.approx(mean_radiance, rel=0.01)
+
+
 # Fraction of a Gaussian mode (aperture radius / mode radius = 1.1209) that a
 # circular aperture passes: the diffuse single-mode acceptance.
 _ETA_DIFFUSE = 1.0 - math.exp(-2.0 * 1.120906422778534**2)

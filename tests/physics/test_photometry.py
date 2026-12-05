@@ -221,3 +221,72 @@ def test_numpy_scalar_dtype_inputs_return_plain_float() -> None:
 
     assert isinstance(rate_hz_per_m2_per_bin, float)
     assert rate_hz_per_m2_per_bin > 0.0
+
+
+def test_v_and_r_zero_points_pin_bessell_1998_si_values() -> None:
+    from nullsim.physics.photometry import (
+        r_band_zero_point_flux_density,
+        v_band_zero_point_flux_density,
+    )
+
+    assert v_band_zero_point_flux_density() == pytest.approx(3.631e-8)
+    assert r_band_zero_point_flux_density() == pytest.approx(2.177e-8)
+
+
+def test_catalog_magnitudes_enter_as_colors_relative_to_catalog_j() -> None:
+    """Proxima-like catalog: exact at the catalog J, shifted with a J sweep."""
+
+    from nullsim.physics.photometry import resolve_star_band_magnitudes
+
+    catalog = {"V": 11.13, "Rc": 9.45, "Ic": 7.41, "J": 5.357, "Ks": 4.384}
+    at_catalog = resolve_star_band_magnitudes(5.357, catalog, "M5.5V")
+    assert at_catalog == pytest.approx(
+        {"V": 11.13, "R": 9.45, "I": 7.41, "J": 5.357, "K": 4.384}
+    )
+    swept = resolve_star_band_magnitudes(8.0, catalog, "M5.5V")
+    assert swept["I"] == pytest.approx(8.0 + 7.41 - 5.357)
+
+
+def test_catalog_magnitudes_take_precedence_over_class_colors() -> None:
+    from nullsim.physics.photometry import (
+        resolve_star_band_magnitudes,
+        stellar_band_magnitude_from_jmag,
+    )
+
+    resolved = resolve_star_band_magnitudes(
+        5.357, {"I": 7.41, "J": 5.357}, "M5.5V", derive_colors=True
+    )
+    assert resolved["I"] == pytest.approx(7.41)
+    assert resolved["H"] == pytest.approx(jmag_to_band_mag(5.357, "H", "M"))
+    assert stellar_band_magnitude_from_jmag(
+        5.357, "I", "M5.5V", derive_from_jmag=True, band_magnitudes=resolved
+    ) == pytest.approx(7.41)
+    # Legacy path untouched without resolved magnitudes.
+    assert resolve_star_band_magnitudes(5.0, None, "M") is None
+    assert stellar_band_magnitude_from_jmag(5.0, "I", "M") == 5.0
+
+
+def test_catalog_magnitudes_require_j() -> None:
+    from nullsim.physics.photometry import resolve_star_band_magnitudes
+
+    with pytest.raises(ValueError, match="must include J"):
+        resolve_star_band_magnitudes(5.0, {"I": 7.0}, None)
+
+
+def test_sed_rate_matches_band_zero_point_at_effective_wavelength() -> None:
+    """At a band's effective wavelength the SED is that band's flux density."""
+
+    from nullsim.physics.photometry import sed_photon_rate_per_m2_per_bin
+
+    mags = {"V": 11.13, "R": 9.45, "I": 7.41, "J": 5.357}
+    rates = sed_photon_rate_per_m2_per_bin(
+        mags, np.array([0.641, 0.806]), np.array([0.01, 0.01])
+    )
+    assert rates[0] == pytest.approx(photon_rate_per_m2_per_bin(9.45, 0.641, 0.01, "R"))
+    assert rates[1] == pytest.approx(photon_rate_per_m2_per_bin(7.41, 0.806, 0.01, "I"))
+    # Log-linear between nodes: the midpoint flux is the geometric mean.
+    mid = sed_photon_rate_per_m2_per_bin(mags, np.array([0.7235]), np.array([1.0]))[0]
+    f_r = magnitude_to_flux_density(9.45, 2.177e-8)
+    f_i = magnitude_to_flux_density(7.41, i_band_zero_point_flux_density())
+    energy = 6.62607015e-34 * 299_792_458.0 / 0.7235e-6
+    assert mid == pytest.approx(math.sqrt(f_r * f_i) / energy)

@@ -1027,6 +1027,11 @@ def _json_safe(value: Any) -> Any:
         return str(value)
     if isinstance(value, (_dt.date, _dt.datetime)):
         return value.isoformat()
+    # Sweep axes can carry structured values (a list of band specs).
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
     raise TypeError(
         f"_json_safe: cannot serialize {type(value).__name__} "
         f"to JSON; extend the manifest serializer if needed."

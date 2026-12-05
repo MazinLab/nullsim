@@ -189,6 +189,21 @@ def detector_n_pol_arms(state: Any) -> int:
     return 1
 
 
+def mode_acceptance_from_state(state: Any):
+    """The sub-apertures' iris as a star-centered ``ModeAcceptance``, or
+    ``None`` when the iris is open (``ao.pyramid_wfs`` ``iris_fraction``,
+    published as the geometry component ``ao_iris``)."""
+
+    from nullsim.physics.offset_pointing import ModeAcceptance
+
+    geometry = getattr(state, "geometry", None)
+    components = getattr(geometry, "components", None)
+    iris = components.get("ao_iris") if isinstance(components, Mapping) else None
+    if not isinstance(iris, Mapping) or float(iris["iris_fraction"]) >= 1.0:
+        return None
+    return ModeAcceptance(iris_fraction=float(iris["iris_fraction"]))
+
+
 def subaperture_shape_from_state(state: Any) -> str:
     """Return ``'sector'`` when an upstream AO packing declared Keck sector slicing."""
 

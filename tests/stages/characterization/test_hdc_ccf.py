@@ -977,19 +977,25 @@ ACCEPTED_ONLY_SCALAR_KEYS: tuple[str, ...] = (
     "observed_band_um",
     "planet_radial_velocity_kms",
     "planet_template_provenance",
+    "planet_template_without_species_provenance",
     "planet_template_sha256",
     "resolving_power_source",
     "rv_scan_localization_model",
+    "scene_airmass",
     "servo_bw_hz_used",
+    "sky_density_source",
     "snr_vs_resolving_power_model",
     "snr_vs_rv_model",
     "star_template_provenance",
+    "star_telluric_rv_kms",
     "star_template_sha256",
     "systematic_branch_source",
     "systematic_fast_bandwidth_hz",
     "systematic_static_variance_fraction",
     "target_snr",
+    "telluric_airmass_rescaled",
     "telluric_mask_threshold",
+    "telluric_template_airmass",
     "telluric_template_provenance",
     "telluric_template_sha256",
     "upstream_servo_bw_hz",
@@ -1280,3 +1286,307 @@ def test_integration_time_solve_with_drift_reaches_target_snr(
     assert matched_filter_ccf(
         channels, integration_time_s=t, **kwargs
     ).ccf_snr == pytest.approx(5.0, rel=1e-9)
+
+
+def _native_csv(path: Path, kind: str, values_fn, native: bool = True) -> str:
+    from nullsim.physics.spectra import constant_r_grid
+
+    grid = constant_r_grid(1.10, 1.40, 600_000.0)
+    header = [
+        f"# kind: {kind}",
+        *(["# line_content: native"] if native else []),
+        "# lsf_resolving_power: 600000",
+        "wavelength_um,value",
+    ]
+    rows = [f"{w:.10e},{v:.6e}" for w, v in zip(grid, values_fn(grid), strict=True)]
+    path.write_text("\n".join(header + rows) + "\n")
+    return str(path)
+
+
+def test_hdc_ccf_native_templates_hide_a_planet_line_in_a_saturated_telluric(
+    tmp_path: Path,
+) -> None:
+    """Native templates are multiplied before the instrument profile: a planet
+    line in a saturated telluric core is hidden, and released once the planet,
+    star plus planet velocity, moves it more than a line width away."""
+
+    line_um, sigma_kms = _BAND_CENTRE_UM, 0.8
+
+    def line(grid: np.ndarray, depth: float) -> np.ndarray:
+        v = (grid / line_um - 1.0) * 299_792.458
+        return depth * np.exp(-0.5 * (v / sigma_kms) ** 2)
+
+    def templates(native: bool) -> tuple[str, str, str, str]:
+        tag = "n" if native else "b"
+        return (
+            _native_csv(tmp_path / f"tell{tag}.csv", "transmission",
+                        lambda g: 0.95 * np.exp(-30.0 * line(g, 1.0)), native),
+            _native_csv(tmp_path / f"star{tag}.csv", "stellar_flux", lambda g: g, native),
+            _native_csv(tmp_path / f"alb{tag}.csv", "albedo",
+                        lambda g: 0.3 * (1.0 - line(g, 0.5)), native),
+            _native_csv(tmp_path / f"flat{tag}.csv", "albedo",
+                        lambda g: np.full_like(g, 0.3), native),
+        )
+
+    def depth(planet_rv: float, star_rv: float, native: bool = True) -> float:
+        telluric, star, with_line, flat = templates(native)
+        rates = {}
+        for name, albedo in (("line", with_line), ("flat", flat)):
+            state = _state()
+            state = replace(state, scene=replace(state.scene, planet_radial_velocity_kms=planet_rv))
+            stage = _stage(
+                _context(tmp_path),
+                planet_template=albedo,
+                star_template=star,
+                telluric_template=telluric,
+                resolving_power=120_000.0,
+                star_telluric_rv_kms=star_rv,
+                snr_vs_r_points=0,
+                rv_scan_points=0,
+            )
+            out = stage.apply(state).results.components["characterization.hdc_ccf"]
+            rates[name] = np.asarray(out["ccf_planet_rate_hz_per_channel"])
+            centers = np.asarray(out["ccf_channel_centers_um"])
+        ratio = rates["line"] / rates["flat"]
+        ratio = ratio / np.median(ratio)
+        shifted = line_um * (1.0 + (planet_rv + star_rv) / 299_792.458)
+        return float(1.0 - ratio[int(np.argmin(np.abs(centers - shifted)))])
+
+    released = depth(20.0, 0.0)
+    assert released > 0.15
+    # What survives is the planet line's own wings outside the saturated core
+    # (a 2.5 km/s channel against a 0.8 km/s line). Blurring each template
+    # first, as the R = 30000 path does, leaks the line through the core.
+    assert abs(depth(0.0, 0.0)) < 0.05 * released
+    assert depth(0.0, 0.0, native=False) > 0.06 * released
+    # The planet's lines sit at star plus planet velocity in the telluric frame.
+    assert abs(depth(-20.0, 20.0)) < 0.05 * released
+    assert depth(0.0, 20.0) == pytest.approx(released, rel=0.05)
+
+
+_C_KMS = 299_792.458
+
+
+def _velocity_kms(grid: np.ndarray) -> np.ndarray:
+    return (grid / _BAND_CENTRE_UM - 1.0) * _C_KMS
+
+
+def _saturated_box(grid: np.ndarray, half_width_kms: float = 30.0) -> np.ndarray:
+    return np.where(np.abs(_velocity_kms(grid)) <= half_width_kms, 0.0, 1.0)
+
+
+def _native_payload(tmp_path: Path, *, planet_rv: float, **templates: str) -> dict:
+    state = _state()
+    state = replace(
+        state, scene=replace(state.scene, planet_radial_velocity_kms=planet_rv)
+    )
+    params = dict(
+        star_template=_native_csv(tmp_path / "flat_star.csv", "stellar_flux", lambda g: g),
+        resolving_power=120_000.0,
+        snr_vs_r_points=0,
+        rv_scan_points=0,
+    )
+    params.update(templates)
+    return _stage(_context(tmp_path), **params).apply(state).results.components[
+        "characterization.hdc_ccf"
+    ]
+
+
+def test_native_featureless_source_reproduces_the_upstream_rate(tmp_path: Path) -> None:
+    """A grey atmosphere must not be charged twice: the upstream rate already
+    carries the band-mean transmission, so a featureless planet seen through
+    a flat 0.9 transmission keeps exactly the upstream rate."""
+
+    out = _native_payload(
+        tmp_path,
+        planet_rv=0.0,
+        planet_template=_native_csv(tmp_path / "flat.csv", "albedo", lambda g: 0.0 * g + 0.3),
+        telluric_template=_native_csv(tmp_path / "grey.csv", "transmission", lambda g: 0.0 * g + 0.9),
+    )
+    expected = out["upstream_window_planet_rate_hz"] * out["channel_band_coverage_fraction"]
+    assert out["ccf_planet_rate_hz_total"] == pytest.approx(expected, rel=1e-4)
+    assert out["ccf_leak_rate_hz_total"] == pytest.approx(
+        out["upstream_window_leak_rate_hz"] * out["channel_band_coverage_fraction"], rel=1e-4
+    )
+
+
+def test_planet_line_in_a_saturated_telluric_core_loses_its_photons(tmp_path: Path) -> None:
+    """At fixed intrinsic brightness, Doppler shifting one planet emission line
+    into a saturated telluric core removes that line's photons: the detected
+    planet rate drops by the line's equivalent-width share of the transmitted
+    planet light. Renormalizing each epoch to the band rate hid this."""
+
+    sigma_kms, amplitude = 2.0, 3.0
+    ew_um = amplitude * np.sqrt(2.0 * np.pi) * sigma_kms / _C_KMS * _BAND_CENTRE_UM
+
+    def albedo(grid: np.ndarray) -> np.ndarray:
+        return 0.3 * (1.0 + amplitude * np.exp(-0.5 * (_velocity_kms(grid) / sigma_kms) ** 2))
+
+    templates = dict(
+        planet_template=_native_csv(tmp_path / "line.csv", "albedo", albedo),
+        telluric_template=_native_csv(tmp_path / "box.csv", "transmission", _saturated_box),
+    )
+    hidden = _native_payload(tmp_path, planet_rv=0.0, **templates)
+    clear = _native_payload(tmp_path, planet_rv=100.0, **templates)
+
+    edges = np.asarray(clear["ccf_channel_edges_um"])
+    box_um = 2.0 * 30.0 / _C_KMS * _BAND_CENTRE_UM
+    transmitted_um = (edges[-1] - edges[0]) - box_um
+    drop = 1.0 - hidden["ccf_planet_rate_hz_total"] / clear["ccf_planet_rate_hz_total"]
+    assert drop == pytest.approx(ew_um / (transmitted_um + ew_um), rel=2e-3)
+    # The leak is the star alone and does not move with the planet.
+    assert hidden["ccf_leak_rate_hz_total"] == pytest.approx(
+        clear["ccf_leak_rate_hz_total"], rel=1e-8
+    )
+
+
+def test_species_significance_vanishes_when_its_lines_sit_in_telluric_cores(
+    tmp_path: Path,
+) -> None:
+    """species_detection_snr is the matched filter for the planet with the
+    species against the same planet without it. An absorption line hidden in a
+    saturated telluric core is undetectable; shifted out, it is detected; and
+    a reference identical to the planet gives exactly zero."""
+
+    def with_line(grid: np.ndarray) -> np.ndarray:
+        return 0.3 * (1.0 - 0.6 * np.exp(-0.5 * (_velocity_kms(grid) / 2.0) ** 2))
+
+    planet = _native_csv(tmp_path / "with.csv", "albedo", with_line)
+    templates = dict(
+        planet_template=planet,
+        planet_template_without_species=_native_csv(
+            tmp_path / "without.csv", "albedo", lambda g: 0.0 * g + 0.3
+        ),
+        telluric_template=_native_csv(tmp_path / "box.csv", "transmission", _saturated_box),
+    )
+    hidden = _native_payload(tmp_path, planet_rv=0.0, **templates)
+    clear = _native_payload(tmp_path, planet_rv=100.0, **templates)
+    assert clear["species_detection_snr"] > 0.0
+    assert hidden["species_detection_snr"] < 1.0e-6 * clear["species_detection_snr"]
+    assert clear["species_planet_rate_deficit_hz"] > 0.0
+
+    same = _native_payload(
+        tmp_path, planet_rv=100.0, **{**templates, "planet_template_without_species": planet}
+    )
+    assert same["species_detection_snr"] == 0.0
+    assert np.isnan(_native_payload(tmp_path, planet_rv=0.0, planet_template=planet)[
+        "species_detection_snr"
+    ])
+
+
+def test_species_significance_of_two_flat_albedos_is_small_against_real_o2(
+    tmp_path: Path,
+) -> None:
+    """Two featureless albedos 1% apart carry no lines, but the weighted
+    cross correlation still picks up the stellar and telluric lines their
+    difference is modulated by (review of 2026-12-04, finding 3). Pin that
+    contamination below 2% of the real O2 significance in the Proxima setup:
+    M5.5V star, Armazones O2 tellurics, R = 30000 over the O2 window, star at
+    -22.2 km/s against the tellurics and the planet 40.9 km/s from the star."""
+
+    from nullsim.physics.spectra import constant_r_grid
+
+    grid = constant_r_grid(0.74, 0.79, 600_000.0)
+
+    def flat(name: str, value: float) -> str:
+        path = tmp_path / f"{name}.csv"
+        header = ["# kind: albedo", "# line_content: native", "# lsf_resolving_power: 500000"]
+        rows = [f"{w:.10e},{value:.6e}" for w in grid]
+        path.write_text("\n".join([*header, "wavelength_um,value", *rows]) + "\n")
+        return str(path)
+
+    # The O2 window 0.7590-0.7716 um as eight detector bins.
+    half_bin_um = 0.5 * (0.7716 - 0.7590) / _N_WAVELENGTHS
+    wl_min_um, wl_max_um = 0.7590 + half_bin_um, 0.7716 - half_bin_um
+    state = SimulationState.empty(
+        {"wavelength_grid_um": tuple(np.linspace(wl_min_um, wl_max_um, _N_WAVELENGTHS))}
+    )
+    state = replace(
+        state,
+        scene=Scene(
+            star_jmag=5.357, star_spectral_type="M5.5V", planet_contrast=_PLANET_CONTRAST,
+            planet_separation_mas=37.3, planet_position_angle_deg=0.0,
+            planet_radial_velocity_kms=-40.9,
+        ),
+    )
+    state = replace(state, results=state.results.add_component(
+        "characterization.spectro", _spectro_payload(wl_min_um=wl_min_um, wl_max_um=wl_max_um),
+    ))
+
+    def snr(planet: str, without: str) -> float:
+        stage = _stage(
+            _context(tmp_path), planet_template=planet, planet_template_without_species=without,
+            star_template="m55v_o2", telluric_template="armazones_o2",
+            telluric_airmass_rescale=False, star_telluric_rv_kms=-22.204,
+            resolving_power=30_000.0, integration_time_s=28_800.0,
+            continuum_filter_width_res_elements=30, snr_vs_r_points=0, rv_scan_points=0,
+        )
+        return float(stage.apply(state).results.components["characterization.hdc_ccf"][
+            "species_detection_snr"
+        ])
+
+    real = snr("earth_o2", "earth_o2_no_o2")
+    contamination = snr(flat("with", 0.300), flat("without", 0.303))
+    assert real > 0.0
+    assert abs(contamination) < 0.02 * real
+
+
+def test_species_template_refused_on_the_renormalizing_r30000_path(tmp_path: Path) -> None:
+    stage = _stage(_context(tmp_path), planet_template_without_species="earth")
+    with pytest.raises(ValueError, match="native"):
+        stage.apply(_state())
+
+
+def test_r_scan_holds_the_continuum_filter_physical_width(tmp_path: Path) -> None:
+    """At the headline R the scan point is the headline statistic; the filter's
+    channel count scales with R so its width in wavelength stays fixed."""
+
+    out = _stage(
+        _context(tmp_path),
+        resolving_power=3000.0,
+        snr_vs_r_points=5,
+        rv_scan_points=0,
+        continuum_filter_width_res_elements=40,
+    ).apply(_state()).results.components["characterization.hdc_ccf"]
+    r_scan = np.asarray(out["snr_vs_resolving_power_r"])
+    assert r_scan[-1] > 3000.0
+    rescan = _stage(
+        _context(tmp_path),
+        resolving_power=float(r_scan[2]),
+        snr_vs_r_points=0,
+        rv_scan_points=0,
+        continuum_filter_width_res_elements=round(40 * r_scan[2] / 3000.0),
+    ).apply(_state()).results.components["characterization.hdc_ccf"]
+    assert out["snr_vs_resolving_power"][2] == pytest.approx(rescan["ccf_snr"], rel=1e-12)
+
+
+def test_sky_template_gives_the_window_its_radiance_share(tmp_path: Path) -> None:
+    """The upstream sky is allocated to a spectrograph window by width; with a
+    radiance template the window instead receives the radiance-weighted share
+    of the full-band sky. A radiance three times brighter inside a half-band
+    window puts 3/4 of the sky photons there, not 1/2."""
+
+    window = (_BAND_CENTRE_UM - 0.25 * _BAND_WIDTH_UM, _BAND_CENTRE_UM + 0.25 * _BAND_WIDTH_UM)
+    grid = np.linspace(1.0, 1.5, 20_001)
+    path = tmp_path / "sky.csv"
+    path.write_text(
+        "# kind: sky_radiance\nwavelength_um,value\n"
+        + "\n".join(
+            f"{w:.8f},{3.0 if window[0] <= w <= window[1] else 1.0}" for w in grid
+        )
+        + "\n"
+    )
+    state = _state(free_spectral_range_fraction=0.5)
+    params = dict(snr_vs_r_points=0, rv_scan_points=0, telluric_template=None)
+    flat = _stage(_context(tmp_path), **params).apply(state).results.components[
+        "characterization.hdc_ccf"
+    ]
+    shaped = _stage(_context(tmp_path), sky_template=str(path), **params).apply(
+        state
+    ).results.components["characterization.hdc_ccf"]
+    window_by_width = flat["upstream_window_sky_rate_hz"]
+    coverage = flat["channel_band_coverage_fraction"]
+    assert flat["ccf_sky_rate_hz_total"] == pytest.approx(window_by_width * coverage, rel=5e-3)
+    assert shaped["ccf_sky_rate_hz_total"] == pytest.approx(
+        1.5 * window_by_width * coverage, rel=5e-3
+    )

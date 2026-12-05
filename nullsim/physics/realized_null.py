@@ -48,6 +48,7 @@ __all__ = [
     "bias_cross_moments",
     "bias_cross_variance",
     "draw_correlated_opd_realizations",
+    "field_jitter_first_order_leak",
     "normalized_wavelength_weights",
     "piston_covariance_with_common_mode_m2",
     "realized_null_depth_mc",
@@ -405,6 +406,12 @@ def realized_null_depth_mc(
     wavelength_weights: NDArray[np.float64] | None = None,
     return_dark_fields: bool = False,
     return_per_port_power: bool = False,
+    field_jitter_log_basis: NDArray[np.complex128] | None = None,
+    field_jitter_log_hessian: NDArray[np.complex128] | None = None,
+    field_jitter_seed: int | None = None,
+    field_additive_rms: NDArray[np.float64] | None = None,
+    field_additive_seed: int | None = None,
+    reference_power: NDArray[np.float64] | None = None,
 ) -> RealizedNullResult:
     """Monte-Carlo realized null depth on the dark ports.
 
@@ -462,6 +469,43 @@ def realized_null_depth_mc(
             and the bias response used by :func:`bias_cross_moments`.
         wavelength_weights: Detected stellar photon rate per bin (any
             normalization), shape ``(n_wl,)``. ``None`` weights bins equally.
+        field_jitter_log_basis: Optional log-field basis ``B`` of shape
+            ``(n_terms, n_wl, M)``, e.g. grating coupler alignment jitter.
+            Each realization draws ``z ~ N(0, 1)`` per (term, mode group),
+            shared by duplicated inputs as piston is, and multiplies mode
+            ``m`` by ``exp(sum_t z_t B[t, k, m] + 0.5 sum_ts z_t z_s
+            H[t, s, k, m])`` at bin ``k``. No part is removed by the fringe
+            tracker. For grating coupler decenter the phase is zero at each
+            chip's own coupler center wavelength, and a tracker pooling
+            photons over several bands, each with its own couplers, sees
+            only a small OPD-like projection, so neglecting the removal is
+            slightly conservative.
+        field_jitter_log_hessian: ``H`` of shape ``(n_terms, n_terms, n_wl,
+            M)``; ``None`` keeps the first-order term only.
+        field_jitter_seed: Base seed of the jitter stream, separate from the
+            piston stream so the other draws do not change; callers pass the
+            same value for every polarization arm so the arms share draws.
+            Defaults to ``seed + 3_000_017``.
+        field_additive_rms: Optional ``(n_wl, M)`` RMS of a circular complex
+            Gaussian field added to each mode's stellar field before the
+            multiplicative perturbations, e.g. the AO halo an off-axis mode
+            collects. One unit draw per (realization, mode group) serves every
+            bin, so the term is fully correlated across the band and shared
+            by duplicated inputs. It is extra light measured against the
+            coherent field: each realization's leak is normalized by the
+            perturbed coherent field's output power, without the additive
+            part, so its mean leak is ``sum_m |U_pm|^2 rms_m^2`` over that
+            power to first order.
+        field_additive_seed: Base seed of the additive stream, separate from
+            the others; pass the same value for every polarization arm.
+            Defaults to ``seed + 5_000_011``.
+        reference_power: Optional fixed power, broadcastable to ``(n_az,
+            n_wl)``, that each realization's dark power (and its dark-field
+            deviations) is divided by instead of the realization's own
+            coherent output power, e.g. the star-centered coupled star when
+            ``stellar_field`` is the much weaker star an off-axis mode
+            couples. The chip-only ``ideal_*`` fields keep their own
+            normalization.
 
     Returns:
         A :class:`RealizedNullResult` whose ``mean_null_depth`` ==
@@ -522,6 +566,11 @@ def realized_null_depth_mc(
             f"2-D (n_az, M), or 3-D (n_az, n_wl, M); got ndim={field_in.ndim}."
         )
     n_azimuths = int(fields_per_az_wl.shape[0])
+    reference = (
+        None
+        if reference_power is None
+        else np.broadcast_to(np.asarray(reference_power, dtype=np.float64), (n_azimuths, n_wl))
+    )
 
     wavelengths = np.asarray(wavelengths_m, dtype=np.float64)
     if wavelengths.shape != (n_wl,):
@@ -590,6 +639,36 @@ def realized_null_depth_mc(
                 f"({draws_arr.shape[2]}) does not match n_modes={n_modes} or "
                 "mode_group_indices."
             )
+    jitter_basis: NDArray[np.complex128] | None = None
+    jitter_hessian: NDArray[np.complex128] | None = None
+    if field_jitter_log_basis is not None:
+        jitter_basis = np.asarray(field_jitter_log_basis, dtype=np.complex128)
+        if jitter_basis.ndim != 3 or jitter_basis.shape[1:] != (n_wl, n_modes):
+            raise ValueError(
+                "realized_null_depth_mc: field_jitter_log_basis must have shape "
+                f"(n_terms, {n_wl}, {n_modes}); got {jitter_basis.shape}."
+            )
+        if field_jitter_log_hessian is not None:
+            jitter_hessian = np.asarray(field_jitter_log_hessian, dtype=np.complex128)
+            n_terms = jitter_basis.shape[0]
+            if jitter_hessian.shape != (n_terms, n_terms, n_wl, n_modes):
+                raise ValueError(
+                    "realized_null_depth_mc: field_jitter_log_hessian must have "
+                    f"shape ({n_terms}, {n_terms}, {n_wl}, {n_modes}); got "
+                    f"{jitter_hessian.shape}."
+                )
+    if field_jitter_seed is None and seed is not None:
+        field_jitter_seed = int(seed) + 3_000_017
+    additive_rms: NDArray[np.float64] | None = None
+    if field_additive_rms is not None:
+        additive_rms = np.asarray(field_additive_rms, dtype=np.float64)
+        if additive_rms.shape != (n_wl, n_modes):
+            raise ValueError(
+                "realized_null_depth_mc: field_additive_rms must have shape "
+                f"({n_wl}, {n_modes}); got {additive_rms.shape}."
+            )
+        if field_additive_seed is None and seed is not None:
+            field_additive_seed = int(seed) + 5_000_011
     sigma, sigma_group_indices = _sigma_for_mode_or_group(
         ao_piston_opd_rms_per_sub_m,
         n_modes=n_modes,
@@ -730,7 +809,13 @@ def realized_null_depth_mc(
     _AZIMUTH_SEED_STRIDE = 10_007
 
     draws_per_az: list[
-        tuple[np.ndarray, np.ndarray | None, np.ndarray | None]
+        tuple[
+            np.ndarray,
+            np.ndarray | None,
+            np.ndarray | None,
+            np.ndarray | None,
+            np.ndarray | None,
+        ]
     ] = []
     for az_idx in range(n_azimuths):
         sub_seed = (
@@ -796,7 +881,36 @@ def realized_null_depth_mc(
             )
             if sigma_i_group_indices is not None:
                 log_I_draws = log_I_draws[:, sigma_i_group_indices]
-        draws_per_az.append((opd_draws, fiber_phase_draws, log_I_draws))
+        jitter_draws: np.ndarray | None = None
+        if jitter_basis is not None:
+            jitter_rng = np.random.default_rng(
+                None
+                if field_jitter_seed is None
+                else int(field_jitter_seed) + az_idx * _AZIMUTH_SEED_STRIDE
+            )
+            n_jitter_groups = (
+                n_modes if group_indices is None else int(np.max(group_indices)) + 1
+            )
+            jitter_draws = jitter_rng.standard_normal(
+                (n_per_az, jitter_basis.shape[0], n_jitter_groups)
+            )
+            if group_indices is not None:
+                jitter_draws = jitter_draws[:, :, group_indices]
+        additive_draws: np.ndarray | None = None
+        if additive_rms is not None:
+            additive_rng = np.random.default_rng(
+                None
+                if field_additive_seed is None
+                else int(field_additive_seed) + az_idx * _AZIMUTH_SEED_STRIDE
+            )
+            n_groups = n_modes if group_indices is None else int(np.max(group_indices)) + 1
+            z = additive_rng.standard_normal((2, n_per_az, n_groups))
+            additive_draws = (z[0] + 1j * z[1]) / math.sqrt(2.0)
+            if group_indices is not None:
+                additive_draws = additive_draws[:, group_indices]
+        draws_per_az.append(
+            (opd_draws, fiber_phase_draws, log_I_draws, jitter_draws, additive_draws)
+        )
 
     if bright is not None:
         bright_idx_mc: NDArray[np.intp] | None = bright
@@ -815,29 +929,46 @@ def realized_null_depth_mc(
 
         for az_idx in range(n_azimuths):
             field_az = fields_per_az_wl[az_idx, k]
-            opd_draws, fiber_phase_draws, log_I_draws = draws_per_az[az_idx]
+            (
+                opd_draws, fiber_phase_draws, log_I_draws, jitter_draws, additive_draws
+            ) = draws_per_az[az_idx]
             phase = 2.0 * np.pi * opd_draws / wl
             if fiber_phase_draws is not None:
                 phase = phase + fiber_phase_draws
 
-            perturbed = field_az[np.newaxis, :] * np.exp(1j * phase)
+            multiplier = np.exp(1j * phase)
             if log_I_draws is not None:
-                perturbed = perturbed * np.exp(0.5 * log_I_draws)
+                multiplier = multiplier * np.exp(0.5 * log_I_draws)
+            if jitter_draws is not None:
+                log_jitter = np.einsum("ntm,tm->nm", jitter_draws, jitter_basis[:, k, :])
+                if jitter_hessian is not None:
+                    log_jitter = log_jitter + 0.5 * np.einsum(
+                        "ntm,tsm,nsm->nm", jitter_draws, jitter_hessian[:, :, k], jitter_draws
+                    )
+                multiplier = multiplier * np.exp(log_jitter)
+            perturbed = field_az[np.newaxis, :] * multiplier
 
             out = np.einsum("ij,nj->ni", u_k, perturbed)
+            total = np.sum(np.abs(out) ** 2, axis=1)
+            if additive_draws is not None:
+                # Normalized by the coherent part alone (see field_additive_rms).
+                out = out + np.einsum(
+                    "ij,nj->ni", u_k, additive_draws * additive_rms[k] * multiplier
+                )
             power = np.abs(out) ** 2
-            total = np.sum(power, axis=1)
             safe_total = np.where(total > 0.0, total, 1.0)
+            norm = total if reference is None else np.full_like(total, reference[az_idx, k])
+            safe_norm = np.where(norm > 0.0, norm, 1.0)
             dark_power = np.sum(power[:, dark], axis=1)
             ratio = np.where(
-                total > 0.0,
-                dark_power / safe_total,
+                norm > 0.0,
+                dark_power / safe_norm,
                 0.0,
             )
             if mean_dark_power_by_port_wl is not None:
                 per_port_frac = np.where(
-                    total[:, np.newaxis] > 0.0,
-                    power[:, dark] / safe_total[:, np.newaxis],
+                    norm[:, np.newaxis] > 0.0,
+                    power[:, dark] / safe_norm[:, np.newaxis],
                     0.0,
                 )
                 mean_dark_power_by_port_wl[:, k] += np.mean(per_port_frac, axis=0)
@@ -873,8 +1004,12 @@ def realized_null_depth_mc(
             pooled_bright[start : start + n_per_az] = bright_denom
             if return_dark_fields:
                 static_out = u_k @ field_az
-                static_norm = math.sqrt(float(np.sum(np.abs(static_out) ** 2)))
-                scale = np.where(total > 0.0, np.sqrt(np.where(total > 0.0, total, 1.0)), 1.0)
+                static_norm = math.sqrt(
+                    float(np.sum(np.abs(static_out) ** 2))
+                    if reference is None
+                    else float(reference[az_idx, k])
+                )
+                scale = np.where(norm > 0.0, np.sqrt(safe_norm), 1.0)
                 dark_field_deviations[k, start : start + n_per_az] = (
                     out[:, dark] / scale[:, np.newaxis]
                     - static_out[dark][np.newaxis, :] / static_norm
@@ -929,6 +1064,56 @@ def realized_null_depth_mc(
         bias_dark_response=bias_dark_response,
         mean_dark_power_by_port_wl=mean_dark_power_by_port_wl,
     )
+
+
+def field_jitter_first_order_leak(
+    *,
+    u_stack: NDArray[np.complex128],
+    stellar_field: NDArray[np.complex128],
+    dark_indices: NDArray[np.intp],
+    field_jitter_log_basis: NDArray[np.complex128],
+    mode_group_indices: NDArray[np.intp] | None = None,
+) -> NDArray[np.float64]:
+    """First-order mean dark-port leak added by a log-field jitter, per port and bin.
+
+    For ``E_m -> E_m (1 + sum_t z_tg B_tm)`` with independent unit-normal
+    ``z`` per (term, group), the added mean power on port ``p`` is
+    ``sum_t sum_g |sum_{m in g} U_pm E_m B_tm|^2``, divided here by the
+    static total output power. Exact to second order in ``B`` when the
+    static dark field vanishes; otherwise the Hessian and the static-field
+    cross term add terms proportional to the static dark amplitude.
+
+    ``stellar_field`` follows :func:`realized_null_depth_mc`: ``(M,)``,
+    ``(n_az, M)``, or ``(n_az, n_wl, M)``, azimuths averaged. Returns shape
+    ``(n_dark, n_wl)``.
+    """
+
+    u = np.asarray(u_stack, dtype=np.complex128)
+    n_ports, n_modes, n_wl = u.shape
+    field = np.asarray(stellar_field, dtype=np.complex128)
+    if field.ndim == 1:
+        field = field[np.newaxis]
+    if field.ndim == 2:
+        field = np.broadcast_to(field[:, np.newaxis, :], (field.shape[0], n_wl, n_modes))
+    basis = np.asarray(field_jitter_log_basis, dtype=np.complex128)
+    groups = (
+        np.arange(n_modes)
+        if mode_group_indices is None
+        else np.asarray(mode_group_indices, dtype=np.intp)
+    )
+    one_hot = np.zeros((n_modes, int(np.max(groups)) + 1))
+    one_hot[np.arange(n_modes), groups] = 1.0
+    dark = np.asarray(dark_indices, dtype=np.intp)
+    response = np.einsum("pmk,akm,tkm,mg->akptg", u[dark], field, basis, one_hot)
+    added = np.sum(np.abs(response) ** 2, axis=(3, 4))  # (n_az, n_wl, n_dark)
+    total = np.sum(np.abs(np.einsum("pmk,akm->akp", u, field)) ** 2, axis=2)
+    # A dark bin contributes no leak fraction, as in the MC.
+    fraction = np.where(
+        total[:, :, np.newaxis] > 0.0,
+        added / np.where(total > 0.0, total, 1.0)[:, :, np.newaxis],
+        0.0,
+    )
+    return np.mean(fraction, axis=0).T
 
 
 def _validate_mode_group_indices(

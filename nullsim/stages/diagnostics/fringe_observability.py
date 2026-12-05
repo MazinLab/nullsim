@@ -28,6 +28,7 @@ from nullsim.physics.fringe_observability import (
 )
 from nullsim.pipeline import BaseStage, SimulationState, register_stage
 from nullsim.stages._mode_splitter import splitter_physical_indices
+from nullsim.stages._science_bands import ScienceBandSpec, pooled_band_photon_ratios
 from nullsim.stages._utils import detector_n_pol_arms, unique_component_name
 
 _LOGGER = logging.getLogger(__name__)
@@ -98,6 +99,12 @@ class FringeObservability(BaseStage):
             "auto"
         )
         dark_rate_hz_per_channel: float = PydanticField(default=0.0, ge=0.0)
+        # Bands whose tracker chips pool piston information with this one
+        # (see _pooled_band_fisher_blocks). Same entries as
+        # fringe_tracking.closed_loop; empty keeps the active chip alone.
+        simultaneous_science_bands: tuple[str, ...] = ()
+        simultaneous_science_band_transmissions: tuple[float, ...] = ()
+        simultaneous_science_band_specs: tuple[ScienceBandSpec, ...] = ()
         relative_singular_threshold: float = PydanticField(
             default=1.0e-6,
             gt=0.0,
@@ -193,6 +200,13 @@ class FringeObservability(BaseStage):
         cophasing_lock_threshold_nm: float = PydanticField(default=10.0, ge=0.0)
         max_weak_modes: int = PydanticField(default=4, ge=0, le=12)
         include_response_matrix: bool = True
+
+    def required_consumes(self) -> frozenset[str]:
+        params = self.params_model
+        if params.simultaneous_science_bands or params.simultaneous_science_band_specs:
+            # Pooled bands price each band's photons from the scene star.
+            return frozenset(self.consumes | {"scene"})
+        return frozenset(self.consumes)
 
     def apply(self, state: SimulationState) -> SimulationState:
         params = self.params_model
@@ -296,6 +310,20 @@ class FringeObservability(BaseStage):
             params=params,
             stage_name=self.type_name,
         )
+        pooled_blocks, pooled_bands = _pooled_band_fisher_blocks(
+            state=state,
+            arm_fields=arm_fields,
+            u_stack=u_stack,
+            wavelengths_m=wavelengths_m,
+            bright_indices=bright_indices,
+            wavelength_groups=wavelength_groups,
+            piston_basis=basis_set.chip_basis,
+            frame_time_s=frame_time_s,
+            params=params,
+            stage_name=self.type_name,
+        )
+        if pooled_blocks:
+            whitened_fisher = np.vstack(pooled_blocks)
         svd = svd_observability(
             whitened_fisher,
             relative_threshold=float(params.relative_singular_threshold),
@@ -532,6 +560,8 @@ class FringeObservability(BaseStage):
 
         ft_payload = _find_component(state, _FT_PREFIX, self.type_name, required=False)
         payload: dict[str, Any] = {
+            # Consumers find this payload by its type, whatever the instance ID.
+            "stage_type": self.type_name,
             "n_modes": int(n_modes),
             "n_chip_input_modes": int(n_modes),
             "n_physical_piston_modes": int(basis_set.n_physical_modes),
@@ -590,6 +620,17 @@ class FringeObservability(BaseStage):
             "observable_fraction": float(svd.observable_fraction),
             "condition_number": float(svd.condition_number),
             "truncated_condition_number": float(svd.truncated_condition_number),
+            **pooled_bands,
+            "pooled_band_scope": (
+                "active band only"
+                if not pooled_blocks
+                else (
+                    f"{len(pooled_blocks)} pooled bands in the CRLB, piston "
+                    "covariance, and linear Monte Carlo; the channel sweep, "
+                    "nonlinear and Gauss-Newton trials, and exported whitened "
+                    "response use the active band alone"
+                )
+            ),
             "crlb_piston_rms_nm": float(crlb.piston_rms_m * _M_TO_NM),
             "crlb_coordinate_rms_nm": float(crlb.coordinate_rms_m * _M_TO_NM),
             "crlb_truncated_piston_rms_nm": float(
@@ -1116,6 +1157,7 @@ def _expected_count_budget(
     params: FringeObservability.Params,
     stage_name: str,
     arm: int | None = None,
+    rate_scale: float = 1.0,
 ) -> tuple[
     NDArray[np.float64],
     NDArray[np.float64],
@@ -1131,6 +1173,7 @@ def _expected_count_budget(
         params=params,
         stage_name=stage_name,
         arm=arm,
+        rate_scale=rate_scale,
     )
     signal_counts = (signal_rates.T.reshape(-1) * float(frame_time_s)).astype(
         np.float64,
@@ -1294,7 +1337,10 @@ def _signal_rate_channels_hz(
     params: FringeObservability.Params,
     stage_name: str,
     arm: int | None = None,
+    rate_scale: float = 1.0,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], dict[str, Any]]:
+    # rate_scale multiplies the detected rates before the count-rate cap: a
+    # sibling band's chip with its own detectors (_pooled_band_fisher_blocks).
     # Each PBS polarization arm has its own independent SNSPD channels, so
     # pooled dual-pol diagnostics clip each arm against the per-detector
     # channel cap before summing arms rather than applying one detector's
@@ -1313,6 +1359,7 @@ def _signal_rate_channels_hz(
                 params=params,
                 stage_name=stage_name,
                 arm=arm_i,
+                rate_scale=rate_scale,
             )
             if selected_sum is None:
                 selected_sum = sel_i.copy()
@@ -1380,6 +1427,9 @@ def _signal_rate_channels_hz(
         selected = selected * qe_scale
         selected_by_wavelength = selected_by_wavelength * qe_scale
         count_source = f"{source_metadata['rate_source']} scaled to tracker_qe"
+    if rate_scale != 1.0:
+        selected = selected * rate_scale
+        selected_by_wavelength = selected_by_wavelength * rate_scale
 
     cap = params.tracker_count_rate_cap_hz_per_channel
     # tracker_count_rate_cap_hz_per_channel is specified as the pooled ceiling
@@ -1608,6 +1658,95 @@ def _whitened_piston_response(
     return response, projected_counts, whitened
 
 
+def _pooled_band_fisher_blocks(
+    *,
+    state: SimulationState,
+    arm_fields: NDArray[np.complex128],
+    u_stack: NDArray[np.complex128],
+    wavelengths_m: NDArray[np.float64],
+    bright_indices: NDArray[np.intp],
+    wavelength_groups: tuple[NDArray[np.intp], ...],
+    piston_basis: NDArray[np.float64],
+    frame_time_s: float,
+    params: FringeObservability.Params,
+    stage_name: str,
+) -> tuple[list[NDArray[np.float64]], dict[str, Any]]:
+    """Whitened piston rows of every pooled band's tracker chip, and the bands.
+
+    With pooled bands set, each band (``pooled_band_photon_ratios``, the
+    rule ``simultaneous_band_rate_scale`` uses, so the tracker and this CRLB
+    count the same photons) is a tracker chip on its own detectors. Its rows
+    are this chip's whitened response evaluated with the detected rates
+    multiplied by the band's photon ratio before the count-rate cap, so each
+    band clips against its own detectors, then multiplied by
+    ``lambda_ref / lambda_b``: OPD information per photon scales as
+    ``1 / lambda^2``. The run's own band contributes this chip's rows
+    unchanged: they already hold its counts and derivatives at the grid's
+    own wavelengths, so pooling only the run's band reproduces the unpooled
+    CRLB exactly. (``fringe_tracking.closed_loop`` weights its own band by
+    its passband photons and ``(lambda_ref / center)^2``, which differ from
+    one by under 0.5% when the grid spans the passband.) Stacking the rows
+    sums the Fisher matrices.
+
+    Assumptions: the sibling chips' tracker response has the same shape as
+    this chip's (the same unitary design scaled to its band), and the piston
+    is one OPD common to all bands, true for NAYRA's free-space front end
+    with no fiber between the bands' paths. Returns no blocks when nothing
+    is pooled. The second return lists each band's label, center, photon
+    ratio, whether it is the run's own band, and its share of the Fisher
+    information (photon ratio times ``(lambda_ref / lambda_b)^2``, one for
+    the run's band), ignoring the count-rate cap.
+    """
+
+    if not (params.simultaneous_science_bands or params.simultaneous_science_band_specs):
+        return [], {}
+    if state.scene.star_jmag is None:
+        raise ValueError(
+            f"{stage_name}: pooled science bands require scene.star_jmag to "
+            "price each band."
+        )
+    # The state's micron grid, not a round trip through meters, so band
+    # membership is decided on the same numbers closed loop sees.
+    grid_um = tuple(
+        float(w)
+        for w in (state.photon_rates.wavelength_grid_um or state.field.wavelength_grid_um)
+    )
+    reference_um = grid_um[len(grid_um) // 2]
+    blocks = []
+    bands = pooled_band_photon_ratios(
+        magnitude=float(state.scene.star_jmag),
+        current_wavelength_grid_um=grid_um,
+        stage_name=stage_name,
+        custom_bands=params.simultaneous_science_band_specs,
+        band_magnitudes=state.scene.star_band_magnitudes,
+        science_bands=params.simultaneous_science_bands,
+        band_transmissions=params.simultaneous_science_band_transmissions,
+    )
+    for _label, center_um, ratio, is_current in bands:
+        rows, _ = _piston_fisher_whitened(
+            state=state,
+            arm_fields=arm_fields,
+            u_stack=u_stack,
+            wavelengths_m=wavelengths_m,
+            bright_indices=bright_indices,
+            wavelength_groups=wavelength_groups,
+            piston_basis=piston_basis,
+            frame_time_s=frame_time_s,
+            params=params,
+            stage_name=stage_name,
+            rate_scale=1.0 if is_current else ratio,
+        )
+        blocks.append(rows if is_current else rows * (reference_um / center_um))
+    info = [1.0 if cur else r * (reference_um / c) ** 2 for _, c, r, cur in bands]
+    return blocks, {
+        "pooled_band_labels": tuple(label for label, *_ in bands),
+        "pooled_band_center_um": tuple(float(c) for _, c, _, _ in bands),
+        "pooled_band_photon_ratio": tuple(float(r) for _, _, r, _ in bands),
+        "pooled_band_is_current": tuple(bool(cur) for *_, cur in bands),
+        "pooled_band_information_share": tuple(float(w / sum(info)) for w in info),
+    }
+
+
 def _piston_fisher_whitened(
     *,
     state: SimulationState,
@@ -1620,6 +1759,7 @@ def _piston_fisher_whitened(
     frame_time_s: float,
     params: FringeObservability.Params,
     stage_name: str,
+    rate_scale: float = 1.0,
 ) -> tuple[NDArray[np.float64], int]:
     """Whitened piston response carrying the Fisher information of all arms.
 
@@ -1649,6 +1789,7 @@ def _piston_fisher_whitened(
                 params=params,
                 stage_name=stage_name,
                 arm=arm,
+                rate_scale=rate_scale,
             )
         )
         blocks.append(

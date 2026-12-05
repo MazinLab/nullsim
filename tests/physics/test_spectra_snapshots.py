@@ -348,7 +348,7 @@ def test_sky_radiance_is_an_emission_spectrum_with_an_oh_line_forest(site):
 # --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("name", ["earth", "venus"])
+@pytest.mark.parametrize("name", ["earth", "venus", "earth_o2", "earth_o2_no_o2"])
 def test_albedo_provenance_pins_the_frozen_psg_config_by_recomputed_digest(name):
     # A recorded hash nobody recomputes is decoration. Read the committed
     # config the header names, hash its bytes here, and require the match --

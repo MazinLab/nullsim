@@ -2518,6 +2518,40 @@ def test_detection_curve_amp_servo_uses_simultaneous_science_bands(
     assert simultaneous > single
 
 
+def test_chip_input_rate_prices_the_active_band_with_its_custom_zero_point() -> None:
+    """A custom I band on a 0.70 um grid (nearest letter R) prices the
+    amplitude-servo photons with the star's I magnitude, not its R one."""
+
+    from nullsim.physics.photometry import (
+        i_band_zero_point_flux_density,
+        r_band_zero_point_flux_density,
+    )
+    from nullsim.pipeline.state import STAR_BAND_MAGNITUDES_COMPONENT
+    from nullsim.stages.sensitivity.detection_curve import _chip_input_stellar_rate_hz
+
+    mags = {"R": 9.45, "I": 7.41, "J": 5.357}
+    state = _keck_like_state(wavelengths_um=tuple(np.linspace(0.665, 0.735, 8)))
+    state = replace(
+        state,
+        scene=state.scene.add_component(STAR_BAND_MAGNITUDES_COMPONENT, mags),
+    )
+    own_i = {"center_um": 0.70, "width_um": 0.08, "zero_point_band": "I"}  # spans the grid
+
+    as_i = _chip_input_stellar_rate_hz(
+        state,
+        DetectionCurve.Params(
+            n_bright_ports=1, n_dark_ports=3, simultaneous_science_band_specs=(own_i,)
+        ),
+    )
+    as_r = _chip_input_stellar_rate_hz(
+        state, DetectionCurve.Params(n_bright_ports=1, n_dark_ports=3)
+    )
+    expected = (
+        i_band_zero_point_flux_density() * 10 ** (-0.4 * mags["I"])
+    ) / (r_band_zero_point_flux_density() * 10 ** (-0.4 * mags["R"]))
+    assert as_i / as_r == pytest.approx(expected, rel=1e-9)
+
+
 def test_detection_curve_planet_coupling_picks_up_obstruction(
     tmp_path: Path,
 ) -> None:
@@ -3970,3 +4004,18 @@ def test_legacy_leakage_static_share_converts_to_opd_share() -> None:
         "effective_common_static_variance_fraction": 0.25,
         "effective_common_opd_static_variance_fraction": 0.3,
     })[2] == 0.3
+
+
+def test_causal_wiener_rejects_a_temporal_sample_time_override() -> None:
+    """Only the exposure that produced the CRLB belongs in N = 2 C T."""
+
+    from nullsim.stages.sensitivity.detection_curve import _causal_wiener_covariance_m2
+
+    with pytest.raises(ValueError, match="does not apply to causal_wiener"):
+        _causal_wiener_covariance_m2(
+            state=None,
+            payload={"frame_time_s": 0.05},
+            covariance_m2=np.eye(3),
+            temporal_sample_time_s=5.0e-5,
+            stage_name="test",
+        )

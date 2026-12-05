@@ -1,0 +1,15 @@
+# Comparison case for examples/nayra_eelt_o2_proxima.toml: the O2 chip's
+# modes stay centered on the star in characterization, as in a blind search.
+# Proxima b at 1.69 lambda/d couples at 0.21% of on-axis; the star couples
+# fully, so the chip's null works against 470 times more starlight per unit
+# planet light than in the planet-centered baseline.
+
+extends = "../nayra_eelt_o2_proxima.toml"
+
+[run]
+name = "nayra_eelt_o2_proxima_b_star_centered"
+description = "NAYRA E-ELT O2, Proxima b, star-centered characterization (comparison case)."
+
+[[pipeline.stages]]
+id = "characterization"
+pointing = "star"

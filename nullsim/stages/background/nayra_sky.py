@@ -30,6 +30,9 @@ __all__ = ["NayraSkyBackground"]
 
 
 _SKY_MAG_ARCSEC2 = {
+    # Cerro Armazones broad Cousins I sky from SkyCalc; derivation beside
+    # SITE_SKY_MAG_ARCSEC2 in sky_surface_brightness.py.
+    "I": 19.52,
     "Y": 17.0,
     "J": 15.5,
     "H": 13.0,
@@ -40,6 +43,7 @@ _SKY_MAG_ARCSEC2 = {
 ARCSEC2_PER_STERADIAN = (180.0 * 3600.0 / np.pi) ** 2
 
 _DARK_PORT_SPAXEL_ARCSEC2 = {
+    "I": 0.002,  # J value scaled by (0.8 / 1.25)^2
     "Y": 0.0035,
     "J": 0.005,
     "H": 0.005,
@@ -60,7 +64,7 @@ class NayraSkyBackground(BaseStage):
 
         model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
-        band: Literal["Y", "J", "H", "K"] | None = None
+        band: Literal["I", "Y", "J", "H", "K"] | None = None
         sky_mag_arcsec2: float | None = PydanticField(default=None, gt=0.0)
         spaxel_arcsec2: float | None = PydanticField(default=None, gt=0.0)
         n_subapertures: int | None = PydanticField(default=None, ge=1)
@@ -164,23 +168,13 @@ def _require_wavelength_grid_um(state: SimulationState) -> tuple[float, ...]:
 def _resolve_band(
     band: str | None,
     wavelength_grid_um: tuple[float, ...],
-) -> Literal["Y", "J", "H", "K"]:
+) -> Literal["I", "Y", "J", "H", "K"]:
     if band is not None:
         return band
-    inferred = infer_band_from_wavelength_um(
-        float(wavelength_grid_um[len(wavelength_grid_um) // 2])
-    )
-    if inferred == "Y":
-        return "Y"
-    if inferred == "J":
-        return "J"
-    if inferred == "H":
-        return "H"
-    if inferred == "K":
-        return "K"
-    raise ValueError(
-        "background.nayra_sky could not infer a supported NAYRA band "
-        f"from the wavelength grid (got {inferred!r})."
+    # Nearest band this stage tabulates.
+    return infer_band_from_wavelength_um(
+        float(wavelength_grid_um[len(wavelength_grid_um) // 2]),
+        tuple(_SKY_MAG_ARCSEC2),
     )
 
 

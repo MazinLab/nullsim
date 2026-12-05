@@ -257,3 +257,56 @@ def test_provenance_number_reads_a_key_at_the_start_of_the_string():
 def test_provenance_number_returns_none_for_missing_or_unparsable_values():
     assert provenance_number("kind: albedo", "lsf_resolving_power") is None
     assert provenance_number("lsf_resolving_power: none", "lsf_resolving_power") is None
+
+
+def test_saturated_telluric_line_hides_a_coincident_planet_line_only_at_native_order() -> None:
+    """Multiply at native resolution, then blur: a saturated telluric line hides
+    a planet line at the same velocity and releases it once the offset exceeds
+    the line width. Blurring each curve first lets the line leak through."""
+
+    from nullsim.physics.spectra import constant_r_grid, convolve_to_resolving_power
+    from nullsim.physics.spectra import observe_through_transmission
+
+    wl = constant_r_grid(0.760, 0.770, 600_000.0)
+    line_center = 0.765
+    c_kms = 299_792.458
+    sigma_kms = 0.8  # intrinsic width, lambda / FWHM ~ 1.6e5
+
+    def gaussian(offset_kms: float) -> np.ndarray:
+        v = (wl / line_center - 1.0) * c_kms - offset_kms
+        return np.exp(-0.5 * (v / sigma_kms) ** 2)
+
+    telluric = np.exp(-30.0 * gaussian(0.0))  # saturated core
+
+    def signature(offset_kms: float, native: bool) -> float:
+        planet_line = 0.5 * gaussian(offset_kms)  # absorbed fraction of the continuum
+        if native:
+            observed = observe_through_transmission(wl, planet_line, telluric, 120_000.0)
+        else:
+            observed = convolve_to_resolving_power(
+                wl, planet_line, 120_000.0
+            ) * convolve_to_resolving_power(wl, telluric, 120_000.0, outside="edge")
+        return float(np.max(observed))
+
+    released = signature(15.0, native=True)
+    assert released > 0.1
+    # What remains is the planet line's own wings outside the saturated core.
+    assert signature(0.0, native=True) < 1.0e-2 * released
+    # The blurred core no longer reaches zero, so the wrong order leaks the line.
+    assert signature(0.0, native=False) > 0.1 * released
+
+
+def test_airmass_rescale_scales_optical_depth_with_the_path() -> None:
+    from nullsim.physics.spectra import rescale_transmission_airmass
+
+    t_141 = np.array([0.0, 1.0e-6, 0.3, 0.9, 1.0])
+    t_1 = rescale_transmission_airmass(t_141, 1.41, 1.0)
+    tau_ratio = np.log(t_141[1:-1]) / np.log(t_1[1:-1])
+    np.testing.assert_allclose(tau_ratio, 1.41, rtol=1e-12)
+    # Saturated stays saturated, clear stays clear, and the map inverts.
+    assert t_1[0] == 0.0 and t_1[-1] == 1.0
+    np.testing.assert_allclose(
+        rescale_transmission_airmass(t_1, 1.0, 1.41), t_141, rtol=1e-12
+    )
+    with pytest.raises(ValueError):
+        rescale_transmission_airmass(t_141, 0.9, 1.0)

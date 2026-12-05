@@ -25,7 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field as PydanticField
 
 from nullsim.pipeline import BaseStage, Field, SimulationState, Throughput, register_stage
 from nullsim.physics import ruilier_cassaing
-from nullsim.stages._utils import unique_component_name
+from nullsim.stages._utils import mode_acceptance_from_state, unique_component_name
 
 
 @register_stage
@@ -56,6 +56,12 @@ class SingleModeFiber(BaseStage):
 
     def apply(self, state: SimulationState) -> SimulationState:
         params = self.params_model
+        if mode_acceptance_from_state(state) is not None:
+            raise ValueError(
+                "injection.single_mode_fiber: the sub-aperture iris (ao.pyramid_wfs "
+                "iris_fraction) is modeled for the lenslet feed of injection.ideal, "
+                "with clear circular sub-apertures."
+            )
         wavelength_grid_um = _require_wavelength_grid_um(state)
         field_amplitudes = _require_field_amplitudes(state, wavelength_grid_um)
         strehl_ratio = _require_strehl_ratio(state, wavelength_grid_um)

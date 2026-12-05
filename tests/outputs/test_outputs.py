@@ -168,6 +168,17 @@ def test_sweep_results_writes_all_component_numeric_scalars(tmp_path: Path) -> N
     assert set(frame["cell_run_hash"]) == {"cell-run"}
 
 
+def test_sweep_results_serializes_structured_coordinates_as_json() -> None:
+    # A structured sweep value (a list of band-spec tables) was written as a
+    # Python repr string inside the JSON coordinate (2026-12-04).
+    from nullsim.outputs.sweep_results import _serialize_coord
+
+    value = [{"center_um": 1.26, "zero_point_band": "J"}, (1, np.float64(2.5))]
+    assert json.loads(_serialize_coord((("specs", value),))) == [
+        ["specs", [{"center_um": 1.26, "zero_point_band": "J"}, [1, 2.5]]]
+    ]
+
+
 def test_sweep_results_uses_separation_column_for_contrast_rows(
     tmp_path: Path,
 ) -> None:

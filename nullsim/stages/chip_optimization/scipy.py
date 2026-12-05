@@ -35,6 +35,7 @@ from scipy.optimize import minimize
 
 from nullsim.pipeline import BaseStage, SimulationState, register_stage
 from nullsim.stages._utils import (
+    mode_acceptance_from_state,
     mode_origin_positions_m,
     project_aperture_positions_for_pointing,
 )
@@ -343,6 +344,7 @@ class ChipOptimizationScipy(BaseStage):
                 subaperture_shape=subaperture_shape,
                 sector_bisector_angles_rad=sector_bisector_angles_rad,
                 sector_design_wavelength_m=sector_design_wl_m,
+                acceptance=mode_acceptance_from_state(state),
             )
             if params.kernel_basis == "disk_coherence"
             and stellar_radius_rad > 0.0
@@ -368,6 +370,7 @@ class ChipOptimizationScipy(BaseStage):
                 subaperture_shape=subaperture_shape,
                 sector_bisector_angles_rad=sector_bisector_angles_rad,
                 sector_design_wavelength_m=sector_design_wl_m,
+                acceptance=mode_acceptance_from_state(state),
                 disk_coherence_grid=disk_coherence_grid,
             )
             n_objective_rows = int(precomputed_null_field_stack.shape[0])
@@ -452,6 +455,7 @@ class ChipOptimizationScipy(BaseStage):
                 subaperture_shape=subaperture_shape,
                 sector_bisector_angles_rad=sector_bisector_angles_rad,
                 sector_design_wavelength_m=sector_design_wl_m,
+                acceptance=mode_acceptance_from_state(state),
                 wrap_phases=not bool(params.minimal_branch_init),
                 precomputed_null_field_stack=precomputed_null_field_stack,
             ))
@@ -561,6 +565,7 @@ class ChipOptimizationScipy(BaseStage):
                     subaperture_shape=subaperture_shape,
                     sector_bisector_angles_rad=sector_bisector_angles_rad,
                     sector_design_wavelength_m=sector_design_wl_m,
+                    acceptance=mode_acceptance_from_state(state),
                     wrap_phases=not bool(params.minimal_branch_init),
                     precomputed_null_field_stack=precomputed_null_field_stack,
                 )
@@ -587,6 +592,7 @@ class ChipOptimizationScipy(BaseStage):
                     subaperture_shape=subaperture_shape,
                     sector_bisector_angles_rad=sector_bisector_angles_rad,
                     sector_design_wavelength_m=sector_design_wl_m,
+                    acceptance=mode_acceptance_from_state(state),
                     wrap_phases=not bool(params.minimal_branch_init),
                     precomputed_null_field_stack=precomputed_null_field_stack,
                 )

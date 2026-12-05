@@ -1,0 +1,158 @@
+# NAYRA E-ELT grating coupler config, O2 A band (0.745-0.780 um), F star J
+# sweep. Extends the J run (nayra_eelt.toml) and overrides only what is band
+# specific. The star is priced with its I magnitude and the Cousins I zero
+# point (F-class colors from J); the sky is the SkyCalc radiance averaged
+# over this band, set at "background".
+
+extends = "nayra_eelt.toml"
+
+[run]
+name = "nayra_eelt_o2"
+description = "NAYRA E-ELT N=18 quadrature kernel-nuller, O2 A band, grating coupler front end, F star J sweep."
+
+[grid]
+wavelength_center_um = 0.7625
+wavelength_bandwidth_um = 0.035
+n_wavelength_bins = 20
+
+[[pipeline.stages]]
+id = "six_chip_architecture"
+primary_band = "O2"
+
+# SkyCalc Armazones band mean 0.876 at airmass 1.15 -> 0.891 at zenith
+# (derivation at "atmosphere" in nayra_eelt.toml).
+[[pipeline.stages]]
+id = "atmosphere"
+atmospheric_transmission = 0.891
+
+# O2 leaves the tree by two reflections: D1 (below 1.15 um) and D3 (O2 out
+# of the WFS light).
+[[pipeline.stages]]
+id = "dichroics"
+n_reflections = 2
+n_transmissions = 0
+
+[[pipeline.stages]]
+id = "hwp"
+design_wavelength_um = 0.7625
+
+# Projected O2 coupler: peak 0.83, 1 dB bandwidth 0.045 um. The O2 chip is
+# its own hardware, so its couplers get their own fabrication draw. The
+# center wavelength scatter is a fractional period error: J's 1.0 nm at
+# 1.26 um is 0.6 nm here.
+[[pipeline.stages]]
+id = "grating_coupler"
+fabrication_seed = 20261205
+peak_efficiency = 0.83
+one_db_bandwidth_um = 0.045
+center_wavelength_scatter_rms_nm = 0.6
+
+# Design wavelength: grid bin 11 (0.745875 + 0.00175k um), the bin nearest
+# the center of the spectrograph window (0.7590-0.7716 um, center 0.7653;
+# see "characterization"). The band-center bin, 0.761625, sat 30% of the
+# window's half width off center. The chip optimizer, chip, and both
+# characterization stages must stay on the same bin, so that each stage
+# trims each input arm against the same reference.
+#
+# Separations, the (4-channel) tracker floor, and the CRLB target are J's scaled by
+# wavelength (0.7625 / 1.26 = 0.605): anchors at the same lambda/d_sub, and
+# piston sensitivity per nm going as 1/lambda (see "chip_opt" in
+# nayra_eelt.toml).
+[[pipeline.stages]]
+id = "chip_opt"
+wl_design_um = 0.765125
+throughput_penalty_seps_mas = [3.03, 6.05, 12.10]
+tracker_observability_min_singular_per_nm = 7.6e-3
+tracker_observability_crlb_target_nm = 60.5
+
+# -2.2 dB on chip is an assumption: the J and H -1.7 dB plus 0.5 dB for
+# higher waveguide scattering loss at 760 nm.
+[[pipeline.stages]]
+id = "chip"
+wl_design_um = 0.765125
+insertion_loss_db = -2.2
+
+# J = 3 F star: a mean 1.6e8 cps per bright port per arm at QE 0.7; with the
+# 4.3x brightest-port imbalance measured on the J chip, 21,000 pixels
+# (2.1e9 cps) give 3x over the brightest port (2.8x with the 0.2 dB PBS).
+[[pipeline.stages]]
+id = "detector"
+band = "I"
+n_pixels_bright = 21000
+
+# The packaged SkyCalc Armazones radiance (sky_radiance_armazones.csv,
+# airglow plus atmospheric thermal) averaged over this band, 0.745-0.780 um
+# (trapezoid integral divided by the span), is 444 ph/s/m2/um/arcsec2:
+# m = -2.5 log10(444 / photon_rate_per_m2_per_bin(0, 0.7625, 1, band="I"))
+# = 19.96. The I-band table value (19.52) is the broad Cousins I sky, which
+# OH lines brighten.
+[[pipeline.stages]]
+id = "background"
+band = "I"
+sky_mag_arcsec2 = 19.96
+
+# Design bin 11 = 0.765125 um, the detection chip's (see "chip_opt").
+# The O2 chip's spectro port feeds an R = 30000 spectrograph on the O2 A
+# band only: the R branch head and the P branch, 0.7590-0.7716 um in the
+# telluric frame with room for +-90 km/s of planet shift (988 pixels per
+# polarization arm at 2 pixels per resolution element). Light on the port
+# outside the window is not dispersed and not detected. R = 30000 is the
+# baseline because it is far easier to build than 120000 and keeps most of
+# the O2 significance: in the photon-limited study (scripts/
+# nayra_o2_hdc_study.py, leak 5e-6 of the star, 8 h, per unit planet
+# coupling) the O2 lines alone reach 4.6 sigma at 30 km/s and 5.2 at 60 km/s
+# planet-minus-telluric velocity, about 85% of the R = 120000 values (5.4,
+# 6.1), falling to 1.6 at zero offset. The R = 120000 comparison is
+# examples/test/nayra_eelt_o2_proxima_r120k.toml. Including the R branch
+# added 6-10% to the cross correlation SNR at R = 120000 (2026-12-04).
+# awg_throughput = 0.7 is an ASSUMPTION, the value these configs use for an
+# on-chip arrayed waveguide grating; override it with the real device's.
+# n_spectro_pixels is per spectral bin here: each of the ~1000 bins carries
+# a small share of the port, far below one MKID pixel's 1e5 cps, so one
+# pixel per bin cannot saturate. It scales only dark counts (zero here).
+[[pipeline.stages]]
+id = "characterization"
+wl_design_um = 0.765125
+tracker_observability_min_singular_per_nm = 1.65e-3
+tracker_observability_crlb_target_nm = 60.5
+n_spectro_pixels = 1
+band = "I"
+spectrograph = "awg"
+awg_resolving_power = 30000.0
+resolving_power_cap = 30000.0
+awg_throughput = 0.7
+awg_pixels_per_resolution_element = 2
+awg_window_um = [0.7590, 0.7716]
+
+# Anchors to 1.5 lambda/d_sub = 33.1 mas at 0.7625 um.
+[[pipeline.stages]]
+id = "characterization_curve"
+wl_design_um = 0.765125
+band = "I"
+separation_max_mas = 33.1
+tracker_observability_min_singular_per_nm = 1.65e-3
+tracker_observability_crlb_target_nm = 60.5
+
+# Cross correlation on the R = 30000 port with the native-content O2
+# templates, which characterization.hdc_ccf multiplies before applying the
+# instrument profile. That order is the accurate one at any instrument
+# resolution, R = 30000 included: blurring each template first lets planet
+# lines leak through saturated telluric cores. The F star's velocity against
+# the tellurics is left at 0 (no particular star); the planet moves at
+# scene.planet's velocity relative to it. The continuum filter spans 0.77 nm
+# (30 elements at this R, 120 at R = 120000). The exposure
+# matches the observation's 8 h. The telluric template (airmass 1.41) is
+# Beer-Lambert rescaled to this zenith scene, the sky follows the Armazones
+# radiance across the band, and species_detection_snr prices the O2 lines
+# alone against the same planet without O2.
+[[pipeline.stages]]
+id = "hdc"
+type = "characterization.hdc_ccf"
+planet_template = "earth_o2"
+planet_template_without_species = "earth_o2_no_o2"
+star_template = "f5v_o2"
+telluric_template = "armazones_o2"
+sky_template = "armazones_radiance"
+star_telluric_rv_kms = 0.0
+integration_time_s = 28800.0
+continuum_filter_width_res_elements = 30

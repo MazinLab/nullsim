@@ -180,6 +180,9 @@ class HdcPerformanceStage(BaseStage):
         # compatible component, which is the one immediately upstream.
         upstream_performance: str | None = None
         upstream_sensitivity: str | None = None
+        # Star relative to the telluric frame (systemic plus barycentric);
+        # see characterization.hdc_ccf.
+        star_telluric_rv_kms: float = 0.0
 
     def apply(self, state: SimulationState) -> SimulationState:
         params = self.params_model
@@ -360,8 +363,14 @@ class HdcPerformanceStage(BaseStage):
             config_dir=_config_dir_from_context(self.context),
             lambda_min_um=band.lambda_min_um,
             lambda_max_um=float(grid_um[-1]),
-            max_shift_kms=abs(planet_rv_kms),
+            max_shift_kms=abs(planet_rv_kms) + abs(float(params.star_telluric_rv_kms)),
         )
+        if templates.native:
+            raise ValueError(
+                "performance.hdc runs on the R = 30000 content templates; the "
+                "native-content *_o2 snapshots need the multiply-then-blur "
+                "ordering only characterization.hdc_ccf implements."
+            )
         content_resolving_power = templates.content_resolving_power(r_grid)
         if content_resolving_power < resolving_power:
             raise ValueError(
@@ -408,6 +417,7 @@ class HdcPerformanceStage(BaseStage):
             planet_signal_rate_hz=reference_budget.planet_rate_hz,
             leakage_rate_hz=reference_budget.leak_rate_hz,
             planet_rv_kms=planet_rv_kms,
+            star_rv_kms=float(params.star_telluric_rv_kms),
         )
         channel_builder = _ChannelBuilder(
             band=band,

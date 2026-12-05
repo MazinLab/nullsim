@@ -19,6 +19,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
         "kilo_keck.toml",
         "test/kilo_maunakea.toml",
         "nayra_eelt.toml",
+        "nayra_eelt_o2.toml",
+        "nayra_eelt_h.toml",
+        "test/nayra_eelt_fiber.toml",
         "test/nayra_eelt_baseline.toml",
     ],
 )

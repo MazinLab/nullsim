@@ -1,0 +1,24 @@
+# Proxima b O2 comparison at the previous R = 120000 spectrograph baseline.
+# Extends nayra_eelt_o2_proxima.toml (R = 30000) and changes only the
+# spectrograph: R = 120000 over the same 0.7590-0.7716 um P + R window at 2
+# pixels per resolution element (3952 pixels per polarization arm), with
+# awg_throughput = 0.5 (an ASSUMPTION for a single-mode-fed echelle or a very
+# large on-chip device), and the continuum filter held at 0.77 nm (120
+# elements). Photon-limited study: 5.4 sigma at 30 km/s and 6.1 at 60 km/s
+# against 4.6 and 5.2 at R = 30000.
+
+extends = "../nayra_eelt_o2_proxima.toml"
+
+[run]
+name = "nayra_eelt_o2_proxima_r120k"
+description = "NAYRA Proxima b O2 A band at an R = 120000 spectrograph (comparison to the R = 30000 baseline)."
+
+[[pipeline.stages]]
+id = "characterization"
+awg_resolving_power = 120000.0
+resolving_power_cap = 120000.0
+awg_throughput = 0.5
+
+[[pipeline.stages]]
+id = "hdc"
+continuum_filter_width_res_elements = 120

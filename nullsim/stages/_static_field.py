@@ -52,37 +52,11 @@ def static_field_factors(
                 f"field component {name!r} static_field_factor has shape "
                 f"{factor.shape}; expected (n_modes, {n_wl}, n_pol)."
             )
-        if factor.shape[0] != n_chip_modes:
-            partial_indices = splitter_indices_for_input_count(
-                state, n_chip_modes, int(factor.shape[0])
-            )
-            if partial_indices is not None:
-                factor = factor[partial_indices]
-            elif (
-                splitter_physical_indices(state, n_chip_modes) is None
-                and mode_group_indices is not None
-                and factor.shape[0] > int(np.max(mode_group_indices))
-            ):
-                factor = factor[mode_group_indices]
-            else:
-                raise ValueError(
-                    f"field component {name!r} static_field_factor covers "
-                    f"{factor.shape[0]} modes, which neither match the "
-                    f"{n_chip_modes} chip inputs nor map through an "
-                    "injection.mode_splitter."
-                )
-        n_pol = factor.shape[2]
-        if n_pol != n_arms:
-            if n_pol == 1:
-                factor = np.broadcast_to(factor, (n_chip_modes, n_wl, n_arms))
-            elif n_arms == 1 and np.allclose(factor, factor[:, :, :1]):
-                factor = factor[:, :, :1]
-            else:
-                raise ValueError(
-                    f"field component {name!r} carries {n_pol} "
-                    f"polarization-dependent factors but the chip deploys "
-                    f"{n_arms} arm(s); use deployment_mode = 'per_pol_arm'."
-                )
+        factor = _to_chip_arms(
+            _to_chip_modes(state, factor, n_chip_modes, mode_group_indices, name),
+            n_arms,
+            name,
+        )
         total = factor.copy() if total is None else total * factor
         sources.append(f"field.{name}")
     if total is None:
@@ -91,6 +65,123 @@ def static_field_factors(
         design_phase = total[:, design_index, :] / np.abs(total[:, design_index, :])
         total = total * np.conj(design_phase)[:, np.newaxis, :]
     return np.transpose(total, (2, 1, 0)).copy(), tuple(sources)
+
+
+def _to_chip_modes(
+    state: SimulationState,
+    values: NDArray[np.complex128],
+    n_chip_modes: int,
+    mode_group_indices: NDArray[np.intp] | None,
+    name: str,
+) -> NDArray[np.complex128]:
+    """Map a per-mode array (mode axis first) onto the chip inputs.
+
+    Arrays published before ``injection.mode_splitter`` go through the
+    splitter's physical-mode indices.
+    """
+
+    if values.shape[0] == n_chip_modes:
+        return values
+    partial_indices = splitter_indices_for_input_count(
+        state, n_chip_modes, int(values.shape[0])
+    )
+    if partial_indices is not None:
+        return values[partial_indices]
+    if (
+        splitter_physical_indices(state, n_chip_modes) is None
+        and mode_group_indices is not None
+        and values.shape[0] > int(np.max(mode_group_indices))
+    ):
+        return values[mode_group_indices]
+    raise ValueError(
+        f"field component {name!r} covers {values.shape[0]} modes, which "
+        f"neither match the {n_chip_modes} chip inputs nor map through an "
+        "injection.mode_splitter."
+    )
+
+
+def _to_chip_arms(
+    values: NDArray[np.complex128], n_arms: int, name: str
+) -> NDArray[np.complex128]:
+    """Match the trailing polarization axis to the chip's deployed arms."""
+
+    n_pol = values.shape[-1]
+    if n_pol == n_arms:
+        return values
+    if n_pol == 1:
+        return np.broadcast_to(values, (*values.shape[:-1], n_arms))
+    if n_arms == 1 and np.allclose(values, values[..., :1]):
+        return values[..., :1]
+    raise ValueError(
+        f"field component {name!r} carries {n_pol} polarization-dependent "
+        f"factors but the chip deploys {n_arms} arm(s); use deployment_mode = "
+        "'per_pol_arm'."
+    )
+
+
+def field_jitter_basis(
+    *,
+    state: SimulationState,
+    n_arms: int,
+    n_wl: int,
+    n_chip_modes: int,
+    mode_group_indices: NDArray[np.intp] | None,
+) -> tuple[NDArray[np.complex128], NDArray[np.complex128], str] | None:
+    """Upstream log-field jitter basis and Hessian on the chip inputs, per arm.
+
+    ``injection.grating_coupler`` publishes ``jitter_log_field_basis``
+    ``(n_terms, n_modes, n_wl, n_pol)`` and ``jitter_log_field_hessian``
+    ``(n_terms, n_terms, n_modes, n_wl, n_pol)``. Returns ``(basis, hessian,
+    source)`` with ``basis`` of shape ``(n_arms, n_terms, n_wl, n_chip_modes)``
+    and ``hessian`` of shape ``(n_arms, n_terms, n_terms, n_wl,
+    n_chip_modes)``, or ``None`` when both vanish. The Hessian alone is a
+    real leak: aligned couplers at their center wavelength have no first
+    derivative, but the decenter amplitude term still differs between inputs.
+    """
+
+    found = [
+        (name, payload)
+        for name, payload in state.field.components.items()
+        if isinstance(payload, Mapping)
+        and payload.get("jitter_log_field_basis") is not None
+        and (
+            np.any(np.asarray(payload["jitter_log_field_basis"]) != 0.0)
+            or np.any(np.asarray(payload["jitter_log_field_hessian"]) != 0.0)
+        )
+    ]
+    if not found:
+        return None
+    if len(found) > 1:
+        raise ValueError(
+            "more than one field component publishes a jitter basis: "
+            f"{[name for name, _ in found]}."
+        )
+    name, payload = found[0]
+    basis = np.asarray(payload["jitter_log_field_basis"], dtype=np.complex128)
+    hessian = np.asarray(payload["jitter_log_field_hessian"], dtype=np.complex128)
+    n_terms = basis.shape[0]
+    if (
+        basis.ndim != 4
+        or basis.shape[2] != n_wl
+        or hessian.shape != (n_terms, n_terms, *basis.shape[1:])
+    ):
+        raise ValueError(
+            f"field component {name!r} jitter basis {basis.shape} and Hessian "
+            f"{hessian.shape} must be (n_terms, n_modes, {n_wl}, n_pol) and "
+            "(n_terms, n_terms, n_modes, n_wl, n_pol)."
+        )
+
+    def per_arm(values: NDArray[np.complex128], mode_axis: int) -> NDArray[np.complex128]:
+        per_mode = np.moveaxis(values, mode_axis, 0)  # (n_modes, ..., n_wl, n_pol)
+        mapped = _to_chip_arms(
+            _to_chip_modes(state, per_mode, n_chip_modes, mode_group_indices, name),
+            n_arms,
+            name,
+        )
+        # (n_chip_modes, ..., n_wl, n_arms) -> (n_arms, ..., n_wl, n_chip_modes)
+        return np.moveaxis(np.moveaxis(mapped, -1, 0), 1, -1).copy()
+
+    return per_arm(basis, 1), per_arm(hessian, 2), f"field.{name}"
 
 
 def chip_static_field_factors(

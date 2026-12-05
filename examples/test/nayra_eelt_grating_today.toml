@@ -1,0 +1,55 @@
+# NAYRA J sub-band with grating couplers at today's measured performance on
+# all three bands instead of the projected baseline. This band: peak 0.65, 1 dB bandwidth 0.065 um.
+# Sensitivity case for ../nayra_eelt.toml at the J = 5 F star only
+# (the parent's AO rate for J = 5, 4 kHz, is inherited).
+
+extends = "../nayra_eelt.toml"
+
+sweep = []
+
+[run]
+name = "nayra_eelt_grating_today"
+description = "NAYRA E-ELT J sub-band, measured-today grating couplers, J = 5 F star."
+
+[scene.star]
+jmag = 5.0
+
+# The manifest lists today's couplers on all three bands (O2, J, H).
+[[pipeline.stages]]
+id = "six_chip_architecture"
+grating_coupler_peak_efficiency = [0.60, 0.65, 0.74]
+grating_coupler_one_db_bandwidth_um = [0.030, 0.065, 0.080]
+
+[[pipeline.stages]]
+id = "grating_coupler"
+peak_efficiency = 0.65
+one_db_bandwidth_um = 0.065
+
+# All three bands carry today's couplers, so the pooled tracker and
+# amplitude servo bands use the measured-coupler chain (atmosphere x
+# dichroics x Strehl x overlap x measured grating band average, J = 5 F star):
+# O2 0.297, J 0.344, H 0.391, with O2 x 0.891 for its chip loss on the
+# tracker path (0.265). See "fringe_tracking" in ../nayra_eelt.toml.
+[[pipeline.stages]]
+id = "fringe_tracking"
+simultaneous_science_band_specs = [
+    { center_um = 0.7625, width_um = 0.035, zero_point_band = "I", transmission = 0.265 },
+    { center_um = 1.26, width_um = 0.12, zero_point_band = "J", transmission = 0.344 },
+    { center_um = 1.63, width_um = 0.16, zero_point_band = "H", transmission = 0.391 },
+]
+
+[[pipeline.stages]]
+id = "fringe_observability"
+simultaneous_science_band_specs = [
+    { center_um = 0.7625, width_um = 0.035, zero_point_band = "I", transmission = 0.265 },
+    { center_um = 1.26, width_um = 0.12, zero_point_band = "J", transmission = 0.344 },
+    { center_um = 1.63, width_um = 0.16, zero_point_band = "H", transmission = 0.391 },
+]
+
+[[pipeline.stages]]
+id = "sensitivity"
+simultaneous_science_band_specs = [
+    { center_um = 0.7625, width_um = 0.035, zero_point_band = "I", transmission = 0.297 },
+    { center_um = 1.26, width_um = 0.12, zero_point_band = "J", transmission = 0.344 },
+    { center_um = 1.63, width_um = 0.16, zero_point_band = "H", transmission = 0.391 },
+]

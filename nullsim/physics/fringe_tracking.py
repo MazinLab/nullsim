@@ -18,9 +18,16 @@ import numpy as np
 from numpy.typing import NDArray
 
 __all__ = [
+    "CausalWienerPistonCovariance",
     "PISTON_PSD_APERTURE_CUTOFF_COEFFICIENT",
     "PhotonKalmanResidual",
     "TemporalKalmanPistonCovariance",
+    "causal_wiener_dc_error_density",
+    "causal_wiener_mmse",
+    "causal_wiener_piston_covariance",
+    "half_variance_frequency_hz",
+    "spectrum_variance",
+    "structure_function",
     "VIBRATION_BROADBAND_CUTOFF_HZ",
     "VON_KARMAN_PISTON_COEFFICIENT",
     "delayed_ou_quadratic_bandwidth_matrix_hz",
@@ -1466,3 +1473,176 @@ def _covariance_from_eigenmodes(
     covariance = (eigenvectors * variances[np.newaxis, :]) @ eigenvectors.T
     covariance = 0.5 * (covariance + covariance.T)
     return covariance.astype(np.float64, copy=True)
+
+
+def causal_wiener_mmse(
+    frequency_hz: NDArray[np.floating],
+    psd_one_sided: NDArray[np.floating],
+    noise_density_one_sided: float,
+) -> float:
+    """Minimum mean square error of the causal estimator of a stationary
+    Gaussian process observed in additive white noise.
+
+    Yovits & Jackson (1955, IRE Natl. Conv. Rec. 3(4), 3): with one-sided
+    signal PSD ``S(f)`` and one-sided noise density ``N``,
+
+        e^2 = N int_0^inf ln(1 + S(f) / N) df.
+
+    Exact for any stationary spectrum (no state-space model). For an OU
+    process at high SNR it is the Kalman-Bucy ``sqrt(sigma^2 N / tau)``, and
+    as ``N -> inf`` it tends to the prior variance ``int S df``. ``S`` is
+    sampled on ``frequency_hz`` (increasing) and taken as flat below the
+    first sample; it must have decayed by the last.
+    """
+
+    f = np.asarray(frequency_hz, dtype=np.float64)
+    psd = np.asarray(psd_one_sided, dtype=np.float64)
+    n = float(noise_density_one_sided)
+    if f.shape != psd.shape or f.ndim != 1 or f.size < 2:
+        raise ValueError("frequency_hz and psd_one_sided must be matching 1-D arrays.")
+    if n <= 0.0:
+        return 0.0
+    integrand = np.log1p(np.maximum(psd, 0.0) / n)
+    return float(n * (f[0] * integrand[0] + np.trapezoid(integrand, f)))
+
+
+def structure_function(
+    frequency_hz: NDArray[np.floating],
+    psd_one_sided: NDArray[np.floating],
+    lag_s: float,
+) -> float:
+    """``<(x(t + L) - x(t))^2> = 2 int_0^inf S(f) (1 - cos 2 pi f L) df``."""
+
+    f = np.asarray(frequency_hz, dtype=np.float64)
+    psd = np.asarray(psd_one_sided, dtype=np.float64)
+    return float(2.0 * np.trapezoid(psd * (1.0 - np.cos(2.0 * math.pi * f * lag_s)), f))
+
+
+def half_variance_frequency_hz(
+    frequency_hz: NDArray[np.floating], psd_one_sided: NDArray[np.floating]
+) -> float:
+    """Frequency below which half of ``int S df`` lies."""
+
+    f = np.asarray(frequency_hz, dtype=np.float64)
+    psd = np.asarray(psd_one_sided, dtype=np.float64)
+    cumulative = f[0] * psd[0] + np.concatenate(
+        [[0.0], np.cumsum(0.5 * (psd[1:] + psd[:-1]) * np.diff(f))]
+    )
+    return float(np.interp(0.5 * cumulative[-1], cumulative, f))
+
+
+@dataclass(frozen=True)
+class CausalWienerPistonCovariance:
+    """Steady-state causal estimation error of sub-aperture piston."""
+
+    covariance_m2: NDArray[np.float64]
+    mode_noise_density_m2_per_hz: NDArray[np.float64]
+    mode_mmse_m2: NDArray[np.float64]
+    latency_variance_m2: float
+    prior_variance_m2: float
+    effective_bandwidth_hz: float
+
+
+def causal_wiener_dc_error_density(psd_at_zero: float, noise_density: float) -> float:
+    """One-sided DC density of the causal Wiener filter's error.
+
+    Factor ``S + N = |G|^2`` with ``G`` minimum phase and ``G -> sqrt(N)`` at
+    high frequency. The causal filter of a signal in white noise is
+    ``H = 1 - sqrt(N) / G`` (Bode & Shannon 1950), so ``|1 - H|^2 = N / (S + N)``,
+    and the error ``e = (1 - H) x - H n`` has density
+    ``S_e = |1 - H|^2 S + |H|^2 N``. At DC ``G(0) = sqrt(S(0) + N)``:
+
+        S_e(0) = N S(0) / (S(0) + N) + N (1 - sqrt(N / (S(0) + N)))^2.
+
+    The first term alone is the non-causal smoother's. For an OU process this
+    gives the delayed-OU bandwidth ``a_cl / 4`` at zero latency
+    (``fiber_drift_kalman_bucy_residual``).
+    """
+
+    s0 = max(float(psd_at_zero), 0.0)
+    n = float(noise_density)
+    if n <= 0.0:
+        return 0.0
+    if not math.isfinite(s0):
+        return 2.0 * n
+    h0 = 1.0 - math.sqrt(n / (s0 + n))
+    return n * s0 / (s0 + n) + n * h0 * h0
+
+
+def causal_wiener_piston_covariance(
+    *,
+    noise_density_m2_per_hz: NDArray[np.floating],
+    differential_basis: NDArray[np.floating],
+    frequency_hz: NDArray[np.floating],
+    psd_m2_per_hz: NDArray[np.floating],
+    latency_s: float = 0.0,
+) -> CausalWienerPistonCovariance:
+    """Causal-estimator residual covariance of sub-aperture pistons.
+
+    The pistons are taken as independent and identically distributed across
+    sub-apertures, each with one-sided PSD ``psd_m2_per_hz``. That ignores
+    the spatial correlation of the turbulence: a frozen screen correlates
+    nearest NAYRA neighbours (7.2 m) at about 0.7, so their differential
+    prior is overstated. Any unit zero-sum combination then has the same
+    PSD, so the work is done in the orthonormal differential basis
+    ``differential_basis`` (columns orthogonal to common piston, the basis
+    the tracker CRLB is built in): the noise density is projected onto it,
+    each of its eigenmodes gets ``causal_wiener_mmse`` at its density, and
+    the result is mapped back. The common piston, unobservable and invisible
+    to the null, never enters.
+
+    ``latency_s`` adds, per mode, the process structure function over the
+    latency (the estimate is held while the piston moves). That is an
+    upper-side approximation: the exact delayed result decays the filtered
+    error and caps at the prior (compare ``fiber_drift_kalman_bucy_residual``);
+    this one can exceed the prior for a weakly measured mode. At 50 us it adds
+    under 0.03 nm for NAYRA.
+
+    ``effective_bandwidth_hz`` is the noise-equivalent bandwidth of the
+    residual OPD for slow averaging, ``sum e_i^2 / sum S_e,i(0)``
+    (``causal_wiener_dc_error_density`` at the lowest sampled frequency), in
+    the ``sigma^2 / (2 f T)`` convention of ``physics.systematic_bandwidth``.
+    A leak quadratic in OPD fluctuates up to twice as fast, so applying this
+    bandwidth to the piston leakage is conservative.
+    """
+
+    noise = np.asarray(noise_density_m2_per_hz, dtype=np.float64)
+    if noise.ndim != 2 or noise.shape[0] != noise.shape[1]:
+        raise ValueError("noise_density_m2_per_hz must be a square matrix.")
+    basis = np.asarray(differential_basis, dtype=np.float64)
+    if basis.ndim != 2 or basis.shape[0] != noise.shape[0]:
+        raise ValueError("differential_basis must have one row per piston mode.")
+    f = np.asarray(frequency_hz, dtype=np.float64)
+    psd = np.asarray(psd_m2_per_hz, dtype=np.float64)
+    coordinate_noise = basis.T @ (0.5 * (noise + noise.T)) @ basis
+    evals, evecs = np.linalg.eigh(0.5 * (coordinate_noise + coordinate_noise.T))
+    evals = np.maximum(evals, 0.0)
+    latency_var = structure_function(f, psd, latency_s) if latency_s > 0.0 else 0.0
+    mmse = np.array([causal_wiener_mmse(f, psd, n) + latency_var for n in evals])
+    error_density_zero = np.array(
+        [causal_wiener_dc_error_density(float(psd[0]), n) for n in evals]
+    )
+    modes = basis @ evecs
+    covariance = (modes * mmse[np.newaxis, :]) @ modes.T
+    density_sum = float(np.sum(error_density_zero))
+    return CausalWienerPistonCovariance(
+        covariance_m2=0.5 * (covariance + covariance.T),
+        mode_noise_density_m2_per_hz=evals,
+        mode_mmse_m2=mmse,
+        latency_variance_m2=float(latency_var),
+        prior_variance_m2=spectrum_variance(f, psd),
+        effective_bandwidth_hz=(
+            float(np.sum(mmse)) / density_sum if density_sum > 0.0 else 0.0
+        ),
+    )
+
+
+def spectrum_variance(
+    frequency_hz: NDArray[np.floating], psd_one_sided: NDArray[np.floating]
+) -> float:
+    """``int_0^inf S df`` on the sampled grid, ``S`` flat below the first sample
+    (the convention of ``causal_wiener_mmse``)."""
+
+    f = np.asarray(frequency_hz, dtype=np.float64)
+    psd = np.asarray(psd_one_sided, dtype=np.float64)
+    return float(f[0] * psd[0] + np.trapezoid(psd, f))

@@ -24,6 +24,8 @@ from nullsim.physics.ruilier_cassaing import (
     OPTIMAL_PUPIL_RADIUS_TO_MODE_FIELD_RADIUS_RATIO,
     coupling_efficiency,
     geometric_coupling_limit,
+    iris_coupling_ratios,
+    pupil_mode_overlap,
 )
 from nullsim.pipeline import (
     BaseStage,
@@ -32,6 +34,7 @@ from nullsim.pipeline import (
     Throughput,
     register_stage,
 )
+from nullsim.stages._utils import mode_acceptance_from_state
 
 
 @register_stage
@@ -139,14 +142,40 @@ class IdealInjection(BaseStage):
             central_obscuration_ratio=params.central_obscuration_ratio,
             geometric_limit_override=sector_limit,
         ) * float(params.slicer_throughput)
-        coupling_design_um_used: float | None = None
-        if params.chromatic_coupling_rolloff and params.apply_strehl_coupling:
-            wl_arr = np.asarray(wavelength_grid_um, dtype=np.float64)
-            coupling_design_um_used = (
+        # An iris (ao.pyramid_wfs iris_fraction) stops the pupil in front of
+        # a mode matched to the full sub-aperture: less point-source and
+        # diffuse coupling, both relative to the incident light on the full
+        # sub-aperture (the area convention downstream).
+        iris = mode_acceptance_from_state(state)
+        wl_arr = np.asarray(wavelength_grid_um, dtype=np.float64)
+        rolloff_on = params.chromatic_coupling_rolloff and params.apply_strehl_coupling
+        coupling_design_um_used: float | None = (
+            (
                 float(params.coupling_design_wavelength_um)
                 if params.coupling_design_wavelength_um is not None
                 else float(np.mean(wl_arr))
             )
+            if rolloff_on
+            else None
+        )
+        iris_point: float | NDArray[np.float64] = 1.0
+        iris_diffuse: float | NDArray[np.float64] = 1.0
+        if iris is not None:
+            if params.central_obscuration_ratio > 0.0 or sector_limit is not None:
+                raise ValueError(
+                    "injection.ideal: an iris needs clear circular sub-apertures."
+                )
+            if not params.apply_strehl_coupling:
+                raise ValueError(
+                    "injection.ideal: an iris needs apply_strehl_coupling = true; "
+                    "without the point-source coupling there is no stop loss to "
+                    "charge consistently with the diffuse one."
+                )
+            iris_point, iris_diffuse = _iris_ratios(
+                iris.iris_fraction, wl_arr, coupling_design_um_used
+            )
+            coupling_per_wavelength = coupling_per_wavelength * iris_point
+        if rolloff_on:
             if sector_limit is not None:
                 rolloff = keck_sector_chromatic_coupling_ratio(
                     wl_arr, coupling_design_um_used
@@ -199,9 +228,11 @@ class IdealInjection(BaseStage):
         # an extended incoherent source is étendue-fixed). Background
         # stages read ``diffuse_transmission_fraction`` instead of
         # ``transmission_fraction`` (review 2026-06-10 Issue 5).
-        diffuse_transmission = (
+        diffuse_transmission = np.broadcast_to(
             (1.0 - FRESNEL_REFLECTION_LOSS if params.apply_fresnel_injection_loss else 1.0)
             * float(params.slicer_throughput)
+            * iris_diffuse,
+            wl_arr.shape,
         )
         throughput = Throughput(
             wavelength_grid_um=wavelength_grid_um,
@@ -225,7 +256,7 @@ class IdealInjection(BaseStage):
                 "field_amplitude_applied": True,
                 "point_source_coupling_only": True,
                 "diffuse_transmission_fraction": tuple(
-                    diffuse_transmission for _ in wavelength_grid_um
+                    float(v) for v in diffuse_transmission
                 ),
             },
         )
@@ -427,6 +458,33 @@ def _coupling_per_wavelength(
     if apply_fresnel_loss:
         base = base * (1.0 - FRESNEL_REFLECTION_LOSS)
     return base
+
+
+def _iris_ratios(
+    iris_fraction: float,
+    wavelength_grid_um: NDArray[np.float64],
+    design_wavelength_um: float | None,
+) -> tuple[float | NDArray[np.float64], float | NDArray[np.float64]]:
+    """Point-source and diffuse coupling behind the iris over the open pupil's.
+
+    With the chromatic rolloff (``design_wavelength_um`` set) the mode ratio
+    is ``rho(lambda) = rho_opt lambda_design / lambda`` and the ratios follow
+    it bin by bin: ``|c(0; x, rho)|^2 / |c(0; 1, rho)|^2`` and
+    ``(1 - exp(-2 rho^2 x^2)) / (1 - exp(-2 rho^2))``. Otherwise ``rho`` is
+    the optimum (``iris_coupling_ratios``).
+    """
+
+    if design_wavelength_um is None:
+        return iris_coupling_ratios(iris_fraction)
+    x = float(iris_fraction)
+    rho = OPTIMAL_PUPIL_RADIUS_TO_MODE_FIELD_RADIUS_RATIO * design_wavelength_um / wavelength_grid_um
+    on_axis = np.zeros((rho.size, 2))
+    point = np.abs(
+        pupil_mode_overlap(on_axis, iris_fraction=x, pupil_to_mode_ratio=rho)
+        / pupil_mode_overlap(on_axis, pupil_to_mode_ratio=rho)
+    ) ** 2
+    diffuse = -np.expm1(-2.0 * (rho * x) ** 2) / -np.expm1(-2.0 * rho**2)
+    return point, diffuse
 
 
 def _chromatic_rolloff_per_wavelength(

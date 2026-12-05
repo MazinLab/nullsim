@@ -7,14 +7,23 @@ longer describe the warm front end as a scalar single-chip surrogate. The
 active nullsim run can still be a J-primary optical propagation; the manifest
 identifies the sibling chips and the per-channel frontend-to-chip throughput
 needed by follow-on factory/multiband orchestration.
+
+Two front ends: ``pm_fiber_edge_coupler`` (PM fiber into an edge coupler, the
+default) and ``free_space_grating_coupler`` (a dichroic tree and lenslets
+onto surface grating couplers, one per band and polarization, no fiber).
 """
 
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field as PydanticField, model_validator
 
+from nullsim.physics.grating_coupler import (
+    band_averaged_passband,
+    passband_length_from_bandwidth_um,
+)
 from nullsim.stages._utils import unique_component_name
 from nullsim.stages.transport.smf28 import pm980xp_attenuation_db_per_km
 from nullsim.pipeline import BaseStage, SimulationState, register_stage
@@ -52,6 +61,13 @@ class NayraSixChipArchitecture(BaseStage):
         pbs_insertion_loss_db: float = PydanticField(default=0.5, ge=0.0)
         pm_fiber_length_m: float = PydanticField(default=5.0, ge=0.0)
         edge_coupler_loss_db: float = PydanticField(default=0.3, ge=0.0)
+        frontend: Literal["pm_fiber_edge_coupler", "free_space_grating_coupler"] = (
+            "pm_fiber_edge_coupler"
+        )
+        # Per band, used only by the free_space_grating_coupler front end.
+        dichroic_transmission: tuple[float, ...] | None = None
+        grating_coupler_peak_efficiency: tuple[float, ...] | None = None
+        grating_coupler_one_db_bandwidth_um: tuple[float, ...] | None = None
 
         @model_validator(mode="after")
         def _validate_channel_axes(self) -> NayraSixChipArchitecture.Params:
@@ -65,6 +81,26 @@ class NayraSixChipArchitecture(BaseStage):
                 raise ValueError("wavelength_center_um length must match bands.")
             if len(self.wavelength_bandwidth_um) != len(self.bands):
                 raise ValueError("wavelength_bandwidth_um length must match bands.")
+            if self.frontend == "free_space_grating_coupler":
+                for name in (
+                    "grating_coupler_peak_efficiency",
+                    "grating_coupler_one_db_bandwidth_um",
+                ):
+                    values = getattr(self, name)
+                    if values is None or len(values) != len(self.bands):
+                        raise ValueError(f"{name} needs one value per band.")
+                    if not all(v > 0.0 for v in values):
+                        raise ValueError(f"{name} values must be positive.")
+                if not all(0.0 < v <= 1.0 for v in self.grating_coupler_peak_efficiency):
+                    raise ValueError("grating_coupler_peak_efficiency must be in (0, 1].")
+                dichroic = self.dichroic_transmission
+                if dichroic is not None and (
+                    len(dichroic) != len(self.bands)
+                    or not all(0.0 < v <= 1.0 for v in dichroic)
+                ):
+                    raise ValueError(
+                        "dichroic_transmission needs one value in (0, 1] per band."
+                    )
             n_ports = self.n_bright_ports + self.n_dark_ports + self.n_spectro_ports
             if n_ports != self.n_modes:
                 raise ValueError(
@@ -96,9 +132,10 @@ class NayraSixChipArchitecture(BaseStage):
                 "channels": tuple(channels),
                 "source_model": (
                     "NAYRA six-chip architecture: one band-specific chip design "
-                    "for each of Y/J/H, duplicated across PBS arms A/B. The active "
-                    "pipeline may propagate one primary band; this manifest records "
-                    "the sibling channels for factory/multiband orchestration."
+                    f"for each of {'/'.join(params.bands)}, duplicated across PBS "
+                    f"arms {'/'.join(params.pol_arms)}. The active pipeline may "
+                    "propagate one primary band; this manifest records the sibling "
+                    "channels for factory/multiband orchestration."
                 ),
             },
         )
@@ -106,6 +143,8 @@ class NayraSixChipArchitecture(BaseStage):
 
 
 def _channel_manifest(params: NayraSixChipArchitecture.Params) -> list[dict[str, object]]:
+    if params.frontend == "free_space_grating_coupler":
+        return _grating_channel_manifest(params)
     channels: list[dict[str, object]] = []
     pbs_arm_transmission = 0.5 * 10.0 ** (-float(params.pbs_insertion_loss_db) / 10.0)
     edge_transmission = 10.0 ** (-float(params.edge_coupler_loss_db) / 10.0)
@@ -142,6 +181,65 @@ def _channel_manifest(params: NayraSixChipArchitecture.Params) -> list[dict[str,
                     "pm980_attenuation_db_per_km": float(pm_attenuation_db_per_km),
                     "pm_fiber_transmission": float(pm_fiber_transmission),
                     "edge_coupler_transmission": float(edge_transmission),
+                    "frontend_to_chip_transmission": float(frontend_to_chip),
+                }
+            )
+    return channels
+
+
+def _grating_channel_manifest(
+    params: NayraSixChipArchitecture.Params,
+) -> list[dict[str, object]]:
+    """Dichroic tree, PBS, and a grating coupler per band and arm, no fiber.
+
+    The coupler efficiency is the peak times the passband averaged over a flat
+    band centered on the coupler's matched wavelength.
+    """
+
+    pbs_arm_transmission = 0.5 * 10.0 ** (-float(params.pbs_insertion_loss_db) / 10.0)
+    dichroic = params.dichroic_transmission or (1.0,) * len(params.bands)
+    channels: list[dict[str, object]] = []
+    for band, center_um, bandwidth_um, dichroic_t, peak, one_db_um in zip(
+        params.bands,
+        params.wavelength_center_um,
+        params.wavelength_bandwidth_um,
+        dichroic,
+        params.grating_coupler_peak_efficiency,
+        params.grating_coupler_one_db_bandwidth_um,
+        strict=True,
+    ):
+        half = 0.5 * float(bandwidth_um)
+        coupler = float(peak) * band_averaged_passband(
+            center_um - half,
+            center_um + half,
+            center_um,
+            passband_length_from_bandwidth_um(float(one_db_um), center_um),
+        )
+        frontend_to_chip = (
+            float(params.frontend_bulk_transmission)
+            * float(dichroic_t)
+            * pbs_arm_transmission
+            * coupler
+        )
+        for pol_arm in params.pol_arms:
+            channels.append(
+                {
+                    "band": str(band),
+                    "pol_arm": str(pol_arm),
+                    "channel_id": f"{band}_{pol_arm}",
+                    "band_design_id": f"{band}_chip_design",
+                    "wavelength_center_um": float(center_um),
+                    "wavelength_bandwidth_um": float(bandwidth_um),
+                    "is_primary_band": band == params.primary_band,
+                    "frontend": "free_space_grating_coupler",
+                    "frontend_bulk_transmission": float(
+                        params.frontend_bulk_transmission
+                    ),
+                    "dichroic_transmission": float(dichroic_t),
+                    "pbs_arm_transmission": float(pbs_arm_transmission),
+                    "grating_coupler_peak_efficiency": float(peak),
+                    "grating_coupler_one_db_bandwidth_um": float(one_db_um),
+                    "grating_coupler_band_averaged_efficiency": float(coupler),
                     "frontend_to_chip_transmission": float(frontend_to_chip),
                 }
             )

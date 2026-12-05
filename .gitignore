@@ -104,3 +104,16 @@ examples/test/*
 !examples/test/kilo_keck_6_hdc_targets.toml
 # Base config for scripts/kilo_hdc_drift.py on the upgraded design (paper target table).
 !examples/test/kilo_keck_6_upgraded_hdc_targets.toml
+# NAYRA: the retired PM fiber front end (loaded by
+# tests/examples/test_injection_coupling_policy.py) and the grating coupler
+# comparison configs cited by examples/nayra_eelt*.toml.
+!examples/test/nayra_eelt_fiber.toml
+!examples/test/nayra_eelt_grating_today.toml
+!examples/test/nayra_eelt_o2_grating_today.toml
+!examples/test/nayra_eelt_h_grating_today.toml
+!examples/test/nayra_eelt_ao_cases.toml
+!examples/test/nayra_eelt_o2_ao_cases.toml
+!examples/test/nayra_eelt_o2_proxima_star_centered.toml
+!examples/test/nayra_eelt_o2_proxima_iris.toml
+!examples/test/nayra_eelt_o2_proxima_r120k.toml
+!examples/test/nayra_eelt_iris_owa.toml

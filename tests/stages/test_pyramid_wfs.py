@@ -301,6 +301,63 @@ def test_derived_guide_star_r_mag_defaults_to_f_star(tmp_path: Path) -> None:
     assert ao_component["guide_star_R_mag"] == pytest.approx(5.4)
 
 
+def test_catalog_r_mag_takes_precedence_over_r_minus_j_color(tmp_path: Path) -> None:
+    result = _run_pyramid_pipeline(
+        tmp_path,
+        scene_overrides={
+            "star_jmag": 5.357,
+            "star_spectral_type": "M5.5V",
+            "star_catalog_magnitudes": {"Rc": 9.45, "J": 5.357},
+        },
+        ao_overrides={"derive_r_mag_from_scene_jmag": True},
+    )
+
+    ao_component = result.state.wavefront.components["ao_residual"]
+    assert ao_component["guide_star_R_mag"] == pytest.approx(9.45)
+
+
+def test_segmented_wfs_sums_sed_photons_and_senses_at_harmonic_mean(
+    tmp_path: Path,
+) -> None:
+    """Two WFS segments: photons summed from the scene SED; noise scaled
+    from the photon-weighted harmonic mean wavelength."""
+
+    import numpy as np
+
+    from nullsim.physics.photometry import sed_photon_rate_per_m2_per_bin
+
+    mags = {"V": 11.13, "R": 9.45, "I": 7.41, "J": 5.357}
+    segments = ((0.55, 0.74), (0.79, 1.15))
+    result = _run_pyramid_pipeline(
+        tmp_path,
+        scene_overrides={"star_jmag": 5.357, "star_catalog_magnitudes": mags},
+        ao_overrides={"wfs_segments_um": segments},
+    )
+    ao = result.state.wavefront.components["ao_residual"]
+
+    # Independent fine quadrature of the same SED (0.1 nm bins).
+    wl = np.concatenate([np.arange(lo + 5.0e-5, hi, 1.0e-4) for lo, hi in segments])
+    rates = sed_photon_rate_per_m2_per_bin(mags, wl, np.full(wl.size, 1.0e-4))
+    sensing_um = rates.sum() / (rates / wl).sum()
+    assert ao["wfs_photon_rate_per_m2_hz"] == pytest.approx(rates.sum(), rel=1e-4)
+    assert ao["wfs_sensing_wavelength_um"] == pytest.approx(sensing_um, rel=1e-4)
+    # The WFS noise reaches the science grid scaled from that wavelength.
+    science_um = result.state.wavefront.wavelength_grid_um[0]
+    noise = ao["residual_phase_variance_rad2"]["wfs_noise"]
+    noise = noise[0] if isinstance(noise, tuple) else noise
+    assert noise == pytest.approx(
+        ao["wfs_noise_phase_variance_at_wfs_rad2"] * (sensing_um / science_um) ** 2,
+        rel=1e-4,
+    )
+    # A red M dwarf puts most WFS photons in the long segment.
+    assert 0.9 < ao["wfs_sensing_wavelength_um"] < 1.1
+
+    legacy = _run_pyramid_pipeline(tmp_path, scene_overrides={"star_jmag": 5.357})
+    assert legacy.state.wavefront.components["ao_residual"][
+        "wfs_photon_rate_per_m2_hz"
+    ] is None
+
+
 def test_nan_r0_propagates_through_ao_strehl_without_raising(tmp_path: Path) -> None:
     result = _run_pyramid_pipeline(
         tmp_path,
@@ -597,6 +654,21 @@ def test_ao_explicit_d_sub_overrides_derivation(tmp_path: Path) -> None:
     )
     ao_component = result.state.wavefront.components["ao_residual"]
     assert ao_component["piston_subaperture_diameter_m"] == pytest.approx(2.5)
+    # The grating-feed tilt keeps the physical packed diameter.
+    derived = _run_pyramid_pipeline(
+        tmp_path,
+        ao_overrides={
+            "piston_subaperture_diameter_m": None,
+            "n_subapertures_per_aperture": 12,
+            "pupil_template": "keck",
+        },
+    ).state.wavefront.components["ao_residual"]
+    assert ao_component["subaperture_tilt_diameter_m"] == pytest.approx(
+        derived["piston_subaperture_diameter_m"]
+    )
+    assert ao_component["subaperture_tilt_rms_edge_opd_nm"] == pytest.approx(
+        derived["subaperture_tilt_rms_edge_opd_nm"]
+    )
 
 
 def test_ao_derived_d_sub_changes_piston_filter_fractions(
@@ -744,3 +816,106 @@ def test_wfs_delivered_flux_fraction_scales_photons(tmp_path: Path) -> None:
         "wfs_photons_per_subap_per_frame"
     ]
     assert att_photons == pytest.approx(0.95 * base_photons)
+
+
+def test_subaperture_tilt_filters_the_dynamic_residual_terms(tmp_path: Path) -> None:
+    """Single-axis tilt over d_sub from the temporal, fitting, and WFS-noise
+    terms (not static WFE), wavelength independent as an edge OPD."""
+
+    from nullsim.physics.aperture_filters import tilt_lambda_over_d
+
+    result = _run_pyramid_pipeline(tmp_path, ao_overrides={"static_wfe_nm_rms": 40.0})
+    ao = result.state.wavefront.components["ao_residual"]
+    fractions = ao["subaperture_tilt_filter_fraction"]
+    terms = ao["residual_phase_variance_rad2"]
+    tilt_rad2 = sum(fractions[k] * terms[k] for k in ("temporal", "fitting", "wfs_noise"))
+    assert ao["subaperture_tilt_rms_lambda_over_d"][0] == pytest.approx(
+        float(tilt_lambda_over_d(math.sqrt(tilt_rad2)))
+    )
+    wl_nm = 1.0e3 * ao["wavelength_grid_um"][0]
+    assert ao["subaperture_tilt_rms_edge_opd_nm"][0] == pytest.approx(
+        ao["subaperture_tilt_rms_lambda_over_d"][0] * wl_nm
+    )
+    assert ao["subaperture_tilt_diameter_m"] == pytest.approx(
+        ao["piston_subaperture_diameter_m"]
+    )
+
+
+def test_overlapping_wfs_segments_are_rejected() -> None:
+    from nullsim.stages.ao import PyramidWFS
+
+    with pytest.raises(ValidationError, match="overlap"):
+        PyramidWFS.Params(wfs_segments_um=((0.75, 1.15), (0.55, 0.80)))
+    PyramidWFS.Params(wfs_segments_um=((0.55, 0.74), (0.74, 1.15)))
+
+
+def test_tilt_diameter_follows_upstream_mode_diameters_not_piston_override() -> None:
+    """Lenslets defined upstream (telescope.pupil_modes) set the grating
+    feed diameter; the piston-filter override does not move it."""
+
+    import numpy as np
+
+    from nullsim.pipeline import Geometry, SimulationState
+    from nullsim.stages.ao.pyramid_wfs import PyramidWFS, _physical_subaperture_diameter_m
+
+    state = SimulationState.empty({"wavelength_grid_um": (1.25,)})
+    state = state.__class__(
+        **{
+            **{name: getattr(state, name) for name in SimulationState.budget_names},
+            "geometry": Geometry().add_component(
+                "pupil_modes", {"mode_diameters_m": np.full(4, 3.0)}
+            ),
+        }
+    )
+    for override in (1.5, 2.5):
+        params = PyramidWFS.Params(piston_subaperture_diameter_m=override)
+        assert _physical_subaperture_diameter_m(params, 10.0, state) == pytest.approx(3.0)
+
+
+def test_published_piston_temporal_model_integrates_to_the_piston_variance(
+    tmp_path: Path,
+) -> None:
+    """The temporal spectrum sensitivity builds from piston_temporal_model
+    carries the AO stage's published piston variance, term by term."""
+
+    import numpy as np
+
+    from nullsim.stages.sensitivity.detection_curve import (
+        _PISTON_PSD_FREQUENCY_HZ,
+        ao_residual_piston_psd_m2_per_hz,
+    )
+
+    result = _run_pyramid_pipeline(tmp_path)
+    ao = result.state.wavefront.components["ao_residual"]
+    spectra = ao_residual_piston_psd_m2_per_hz(
+        ao["piston_temporal_model"], _PISTON_PSD_FREQUENCY_HZ
+    )
+    for term in ("temporal", "fitting", "wfs_noise", "total"):
+        published_nm = np.atleast_1d(ao["piston_opd_nm"][term])[0]
+        integral_nm = 1.0e9 * math.sqrt(np.trapezoid(spectra[term], _PISTON_PSD_FREQUENCY_HZ))
+        assert integral_nm == pytest.approx(published_nm, rel=0.01), term
+
+
+def test_servo_lag_variance_reduction_divides_only_the_temporal_term(
+    tmp_path: Path,
+) -> None:
+    """Predictive control divides the servo-lag variance by the factor in
+    the full-pupil residual, the sub-aperture piston, and the published
+    piston temporal model; fitting and WFS noise are untouched."""
+
+    base = _run_pyramid_pipeline(tmp_path).state.wavefront.components["ao_residual"]
+    fast = _run_pyramid_pipeline(
+        tmp_path, ao_overrides={"servo_lag_variance_reduction": 3.0}
+    ).state.wavefront.components["ao_residual"]
+
+    for key in ("residual_phase_variance_rad2", "piston_phase_variance_rad2"):
+        assert fast[key]["temporal"] == pytest.approx(base[key]["temporal"] / 3.0, rel=1e-12)
+        for term in ("fitting", "wfs_noise"):
+            assert fast[key][term] == base[key][term]
+    model = {name: ao["piston_temporal_model"]["terms"] for name, ao in (("b", base), ("f", fast))}
+    assert model["f"]["temporal"]["piston_opd_variance_m2"] == pytest.approx(
+        model["b"]["temporal"]["piston_opd_variance_m2"] / 3.0, rel=1e-12
+    )
+    assert model["f"]["fitting"] == model["b"]["fitting"]
+    assert model["f"]["wfs_noise"] == model["b"]["wfs_noise"]
+    assert fast["strehl_ratio"][0] > base["strehl_ratio"][0]

@@ -447,16 +447,12 @@ def _resolve_band(
 ) -> Literal["I", "Y", "J", "H", "K"]:
     if band is not None:
         return band
+    # Nearest supported band, so an optical grid between R and I resolves
+    # to I as it did before V and R joined the shared band table.
     inferred = infer_band_from_wavelength_um(
-        float(wavelength_grid_um[len(wavelength_grid_um) // 2])
+        float(wavelength_grid_um[len(wavelength_grid_um) // 2]), _SUPPORTED_BANDS
     )
-    if inferred in _SUPPORTED_BANDS:
-        return cast(Literal["I", "Y", "J", "H", "K"], inferred)
-    supported = ", ".join(_SUPPORTED_BANDS)
-    raise ValueError(
-        "background.space_zodi could not infer a supported band from the "
-        f"wavelength grid (got {inferred!r}; supported: {supported})."
-    )
+    return cast(Literal["I", "Y", "J", "H", "K"], inferred)
 
 
 def _resolve_spaxel_arcsec2(
@@ -549,6 +545,7 @@ def _exozodi_mag_at_1au(
             state.scene.star_spectral_type,
             derive_from_jmag=True,
             default_spectral_type=default_spectral_type,
+            band_magnitudes=state.scene.star_band_magnitudes,
         )
     )
     absolute_mag = apparent_mag - 5.0 * math.log10(float(distance_pc) / 10.0)

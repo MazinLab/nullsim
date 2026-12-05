@@ -1,0 +1,96 @@
+# NAYRA E-ELT grating coupler config, H sub-band (1.55-1.71 um), F star J
+# sweep. Extends the J run (nayra_eelt.toml) and overrides only what is band
+# specific.
+
+extends = "nayra_eelt.toml"
+
+[run]
+name = "nayra_eelt_h"
+description = "NAYRA E-ELT N=18 quadrature kernel-nuller, H sub-band, grating coupler front end, F star J sweep."
+
+[grid]
+wavelength_center_um = 1.63
+wavelength_bandwidth_um = 0.16
+n_wavelength_bins = 20
+
+[[pipeline.stages]]
+id = "six_chip_architecture"
+primary_band = "H"
+
+# SkyCalc Armazones band mean 0.975 at airmass 1.15 -> 0.979 at zenith
+# (derivation at "atmosphere" in nayra_eelt.toml).
+[[pipeline.stages]]
+id = "atmosphere"
+atmospheric_transmission = 0.979
+
+# H passes D1 and D2 in transmission.
+[[pipeline.stages]]
+id = "dichroics"
+n_reflections = 0
+n_transmissions = 2
+
+[[pipeline.stages]]
+id = "hwp"
+design_wavelength_um = 1.63
+
+# Projected H coupler: peak 0.87, 1 dB bandwidth 0.200 um. The H chip is
+# its own hardware, so its couplers get their own fabrication draw. The
+# center wavelength scatter is a fractional period error: J's 1.0 nm at
+# 1.26 um is 1.3 nm here.
+[[pipeline.stages]]
+id = "grating_coupler"
+fabrication_seed = 20261206
+peak_efficiency = 0.87
+one_db_bandwidth_um = 0.200
+center_wavelength_scatter_rms_nm = 1.3
+
+# Separations, the (4-channel) tracker floor, and the CRLB target are J's scaled by
+# wavelength (1.63 / 1.26 = 1.294): anchors at the same lambda/d_sub, and
+# piston sensitivity per nm going as 1/lambda (see "chip_opt" in
+# nayra_eelt.toml).
+[[pipeline.stages]]
+id = "chip_opt"
+wl_design_um = 1.63
+throughput_penalty_seps_mas = [6.47, 12.94, 25.87]
+tracker_observability_min_singular_per_nm = 3.56e-3
+tracker_observability_crlb_target_nm = 129.4
+
+[[pipeline.stages]]
+id = "chip"
+wl_design_um = 1.63
+
+# J = 3 F star: a mean 3.4e8 cps per bright port per arm at QE 0.7; with the
+# 4.3x brightest-port imbalance measured on the J chip, 44,000 pixels
+# (4.4e9 cps) give 3x over the brightest port (2.8x with the 0.2 dB PBS).
+[[pipeline.stages]]
+id = "detector"
+band = "H"
+n_pixels_bright = 44000
+
+# The packaged SkyCalc Armazones radiance averaged over 1.55-1.71 um, as for
+# O2 and J (see "background" in nayra_eelt_o2.toml): 20573
+# ph/s/m2/um/arcsec2, m = -2.5 log10(20573 /
+# photon_rate_per_m2_per_bin(0, 1.63, 1, band="H")) = 14.14. The H table
+# value (13.0) is a generic broadband sky.
+[[pipeline.stages]]
+id = "background"
+band = "H"
+sky_mag_arcsec2 = 14.14
+
+# Grid bin nearest band center (1.554 + 0.008k um): the detection chip's
+# 1.63 resolves to bin 9 = 1.626, so characterization takes it.
+[[pipeline.stages]]
+id = "characterization"
+wl_design_um = 1.626
+band = "H"
+tracker_observability_min_singular_per_nm = 7.73e-4
+tracker_observability_crlb_target_nm = 129.4
+
+# Anchors to 1.5 lambda/d_sub = 70.7 mas at 1.63 um.
+[[pipeline.stages]]
+id = "characterization_curve"
+wl_design_um = 1.626
+band = "H"
+separation_max_mas = 70.7
+tracker_observability_min_singular_per_nm = 7.73e-4
+tracker_observability_crlb_target_nm = 129.4

@@ -11,6 +11,7 @@ from nullsim.physics.realized_null import (
     band_leakage_statistics,
     bias_cross_moments,
     bias_cross_variance,
+    field_jitter_first_order_leak,
     normalized_wavelength_weights,
     piston_covariance_with_common_mode_m2,
     realized_null_depth_mc,
@@ -776,3 +777,148 @@ def test_realized_null_fiber_phase_noise_respects_mode_group_indices() -> None:
         fiber_phase_noise_rms_rad=0.25,
     )
     assert res.mean_null_depth == pytest.approx(0.0, abs=1.0e-15)
+
+
+def _dft_stack(n_modes: int, n_wl: int) -> np.ndarray:
+    j, k = np.meshgrid(np.arange(n_modes), np.arange(n_modes), indexing="ij")
+    u = np.exp(2j * np.pi * j * k / n_modes) / math.sqrt(n_modes)
+    return np.repeat(u[:, :, np.newaxis], n_wl, axis=2)
+
+
+def _jitter_basis(n_terms: int, n_wl: int, n_modes: int, scale: float) -> np.ndarray:
+    rng = np.random.default_rng(5)
+    return scale * (
+        rng.standard_normal((n_terms, n_wl, n_modes))
+        + 1j * rng.standard_normal((n_terms, n_wl, n_modes))
+    )
+
+
+def test_field_jitter_mean_leak_matches_first_order_analytic() -> None:
+    """Grating jitter: MC mean leak at small jitter equals sum |U E b|^2."""
+
+    n_wl, n_modes = 3, 4
+    stack = _dft_stack(n_modes, n_wl)
+    field = np.full(n_modes, 0.8, dtype=np.complex128)
+    dark = np.array([1, 2, 3])
+    basis = _jitter_basis(2, n_wl, n_modes, 0.01)
+    hessian = np.zeros((2, 2, n_wl, n_modes), dtype=np.complex128)
+    hessian[0, 0] = -1.0e-4
+    result = realized_null_depth_mc(
+        u_stack=stack,
+        stellar_field=field,
+        dark_indices=dark,
+        ao_piston_opd_rms_per_sub_m=0.0,
+        wavelengths_m=np.array([1.2e-6, 1.25e-6, 1.3e-6]),
+        n_realizations_per_azimuth=40_000,
+        seed=11,
+        field_jitter_log_basis=basis,
+        field_jitter_log_hessian=hessian,
+    )
+    analytic = field_jitter_first_order_leak(
+        u_stack=stack, stellar_field=field, dark_indices=dark, field_jitter_log_basis=basis,
+    )
+    np.testing.assert_allclose(
+        result.samples_by_wavelength.mean(axis=1), analytic.sum(axis=0), rtol=0.03
+    )
+
+
+def test_field_jitter_draws_are_shared_within_mode_groups() -> None:
+    """Duplicated inputs of one physical mode share the draw, as piston does."""
+
+    stack = _make_duplicate_pair_unitary()
+    field = np.full(4, 0.5, dtype=np.complex128)
+    dark = np.array([1, 2, 3])
+    groups = np.array([0, 0, 1, 1])
+    basis = np.repeat(_jitter_basis(1, 1, 2, 0.01), 2, axis=2)
+    kwargs = dict(u_stack=stack, stellar_field=field, dark_indices=dark)
+    result = realized_null_depth_mc(
+        **kwargs,
+        ao_piston_opd_rms_per_sub_m=0.0,
+        wavelengths_m=np.array([1.25e-6]),
+        n_realizations_per_azimuth=40_000,
+        seed=3,
+        mode_group_indices=groups,
+        field_jitter_log_basis=basis,
+    )
+    grouped = field_jitter_first_order_leak(
+        **kwargs, field_jitter_log_basis=basis, mode_group_indices=groups
+    )
+    # Within-pair difference ports see no jitter when the pair shares a draw.
+    assert grouped[:2].sum() == pytest.approx(0.0, abs=1.0e-30)
+    assert field_jitter_first_order_leak(**kwargs, field_jitter_log_basis=basis)[:2].sum() > 0.0
+    assert result.samples_by_wavelength.mean() == pytest.approx(grouped.sum(), rel=0.03)
+
+
+def test_zero_field_jitter_leaves_the_other_draws_unchanged() -> None:
+    stack = _make_50_50_combiner(2)
+    common = dict(
+        u_stack=stack,
+        stellar_field=np.array([1.0, 1.0], dtype=np.complex128),
+        dark_indices=np.array([1]),
+        ao_piston_opd_rms_per_sub_m=50.0e-9,
+        wavelengths_m=np.array([1.2e-6, 1.3e-6]),
+        n_realizations_per_azimuth=200,
+        seed=7,
+        scintillation_index_per_sub=0.01,
+    )
+    plain = realized_null_depth_mc(**common)
+    zero = realized_null_depth_mc(
+        **common, field_jitter_log_basis=np.zeros((2, 2, 2), dtype=np.complex128)
+    )
+    np.testing.assert_array_equal(plain.samples_by_wavelength, zero.samples_by_wavelength)
+
+
+def test_additive_field_mean_leak_matches_the_projected_variance() -> None:
+    # Independent complex fields of variance v_m on each input add
+    # sum_m |U_pm|^2 v_m to dark port p, measured against the coherent power.
+    rng = np.random.default_rng(3)
+    z = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))
+    u, _ = np.linalg.qr(z)
+    stack = u[:, :, np.newaxis]
+    field = np.array([1.0, 0.9, 1.1, 1.0], dtype=np.complex128)
+    rms = np.array([[0.02, 0.05, 0.01, 0.03]])
+    result = realized_null_depth_mc(
+        u_stack=stack,
+        stellar_field=field,
+        dark_indices=np.array([2, 3]),
+        ao_piston_opd_rms_per_sub_m=0.0,
+        wavelengths_m=np.array([1.0e-6]),
+        n_realizations_per_azimuth=40_000,
+        seed=5,
+        field_additive_rms=rms,
+    )
+    static = np.sum(np.abs((u @ field)[[2, 3]]) ** 2) / np.sum(np.abs(field) ** 2)
+    added = np.sum(np.abs(u[[2, 3]]) ** 2 @ rms[0] ** 2) / np.sum(np.abs(field) ** 2)
+    assert result.mean_null_depth - static == pytest.approx(added, rel=0.02)
+
+
+def test_reference_power_keeps_a_halo_finite_when_the_star_vanishes() -> None:
+    # A star on a zero of its offset coupling: no coherent field, so the leak
+    # is the additive halo alone, sum_p sum_g |sum_{m in g} U_pm rms_m|^2 over
+    # the fixed reference, with the draw shared by duplicated inputs.
+    u = _make_duplicate_pair_unitary()
+    rms = np.array([[0.01, 0.01, 0.02, 0.02]])
+    groups = np.array([0, 0, 1, 1])
+    kwargs = dict(
+        u_stack=u,
+        dark_indices=np.array([1, 2, 3]),
+        ao_piston_opd_rms_per_sub_m=0.0,
+        wavelengths_m=np.array([1.0e-6]),
+        n_realizations_per_azimuth=20000,
+        seed=3,
+        mode_group_indices=groups,
+        field_additive_rms=rms,
+        reference_power=4.0,
+    )
+    zero = realized_null_depth_mc(stellar_field=np.zeros(4, dtype=np.complex128), **kwargs)
+    # Rows 1 and 2 are antisymmetric in a pair, so the shared draw cancels;
+    # row 3 keeps each pair's coherent sum.
+    rows = u[1:, :, 0] * rms[0]
+    expected = float(
+        np.sum(np.abs(rows[:, :2].sum(axis=1)) ** 2 + np.abs(rows[:, 2:].sum(axis=1)) ** 2)
+    ) / 4.0
+    assert expected == pytest.approx((0.02**2 + 0.04**2) / 4.0 / 4.0)
+    assert zero.mean_null_depth == pytest.approx(expected, rel=0.03)
+    # The same reference with a coherent star adds that star's own leak only.
+    star = realized_null_depth_mc(stellar_field=np.full(4, 0.1, dtype=np.complex128), **kwargs)
+    assert star.mean_null_depth == pytest.approx(expected, rel=0.03)

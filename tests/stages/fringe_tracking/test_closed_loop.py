@@ -1429,6 +1429,128 @@ def test_closed_loop_simultaneous_bands_scale_ft_photon_budget(
     )
 
 
+def test_closed_loop_custom_bands_price_each_band_with_its_own_magnitude(
+    tmp_path: Path,
+) -> None:
+    """NAYRA O2/J/H pooling: each custom band uses its zero-point band and the
+    scene's magnitude there; a custom band equal to a letter reproduces it."""
+
+    from nullsim.physics.photometry import photon_rate_per_m2_per_bin
+    from nullsim.pipeline.state import STAR_BAND_MAGNITUDES_COMPONENT
+    from nullsim.stages._science_bands import grid_photon_rate_per_m2
+
+    def scale(state: SimulationState, **band_params: object) -> float:
+        result = _stage(_context(tmp_path), servo_bw_hz=2000.0, **band_params).apply(
+            state
+        )
+        payload = next(
+            value
+            for name, value in result.results.components.items()
+            if name.startswith("fringe_tracking.closed_loop")
+        )
+        return payload["simultaneous_science_band_rate_scale"]
+
+    base = _with_ao_residual(
+        _state(atmos_piston_rms_opd_nm=0.0, bright_port_rate_hz=1.0e6),
+        temporal_nm=0.0,
+        fitting_nm=0.0,
+        wfs_noise_nm=0.0,
+    )
+    legacy = replace(base, scene=Scene(star_jmag=5.0))
+    assert scale(
+        legacy,
+        simultaneous_science_band_specs=(
+            {"center_um": 1.25, "width_um": 0.16, "zero_point_band": "J"},
+            {"center_um": 1.65, "width_um": 0.30, "zero_point_band": "H"},
+        ),
+    ) == pytest.approx(
+        scale(legacy, simultaneous_science_bands=("J", "H")), rel=1e-12
+    )
+
+    mags = {"I": 7.41, "J": 5.357, "H": 4.835}
+    proxima = replace(
+        base,
+        scene=Scene(star_jmag=5.357).add_component(
+            STAR_BAND_MAGNITUDES_COMPONENT, mags
+        ),
+    )
+    bands = (
+        (0.7625, 0.035, "I", 0.8),
+        (1.26, 0.12, "J", 0.9),
+        (1.63, 0.16, "H", 0.95),
+    )
+    total = sum(
+        photon_rate_per_m2_per_bin(mags[zp], center, width, band=zp) * t
+        for center, width, zp, t in bands
+    )
+    # The 1.25 um grid sits inside the custom J band, whose transmission
+    # normalizes the current-grid denominator.
+    current = grid_photon_rate_per_m2(
+        magnitude=5.357,
+        wavelength_grid_um=_DEFAULT_WAVELENGTH_GRID_UM,
+        band="J",
+        stage_name="test",
+    ) * 0.9
+    assert scale(
+        proxima,
+        simultaneous_science_band_specs=tuple(
+            {"center_um": c, "width_um": w, "zero_point_band": zp, "transmission": t}
+            for c, w, zp, t in bands
+        ),
+    ) == pytest.approx(total / current, rel=1e-12)
+
+
+def test_closed_loop_clips_each_pooled_band_on_its_own_detectors(
+    tmp_path: Path,
+) -> None:
+    """Two bands each at 0.75 of the per-channel cap: each band has its own
+    chips and SNSPDs, so the tracker keeps 1.5 caps, not one."""
+
+    from nullsim.stages._science_bands import ScienceBandSpec, pooled_band_photon_ratios
+
+    # One bright port at 0.75e8 Hz against one 1e8 Hz SNSPD per port.
+    state = replace(
+        _with_ao_residual(
+            _state(atmos_piston_rms_opd_nm=200.0, bright_port_rate_hz=4 * 0.75e8),
+            temporal_nm=1.0,
+            fitting_nm=1.0,
+            wfs_noise_nm=1.0,
+        ),
+        scene=Scene(star_jmag=5.0),
+    )
+    own = {"center_um": 1.25, "width_um": 0.15, "zero_point_band": "J"}  # spans the grid
+    sibling = {"center_um": 1.65, "width_um": 0.20, "zero_point_band": "H"}
+    ratio = pooled_band_photon_ratios(
+        magnitude=5.0,
+        current_wavelength_grid_um=_DEFAULT_WAVELENGTH_GRID_UM,
+        stage_name="test",
+        custom_bands=(ScienceBandSpec(**own), ScienceBandSpec(**sibling)),
+    )[1][2]
+    equal = {**sibling, "transmission": 1.0 / ratio}  # the same photons as own
+
+    payload = _fringe_tracking_payload(
+        ClosedLoopFringeTracker(
+            {
+                "control_model": "photon_kalman",
+                "use_full_piston_servo_residual": True,
+                "n_modes": 24,
+                "n_spectral_channels": 20,
+                "servo_bw_hz": 2000.0,
+                "tracker_n_detectors_per_port": 1,
+                "simultaneous_science_band_specs": (own, equal),
+            },
+            _context(tmp_path),
+        ).apply(state)
+    )
+
+    assert payload["tracker_rate_clipped"] is False
+    assert payload["tracker_rate_per_port_hz"] == pytest.approx(1.5e8, rel=1e-9)
+    # Usable photons are OPD-information weighted, (1.25 / lambda_b)^2.
+    assert payload["tracker_usable_rate_per_port_hz"] == pytest.approx(
+        0.75e8 * (1.0 + (1.25 / 1.65) ** 2), rel=1e-9
+    )
+
+
 def test_closed_loop_classical_starved_photons_keep_shot_noise_in_residual(
     tmp_path: Path,
 ) -> None:
@@ -2389,3 +2511,4 @@ def test_chip_fisher_four_telescope_common_mode_matches_half_split_signs() -> No
     )
     assert math.isfinite(res_half.common_crlb_m_sqrt_s)
     assert math.isinf(res_pair01.common_crlb_m_sqrt_s)
+

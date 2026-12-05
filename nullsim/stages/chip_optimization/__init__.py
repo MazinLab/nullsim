@@ -54,6 +54,7 @@ from nullsim.physics.clements import (
 )
 from nullsim.physics.fringe_observability import differential_piston_basis
 from nullsim.physics.planet_throughput import planet_input_field
+from nullsim.physics.offset_pointing import ModeAcceptance
 from nullsim.physics.ruilier_cassaing import angular_coupling_amplitude
 from nullsim.pipeline import SimulationState
 from nullsim.stages._mode_splitter import (
@@ -70,6 +71,7 @@ from nullsim.stages._mode_splitter import (
 )
 from nullsim.stages._static_field import chip_static_field_factors
 from nullsim.stages._utils import (
+    mode_acceptance_from_state,
     sector_bisector_angles_from_state,
     sector_coupling_design_wavelength_m,
     subaperture_shape_from_state,
@@ -1373,6 +1375,7 @@ def _loss_numpy(
     subaperture_shape: Literal["circle", "sector"] = "circle",
     sector_bisector_angles_rad: NDArray[np.float64] | None = None,
     sector_design_wavelength_m: float | None = None,
+    acceptance: ModeAcceptance | None = None,
     wrap_phases: bool = True,
     precomputed_null_field_stack: NDArray[np.complex128] | None = None,
 ) -> float:
@@ -1453,6 +1456,7 @@ def _loss_numpy(
             subaperture_shape=subaperture_shape,
             sector_bisector_angles_rad=sector_bisector_angles_rad,
             sector_design_wavelength_m=sector_design_wavelength_m,
+            acceptance=acceptance,
         )
     # output_stack[r, i, wl, pol] = sum_j U[i, j, wl] * field_stack[r, j, wl, pol]
     output = np.einsum("ijw,rjwp->riwp", u_stack, field_stack)
@@ -1657,6 +1661,7 @@ def _disk_eigenmode_field_stack(
     subaperture_shape: Literal["circle", "sector"] = "circle",
     sector_bisector_angles_rad: NDArray[np.float64] | None = None,
     sector_design_wavelength_m: float | None = None,
+    acceptance: ModeAcceptance | None = None,
 ) -> NDArray[np.complex128]:
     """Build exact on-axis + top orthogonal uniform-disk coherence eigenmodes.
 
@@ -1749,6 +1754,13 @@ def _disk_eigenmode_field_stack(
         c_perp = proj @ c_disk @ proj
         c_perp = 0.5 * (c_perp + c_perp.conj().T)
     else:
+        if acceptance is not None:
+            raise ValueError(
+                "disk eigenmode basis: the circular surrogate is the open-pupil "
+                "Van Cittert-Zernike visibility and does not model an iris "
+                "(ao.pyramid_wfs iris_fraction); use kernel_basis='disk_coherence' "
+                "or 'taylor'."
+            )
         diff = pos[:, np.newaxis, :] - pos[np.newaxis, :, :]
         baselines = np.hypot(diff[:, :, 0], diff[:, :, 1])
         x = math.pi * baselines * theta_rad / float(wavelength_m)
@@ -1794,6 +1806,7 @@ def _disk_coherence_field_stack(
     subaperture_shape: Literal["circle", "sector"] = "circle",
     sector_bisector_angles_rad: NDArray[np.float64] | None = None,
     sector_design_wavelength_m: float | None = None,
+    acceptance: ModeAcceptance | None = None,
     grid_checked: bool = False,
 ) -> NDArray[np.complex128]:
     """Stellar rows whose summed leak is the star's disk-integrated leak.
@@ -1858,6 +1871,7 @@ def _disk_coherence_field_stack(
                     subaperture_shape=subaperture_shape,
                     sector_bisector_angles_rad=sector_bisector_angles_rad,
                     sector_design_wavelength_m=sector_design_wavelength_m,
+                    acceptance=acceptance,
                     n_radial=n_radial,
                     n_pa=n_pa,
                 )
@@ -1897,6 +1911,7 @@ def _converged_disk_coherence_grid(
     subaperture_shape: Literal["circle", "sector"] = "circle",
     sector_bisector_angles_rad: NDArray[np.float64] | None = None,
     sector_design_wavelength_m: float | None = None,
+    acceptance: ModeAcceptance | None = None,
 ) -> tuple[int, int]:
     """One disk quadrature grid for every disk-coherence row of a run.
 
@@ -1941,6 +1956,7 @@ def _converged_disk_coherence_grid(
         subaperture_shape=subaperture_shape,
         sector_bisector_angles_rad=sector_bisector_angles_rad,
         sector_design_wavelength_m=sector_design_wavelength_m,
+        acceptance=acceptance,
     )
 
     def fringe_bound(n_angles: int) -> float:
@@ -2575,6 +2591,7 @@ def _throughput_penalty_fields(
                         subaperture_shape=subaperture_shape,
                         sector_bisector_angles_rad=sector_bisectors,
                         sector_design_wavelength_m=sector_design_wl_m,
+                        acceptance=mode_acceptance_from_state(state),
                     )
                 )
         rows_array = np.stack(rows, axis=0)
@@ -2787,6 +2804,7 @@ def _optimizer_null_field_stack(
     subaperture_shape: Literal["circle", "sector"] = "circle",
     sector_bisector_angles_rad: NDArray[np.float64] | None = None,
     sector_design_wavelength_m: float | None = None,
+    acceptance: ModeAcceptance | None = None,
     disk_coherence_grid: tuple[int, int] | None = None,
 ) -> NDArray[np.complex128]:
     """Return derivative and finite-disk stellar rows for det-mode nulling.
@@ -2822,6 +2840,7 @@ def _optimizer_null_field_stack(
             subaperture_shape=subaperture_shape,
             sector_bisector_angles_rad=sector_bisector_angles_rad,
             sector_design_wavelength_m=sector_design_wavelength_m,
+            acceptance=acceptance,
             disk_coherence_grid=disk_coherence_grid,
         )
         * state_weight
@@ -2841,6 +2860,7 @@ def _single_optimizer_null_field_stack(
     subaperture_shape: Literal["circle", "sector"] = "circle",
     sector_bisector_angles_rad: NDArray[np.float64] | None = None,
     sector_design_wavelength_m: float | None = None,
+    acceptance: ModeAcceptance | None = None,
     disk_coherence_grid: tuple[int, int] | None = None,
 ) -> NDArray[np.complex128]:
     active_disk_samples = _uses_disk_samples(params) and stellar_radius_rad > 0.0
@@ -2872,6 +2892,7 @@ def _single_optimizer_null_field_stack(
             subaperture_shape=subaperture_shape,
             sector_bisector_angles_rad=sector_bisector_angles_rad,
             sector_design_wavelength_m=sector_design_wavelength_m,
+            acceptance=acceptance,
         )
     if params.kernel_basis == "disk_eigenmodes":
         wl_ref_m = float(params.wl_design_um) * 1.0e-6
@@ -2884,6 +2905,7 @@ def _single_optimizer_null_field_stack(
             subaperture_shape=subaperture_shape,
             sector_bisector_angles_rad=sector_bisector_angles_rad,
             sector_design_wavelength_m=sector_design_wavelength_m,
+            acceptance=acceptance,
         )
     elif params.kernel_order == 0:
         kernel_stack = np.asarray(on_axis_field, dtype=np.complex128)[np.newaxis, ...]
@@ -2905,6 +2927,7 @@ def _single_optimizer_null_field_stack(
         subaperture_shape=subaperture_shape,
         sector_bisector_angles_rad=sector_bisector_angles_rad,
         sector_design_wavelength_m=sector_design_wavelength_m,
+        acceptance=acceptance,
     )
     if disk_stack.shape[0] == 0:
         return kernel_stack
@@ -2924,6 +2947,7 @@ def _stellar_disk_field_stack(
     subaperture_shape: Literal["circle", "sector"] = "circle",
     sector_bisector_angles_rad: NDArray[np.float64] | None = None,
     sector_design_wavelength_m: float | None = None,
+    acceptance: ModeAcceptance | None = None,
 ) -> NDArray[np.complex128]:
     """Return L2-equalized finite stellar-disk rows for det-mode nulling."""
 
@@ -3007,9 +3031,15 @@ def _stellar_disk_field_stack(
                         on_axis[:, wavelength_index, :] * off_factor.imag[:, np.newaxis]
                     )
                 else:
-                    angular_amplitude = np.asarray(
-                        angular_coupling_amplitude(radius_rad, diameters, wavelength_m),
-                        dtype=np.float64,
+                    angular_amplitude = (
+                        np.asarray(
+                            angular_coupling_amplitude(radius_rad, diameters, wavelength_m),
+                            dtype=np.float64,
+                        )
+                        if acceptance is None
+                        else acceptance.relative_amplitude(
+                            0.0, radius_rad, diameters, wavelength_m
+                        ).real
                     )
                     envelope = on_axis[:, wavelength_index, :] * angular_amplitude[:, np.newaxis]
                     even[:, wavelength_index, :] = envelope * np.cos(phase)[:, np.newaxis]

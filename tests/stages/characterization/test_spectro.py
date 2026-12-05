@@ -2158,3 +2158,206 @@ def test_scalar_piston_rms_static_share_uses_iid_model() -> None:
 
     assert split.static_variance_fraction == pytest.approx(0.25, rel=0.05)
     assert split.fast_bandwidth_hz == pytest.approx(100.0)
+
+
+def test_awg_window_disperses_only_its_span_and_its_share_of_the_band() -> None:
+    from nullsim.stages.characterization.spectro import _awg_spectrograph_payload
+
+    params = SpectroCharacterization.Params(
+        n_modes=3, n_bright_ports=1, n_dark_ports=1, n_spectro_ports=1,
+        awg_resolving_power=120_000.0, awg_throughput=0.5,
+        awg_window_um=(0.7590, 0.7716),
+    )
+    _, payload = _awg_spectrograph_payload(
+        params=params,
+        planet_signal_rate_hz=10.0,
+        leakage_rate_hz=1.0e3,
+        wl_design_m=0.7625e-6,
+        band_bandwidth_m=0.035e-6,
+        integration_time_s=3600.0,
+        null_instability=0.0,
+        servo_bw_hz=100.0,
+        sky_rate_hz_per_spectro_port=0.0,
+        snr_limited_max_r=1.0e5,
+    )
+    edges = payload["awg"]["bin_edges_m"]
+    assert edges[0] == pytest.approx(0.7590e-6) and edges[-1] == pytest.approx(0.7716e-6)
+    share = 0.0126 / 0.035
+    assert payload["awg_total_leakage_rate_hz"] == pytest.approx(1.0e3 * 0.5 * share)
+    assert payload["awg_n_bins"] == math.ceil(2 * 120_000.0 * 0.0126 / 0.7653)
+    with pytest.raises(ValidationError, match="free_spectral_range"):
+        SpectroCharacterization.Params(
+            n_modes=3, n_bright_ports=1, n_dark_ports=1, n_spectro_ports=1,
+            awg_window_um=(0.759, 0.77), awg_free_spectral_range_fraction=0.5,
+        )
+
+
+def test_incoherent_port_leak_keeps_the_interference_of_duplicated_inputs() -> None:
+    # Two physical inputs, each split into two chip inputs. A row
+    # antisymmetric in one pair cancels that pair's shared halo draw; a
+    # symmetric one doubles it. The analytic line must match the MC, which
+    # shares each draw across a group's copies.
+    from nullsim.physics.realized_null import realized_null_depth_mc
+    from nullsim.stages.characterization.spectro import _incoherent_port_leak
+
+    rows = np.array(
+        [[1, 1, 1, 1], [1, -1, 0, 0], [0, 0, 1, -1], [1, 1, -1, -1]], dtype=np.complex128
+    ) / np.array([[2.0], [math.sqrt(2.0)], [math.sqrt(2.0)], [2.0]])
+    u = np.repeat(rows[:, :, np.newaxis], 2, axis=2)
+    base = np.array([0.6, 0.5, 0.8, 0.7])
+    groups = np.array([0, 0, 1, 1])
+    variance = np.array([1.0e-4, 2.0e-4])
+    ports = np.array([1, 3])
+    analytic = _incoherent_port_leak(
+        [u], base, groups, ports, variance, reference_power=float(np.sum(base**2))
+    )
+    mc = realized_null_depth_mc(
+        u_stack=u,
+        stellar_field=np.zeros(4, dtype=np.complex128),
+        dark_indices=ports,
+        ao_piston_opd_rms_per_sub_m=0.0,
+        wavelengths_m=np.array([1.0e-6, 1.1e-6]),
+        n_realizations_per_azimuth=40000,
+        seed=7,
+        mode_group_indices=groups,
+        field_additive_rms=np.sqrt(variance)[:, np.newaxis] * base[np.newaxis, :],
+        reference_power=float(np.sum(base**2)),
+    )
+    np.testing.assert_allclose(analytic, np.mean(mc.samples_by_wavelength, axis=1), rtol=0.03)
+    # The per-input sum the analytic line used to take is off here.
+    per_input = np.sum(np.abs(rows[ports]) ** 2 @ base**2) / np.sum(base**2) * variance
+    assert not np.allclose(analytic, per_input, rtol=0.1)
+
+
+def test_awg_window_is_checked_against_the_detector_grid_and_refused_for_mkid() -> None:
+    # The NAYRA O2 grid: 20 bins on 0.745-0.780 um, design bin 0.765125 um.
+    # A blue-edge window lies on the grid though outside a band centered on
+    # the design bin; a red one past 0.780 um does not.
+    from nullsim.stages.characterization.spectro import (
+        SpectroCharacterization,
+        _awg_spectrograph_payload,
+    )
+
+    grid_m = (0.745875 + 0.00175 * np.arange(20)) * 1e-6
+
+    def payload(window: tuple[float, float]):
+        params = SpectroCharacterization.Params(
+            n_modes=4, n_bright_ports=2, n_dark_ports=1, awg_window_um=window
+        )
+        return _awg_spectrograph_payload(
+            params=params, planet_signal_rate_hz=1.0, leakage_rate_hz=10.0,
+            wl_design_m=0.765125e-6, band_bandwidth_m=0.035e-6, integration_time_s=1.0,
+            null_instability=0.0, servo_bw_hz=0.0, sky_rate_hz_per_spectro_port=0.0,
+            snr_limited_max_r=1.0, wavelengths_m=grid_m,
+        )[1]
+
+    assert "flat-density" in payload((0.7455, 0.7470))["awg_rate_model"]
+    with pytest.raises(ValueError, match="outside the detector band"):
+        payload((0.7790, 0.7815))
+    with pytest.raises(ValidationError, match="AWG spectrograph only"):
+        SpectroCharacterization.Params(
+            n_modes=4, n_bright_ports=2, n_dark_ports=1, spectrograph="mkid",
+            awg_window_um=(0.759, 0.7716),
+        )
+
+
+def test_awg_window_spanning_the_grid_or_a_single_bin_is_accepted() -> None:
+    from nullsim.stages.characterization.spectro import _awg_spectrograph_payload
+
+    def payload(window, wavelengths_m, wl_design_m, band_bandwidth_m):
+        params = SpectroCharacterization.Params(
+            n_modes=4, n_bright_ports=2, n_dark_ports=1, awg_window_um=window, awg_throughput=0.5,
+        )
+        return _awg_spectrograph_payload(
+            params=params, planet_signal_rate_hz=1.0, leakage_rate_hz=10.0,
+            wl_design_m=wl_design_m, band_bandwidth_m=band_bandwidth_m, integration_time_s=1.0,
+            null_instability=0.0, servo_bw_hz=0.0, sky_rate_hz_per_spectro_port=0.0,
+            snr_limited_max_r=1.0, wavelengths_m=wavelengths_m,
+        )[1]
+
+    # 20 bins on 1.19-1.32 um: window / summed bin widths is 1 + 4e-15 here.
+    grid_m = (1.19 + 0.0065 * (0.5 + np.arange(20))) * 1e-6
+    full = payload((1.19, 1.32), grid_m, 1.25e-6, 0.13e-6)
+    assert full["awg_total_leakage_rate_hz"] == pytest.approx(10.0 * 0.5, rel=1e-12)
+    # One detector bin at 1.25 um, design wavelength elsewhere: the window is
+    # checked against the detector bin, not a band centered on the design.
+    single = payload((1.21, 1.29), np.array([1.25e-6]), 1.30e-6, 0.10e-6)
+    assert single["awg_total_leakage_rate_hz"] == pytest.approx(10.0 * 0.5 * 0.8, rel=1e-9)
+
+
+def test_offset_tracker_with_no_information_left_raises() -> None:
+    # One tracker band, pointed where the star does not couple at all.
+    from nullsim.stages.characterization.spectro import _tracker_and_chromatic_terms
+
+    obs = {
+        "stage_type": "diagnostics.fringe_observability",
+        "n_differential_piston_modes": 1,
+        "pooled_band_information_share": (1.0,),
+        "pooled_band_is_current": (True,),
+    }
+    state = replace(SimulationState.empty(), results=Results(components={"tracker": obs}))
+    with pytest.raises(ValueError, match="no information"):
+        _tracker_and_chromatic_terms(
+            state, {}, SimpleNamespace(chromatic_piston=False),
+            pointing=SimpleNamespace(star_power_ratio=np.zeros(2)),
+            star_centered_rate_by_wavelength_hz=np.ones(2), coupled_stellar_rate_hz=0.0,
+            positions_m=np.zeros((2, 2)), sub_diameters_m=np.ones(2),
+            wavelengths_m=np.array([1.2e-6, 1.3e-6]), wl_design_m=1.25e-6, iris_fraction=1.0,
+        )
+
+
+def test_offset_tracker_floors_each_causal_wiener_solution_before_differencing(monkeypatch) -> None:
+    # Review finding 40: base 1 nm, re-solved 2 nm, floor 3 nm. Both solutions
+    # floor to 3 nm, so the offset adds nothing; scaling the raw difference by
+    # the base floor scale (9) would have given 6 nm.
+    import nullsim.stages.sensitivity.detection_curve as sensitivity_module
+    from nullsim.stages.characterization.spectro import _tracker_and_chromatic_terms
+
+    def fake_wiener(*, covariance_m2, **_):
+        rms_m = 1.0e-9 if covariance_m2[0, 0] == 1.0 else 2.0e-9
+        return np.eye(2) * rms_m**2, {"fringe_observability_causal_wiener_bandwidth_hz": 10.0}
+
+    monkeypatch.setattr(sensitivity_module, "_causal_wiener_covariance_m2", fake_wiener)
+    obs = {
+        "stage_type": "diagnostics.fringe_observability",
+        "n_differential_piston_modes": 2,
+        "pooled_band_information_share": (1.0,),
+        "pooled_band_is_current": (True,),
+        "piston_crlb_covariance_m2": np.eye(2),
+    }
+    sensitivity = {
+        "ao_piston_residual": {
+            "fringe_observability_predictive_model": "causal_wiener",
+            "fringe_observability_floor_nm": 3.0,
+            "fringe_observability_covariance_floor_scale": 9.0,
+            "ao_piston_scale": 1.0,
+        }
+    }
+    state = replace(SimulationState.empty(), results=Results(components={"tracker": obs}))
+    delta, _, diag = _tracker_and_chromatic_terms(
+        state, sensitivity, SimpleNamespace(chromatic_piston=False),
+        pointing=SimpleNamespace(star_power_ratio=np.full(2, 0.5)),
+        star_centered_rate_by_wavelength_hz=np.ones(2), coupled_stellar_rate_hz=1.0,
+        positions_m=np.zeros((2, 2)), sub_diameters_m=np.ones(2),
+        wavelengths_m=np.array([1.2e-6, 1.3e-6]), wl_design_m=1.25e-6, iris_fraction=1.0,
+    )
+    assert diag["tracker_information_scale"] == pytest.approx(2.0)
+    np.testing.assert_allclose(delta, 0.0, atol=1e-30)
+
+
+def test_offset_terms_declare_their_wavefront_read_and_a_valid_seed(tmp_path: Path) -> None:
+    from nullsim.pipeline import RunContext
+    from nullsim.pipeline.stage import consumed_state_keys
+    from nullsim.stages.characterization.spectro import SpectroCharacterization
+
+    context = RunContext(
+        rng=np.random.default_rng(0), config_hash="x", sweep_coord_tuple=(),
+        instance_id="characterization", run_dir=tmp_path,
+    )
+    base = {"n_modes": 4, "n_bright_ports": 2, "n_dark_ports": 1}
+    assert "wavefront" not in consumed_state_keys(SpectroCharacterization(base, context))
+    for extra in ({"pointing": "planet"}, {"chromatic_piston": True}):
+        stage = SpectroCharacterization({**base, **extra}, context)
+        assert "wavefront" in consumed_state_keys(stage)
+    with pytest.raises(ValidationError):
+        SpectroCharacterization.Params(**base, static_speckle_seed=-1)

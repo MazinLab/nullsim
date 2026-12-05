@@ -58,6 +58,7 @@ from nullsim.physics.pupil_geometry import (
     keck_sector_angular_coupling_amplitude,
     keck_sector_smf_geometry,
 )
+from nullsim.physics.offset_pointing import ModeAcceptance
 from nullsim.physics.realized_null import normalized_wavelength_weights
 from nullsim.physics.ruilier_cassaing import angular_coupling_amplitude
 
@@ -119,6 +120,7 @@ def planet_input_field(
     subaperture_shape: Literal["circle", "sector"] = "circle",
     sector_bisector_angles_rad: NDArray[np.float64] | Sequence[float] | None = None,
     sector_design_wavelength_m: float | None = None,
+    acceptance: ModeAcceptance | None = None,
 ) -> NDArray[np.complex128]:
     """Off-axis planet field per sub-aperture for a single wavelength.
 
@@ -134,6 +136,12 @@ def planet_input_field(
         separation_rad: Planet angular separation in radians.
         position_angle_rad: Planet position angle (rad, N-through-E sky
             convention matching KILO ``planet_input_field``).
+        acceptance: For circular sub-apertures, the modes' pointing and
+            stop. The planet's coupling is then ``c(q - p) / c(0)``
+            (``ModeAcceptance.relative_amplitude``): amplitudes are referred
+            to the star-centered coupled star, whatever the mode points at,
+            and stay finite where the star's offset overlap ``c(-p)``
+            vanishes.
 
     Returns:
         Complex field vector ``E_k`` of shape ``(M,)``.
@@ -169,6 +177,10 @@ def planet_input_field(
                 dtype=np.complex128,
             )
             amplitude = amplitude * ang
+        elif acceptance is not None:
+            amplitude = amplitude * acceptance.relative_amplitude(
+                alpha, beta, sub_diameters_m, float(wavelength_m)
+            )
         else:
             amplitude = amplitude * np.asarray(
                 angular_coupling_amplitude(
@@ -200,8 +212,12 @@ def compute_planet_throughput_vs_separation(
     subaperture_shape: Literal["circle", "sector"] = "circle",
     sector_bisector_angles_rad: NDArray[np.float64] | Sequence[float] | None = None,
     sector_design_wavelength_m: float | None = None,
+    acceptance: ModeAcceptance | None = None,
 ) -> NDArray[np.float64]:
     """Band- and PA-averaged planet throughput vs separation.
+
+    ``acceptance`` (star-centered: an iris) replaces the open-pupil angular
+    coupling of circular sub-apertures with ``c(r; x) / c(0; x)``.
 
     The on-axis stellar power ``P_star = sum_k coupling_k * A_k`` is the
     normalization, so the returned ``T(sep)`` represents the fraction of
@@ -404,7 +420,11 @@ def compute_planet_throughput_vs_separation(
                 sec_ang = sec_unique[:, inv_bis_idx]
                 pa_fields = base_amplitudes[np.newaxis, :] * sec_ang * planet_phase
             else:
-                if sub_diameters is not None:
+                if sub_diameters is not None and acceptance is not None:
+                    amplitudes = base_amplitudes * acceptance.relative_amplitude(
+                        0.0, float(sep), sub_diameters, wavelength
+                    ).real
+                elif sub_diameters is not None:
                     amplitudes = base_amplitudes * np.asarray(
                         angular_coupling_amplitude(sep, sub_diameters, wavelength),
                         dtype=np.float64,
@@ -443,8 +463,13 @@ def dark_port_transmission_map(
     subaperture_shape: Literal["circle", "sector"] = "circle",
     sector_bisector_angles_rad: NDArray[np.float64] | Sequence[float] | None = None,
     sector_design_wavelength_m: float | None = None,
+    acceptance: ModeAcceptance | None = None,
 ) -> NDArray[np.float64]:
     """Return a 2-D summed dark-port transmission map.
+
+    ``acceptance`` (star-centered: an iris) replaces the open-pupil angular
+    coupling of circular sub-apertures, as in
+    ``compute_planet_throughput_vs_separation``.
 
     The returned quantity is the static optical dark-port fraction over sky
     coordinates ``(l, m)``. It uses the same on-axis stellar-power
@@ -570,6 +595,7 @@ def dark_port_transmission_map(
             subaperture_shape=subaperture_shape,
             sector_bisector_angles_rad=sector_bisector_angles_rad,
             sector_design_wavelength_m=sector_design_wavelength_m,
+            acceptance=acceptance,
         )
         transmission += np.sum(beams, axis=0) / star_total_power
 

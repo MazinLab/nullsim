@@ -41,6 +41,7 @@ from nullsim.stages.chip_optimization._bfgs import minimize_bfgs
 
 from nullsim.pipeline import BaseStage, SimulationState, register_stage
 from nullsim.stages._utils import (
+    mode_acceptance_from_state,
     mode_origin_positions_m,
     project_aperture_positions_for_pointing,
     sector_bisector_angles_from_state,
@@ -705,6 +706,7 @@ class ChipOptimizationTorch(BaseStage):
                     state, params.n_modes
                 ),
                 sector_design_wavelength_m=sector_coupling_design_wavelength_m(state),
+                acceptance=mode_acceptance_from_state(state),
             )
         if restart_job is None:
             self._disk_coherence_grid = disk_coherence_grid
@@ -732,6 +734,7 @@ class ChipOptimizationTorch(BaseStage):
                     state, params.n_modes,
                 ),
                 sector_design_wavelength_m=sector_coupling_design_wavelength_m(state),
+                acceptance=mode_acceptance_from_state(state),
                 disk_coherence_grid=disk_coherence_grid,
             )
         else:
@@ -1837,6 +1840,7 @@ class ChipOptimizationTorch(BaseStage):
                         sector_design_wavelength_m=sector_coupling_design_wavelength_m(
                             state
                         ),
+                        acceptance=mode_acceptance_from_state(state),
                     )
                     for source in full_source_fields
                 ]

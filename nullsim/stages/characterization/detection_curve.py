@@ -37,6 +37,7 @@ from nullsim.physics.characterization import (
 from nullsim.physics.planet_throughput import planet_input_field
 from nullsim.pipeline import BaseStage, SimulationState, register_stage
 from nullsim.stages._utils import (
+    mode_acceptance_from_state,
     sector_bisector_angles_from_state,
     sector_coupling_design_wavelength_m,
     torch_compile_env_enabled,
@@ -321,6 +322,8 @@ class CharacterizationDetectionCurve(BaseStage):
             n_modes=params.n_modes,
         )
         sector_design_wavelength_m = sector_coupling_design_wavelength_m(state)
+        # Star-centered: the iris, if any (pointing is a spectro-only setting).
+        acceptance = mode_acceptance_from_state(state)
 
         def stellar_rows(wavelength_m: float, wl_index: int) -> np.ndarray:
             return _with_static_factor(
@@ -339,6 +342,7 @@ class CharacterizationDetectionCurve(BaseStage):
                     subaperture_shape=subaperture_shape,
                     sector_bisector_angles_rad=sector_bisector_angles_rad,
                     sector_design_wavelength_m=sector_design_wavelength_m,
+                    acceptance=acceptance,
                 ),
                 arms,
                 wl_index,
@@ -451,6 +455,7 @@ class CharacterizationDetectionCurve(BaseStage):
                         subaperture_shape=subaperture_shape,
                         sector_bisector_angles_rad=sector_bisector_angles_rad,
                         sector_design_wavelength_m=sector_design_wavelength_m,
+                        acceptance=acceptance,
                     ),
                     arms,
                     wl_index,
@@ -620,6 +625,7 @@ class CharacterizationDetectionCurve(BaseStage):
                         subaperture_shape=subaperture_shape,
                         sector_bisector_angles_rad=sector_bisector_angles_rad,
                         sector_design_wavelength_m=sector_design_wavelength_m,
+                        acceptance=acceptance,
                     )
                     az_results.append({
                         "band_disk_leak_per_wl": az_disk_leak_per_wl,
@@ -648,6 +654,7 @@ class CharacterizationDetectionCurve(BaseStage):
                             subaperture_shape=subaperture_shape,
                             sector_bisector_angles_rad=sector_bisector_angles_rad,
                             sector_design_wavelength_m=sector_design_wavelength_m,
+                            acceptance=acceptance,
                         ),
                     })
                 if len(az_results) == 1:
@@ -893,6 +900,7 @@ class CharacterizationDetectionCurve(BaseStage):
             subaperture_shape=subaperture_shape,
             sector_bisector_angles_rad=sector_bisector_angles_rad,
             sector_design_wavelength_m=sector_design_wavelength_m,
+            acceptance=acceptance,
             scene_diameter_mas=state.scene.star_angular_diameter_mas,
         )
         (
@@ -916,6 +924,7 @@ class CharacterizationDetectionCurve(BaseStage):
             subaperture_shape=subaperture_shape,
             sector_bisector_angles_rad=sector_bisector_angles_rad,
             sector_design_wavelength_m=sector_design_wavelength_m,
+            acceptance=acceptance,
             scene_diameter_mas=state.scene.star_angular_diameter_mas,
         )
         opt_grid = anchor_opt_grids[0]

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from collections.abc import Sequence
-from typing import Literal
+from typing import Any, Literal
 import warnings
 
 import numpy as np
@@ -223,8 +223,14 @@ def compute_beam_patterns(
     subaperture_shape: Literal["circle", "sector"] = "circle",
     sector_bisector_angles_rad: NDArray[np.float64] | Sequence[float] | None = None,
     sector_design_wavelength_m: float | None = None,
+    acceptance: Any | None = None,
 ) -> NDArray[np.float64]:
-    """Compute dark-port beam patterns ``|sum_k U_pk a_k exp(i phase)|^2``."""
+    """Compute dark-port beam patterns ``|sum_k U_pk a_k exp(i phase)|^2``.
+
+    ``acceptance`` (a star-centered ``offset_pointing.ModeAcceptance``, e.g.
+    an iris) replaces the open-pupil angular coupling of circular
+    sub-apertures with its ``relative_amplitude``.
+    """
 
     amps = np.asarray(amplitudes, dtype=np.complex128)
     u = np.asarray(unitary, dtype=np.complex128)
@@ -307,6 +313,10 @@ def compute_beam_patterns(
             for b_i, (base_i, is_conj) in enumerate(orient_map):
                 sec_unique[b_i] = np.conj(sec_base[base_i]) if is_conj else sec_base[base_i]
             weighted = weighted * sec_unique[inv_idx]
+        elif acceptance is not None:
+            weighted = weighted * np.moveaxis(
+                acceptance.relative_amplitude(l_2d, m_2d, diameters, float(wavelength_m)), -1, 0
+            )
         else:
             weighted = weighted * np.asarray(
                 angular_coupling_amplitude(

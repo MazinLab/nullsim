@@ -42,6 +42,8 @@ _STAGE_CONFIG_BINDINGS: dict[str, dict[str, str]] = {
         "star_angular_diameter_mas": "scene.star.angular_diameter_mas",
         "star_distance_pc": "scene.star.distance_pc",
         "star_spectral_type": "scene.star.spectral_type",
+        "star_catalog_magnitudes": "scene.star.magnitudes",
+        "star_derive_band_magnitudes": "scene.star.derive_band_magnitudes",
         "planet_contrast": "scene.planet.contrast",
         "planet_separation_mas": "scene.planet.separation_mas",
         "planet_radial_velocity_kms": "scene.planet.radial_velocity_kms",

@@ -579,3 +579,22 @@ def test_pre_detector_transmission_divides_out_detector_qe(tmp_path: Path) -> No
     finally:
         plt.close(fig)
     np.testing.assert_allclose(plotted, pre_detector * 100.0, rtol=1e-12)
+
+
+def test_sweep_coordinates_with_structured_values_group_by_content() -> None:
+    # A sweep value can be a list of TOML tables (band specs); grouping must
+    # not hash the dict itself, and key order must not split a group.
+    from nullsim.outputs.plots.debug_report import _coord_dedupe, _partition_signature
+
+    a = [{"center_um": 1.26, "width_um": 0.12}]
+    b = [{"center_um": 1.26, "width_um": 0.06}]
+    summary = {
+        "coord_value": [
+            {"specs": a, "scene.star.jmag": 5.0},
+            {"specs": b, "scene.star.jmag": 5.0},
+            {"specs": [{"width_um": 0.12, "center_um": 1.26}], "scene.star.jmag": 5.0},
+        ]
+    }
+    _coord_dedupe(summary)
+    assert summary["coord_axis_reps"] == ["specs"]
+    assert _partition_signature([c["specs"] for c in summary["coord_value"]]) == (0, 1, 0)

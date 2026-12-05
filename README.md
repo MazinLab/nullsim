@@ -30,7 +30,7 @@ The shipped baseline configs in `examples/` are the canonical entry points:
 |---|---|
 | `examples/kilo_keck.toml` | KILO Keck-only paper-baseline J-band example. |
 | `examples/kilo_keck_6.toml` | Default KILO Keck config: reduced N=6-per-Keck quadrature mesh extending `kilo_keck.toml`; source config for the current KILO phasing-paper bundle. |
-| `examples/nayra_eelt.toml` | Single-pupil NAYRA-style E-ELT example. |
+| `examples/nayra_eelt.toml` | Single-pupil NAYRA E-ELT, J sub-band, grating coupler front end, F star J sweep. `nayra_eelt_o2.toml` and `nayra_eelt_h.toml` are the O2 A band and H runs; the `*_proxima.toml` files are a Proxima-like host with cross correlation. |
 | `examples/hwo_space.toml` | HWO-class space nuller; no atmosphere, no AO, MKID detector. First non-KILO/NAYRA instrument. |
 
 Auxiliary regression and smoke-test configs live under `examples/test/`,

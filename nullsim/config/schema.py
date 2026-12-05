@@ -57,6 +57,16 @@ class StarConfig(StrictConfigModel):
     distance_pc: float = Field(gt=0.0)
     target: str | None = None
     spectral_type: str | None = None
+    # Catalog Vega magnitudes by band (V, R, I, Y, J, H, K; Rc, Ic, Ks
+    # alias R, I, K). Must include J; they enter as colors relative to it,
+    # so they follow a sweep over jmag. Where present they take precedence
+    # over every color conversion (nullsim.physics.photometry.
+    # resolve_star_band_magnitudes).
+    magnitudes: dict[str, float] | None = None
+    # Fill the bands `magnitudes` lacks from the spectral-class color table
+    # and hand them to every stage that prices stellar photons in a band.
+    # None (unset) means false and stays out of the canonical dump and hash.
+    derive_band_magnitudes: bool | None = None
 
 
 class PlanetConfig(StrictConfigModel):

@@ -167,19 +167,21 @@ the strings used in TOML under `[[pipeline.stages]]`.
 
 | Type | File | Consumes | Produces | Purpose |
 |---|---|---|---|---|
-| `scene.point_source` | `stages/scene/point_source.py` | none | `scene` | Source properties and pointing. |
+| `scene.point_source` | `stages/scene/point_source.py` | none | `scene` | Source properties and pointing. Resolves `[scene.star]` `magnitudes` (catalog, colors relative to their J) and `derive_band_magnitudes` (class-letter colors) into the `star_band_magnitudes` component, read as `Scene.star_band_magnitudes`; absent unless one is set. |
 | `telescope.fixed_aperture` | `stages/telescope/fixed_aperture.py` | `scene` | `geometry`, `throughput` | Aperture area, ENU positions, baselines, telescope throughput. |
 | `telescope.pupil_modes` | `stages/telescope/pupil_modes.py` | `geometry` | `geometry` | Photonic input mode placement on a single circular pupil (single-primary geometry bridge). Raises when upstream `n_apertures > 1`; publishes per-mode `mode_areas_m2`, `mode_diameters_m`, and `mode_origin_positions_m`. |
 | `atmosphere.kolmogorov` | `stages/atmosphere/kolmogorov_screens.py` | `geometry` | `opd_budget`, `wavefront`, `throughput` | Seeing, atmospheric transmission, OPD/wavefront budgets. |
-| `ao.pyramid_wfs` | `stages/ao/pyramid_wfs.py` | `geometry`, `opd_budget`, `wavefront`, `scene` | `opd_budget`, `wavefront`, `geometry` | KILO-style pyramid WFS residuals and sub-aperture geometry; optional static WFE (`static_wfe_nm_rms`) enters Strehl/coupling but not the piston budget. `subaperture_shape = "sector"` (Keck template, six subapertures) slices the pupil into hexagonal sectors and hands their geometric coupling to `injection.ideal`. The default is `"circle"`. |
+| `ao.pyramid_wfs` | `stages/ao/pyramid_wfs.py` | `geometry`, `opd_budget`, `wavefront`, `scene` | `opd_budget`, `wavefront`, `geometry` | KILO-style pyramid WFS residuals and sub-aperture geometry; optional static WFE (`static_wfe_nm_rms`) enters Strehl/coupling but not the piston budget. `wfs_segments_um` replaces the single R-band budget with the scene star's SED summed over wavelength spans, noise scaled from the photon-weighted harmonic mean wavelength. `subaperture_shape = "sector"` (Keck template, six subapertures) slices the pupil into hexagonal sectors and hands their geometric coupling to `injection.ideal`. The default is `"circle"`. Publishes the single-axis sub-aperture tilt residual (`subaperture_tilt_rms_lambda_over_d`, `_edge_opd_nm`) from the dynamic residual terms. `servo_lag_variance_reduction` (predictive control) divides the servo-lag variance everywhere it enters. `iris_fraction` stops every photonic sub-aperture (filters over the stopped pupil, published as geometry `ao_iris`; every coupling stage reads it through `stages._utils.mode_acceptance_from_state`). |
 | `wavefront.space_residual` | `stages/wavefront/space_residual.py` | none | `wavefront`, `opd_budget` | Scalar space-telescope WFE/Strehl and jitter residual budget. |
 | `injection.ideal` | `stages/injection/ideal.py` | `scene`, `geometry` | `field`, `throughput`, `wavefront` | Seed ideal field amplitudes, optionally using upstream Strehl. `slicer_throughput` charges a sector slicer's loss. |
+| `injection.grating_coupler` | `stages/injection/grating_coupler.py` | `field`, `throughput` | `field`, `throughput` | Free-space lenslet onto a surface grating coupler per mode and arm (after `polarization.pbs_split`): peak efficiency and Gaussian passband applied to the field, static per-coupler errors (center scatter, tilt, decenter) as `static_field_factor`, sky tilt and pupil shear jitter published as `jitter_log_field_basis` / `jitter_log_field_hessian` (not applied). `fabrication_seed` pins the static draws across sweep cells. Diffuse loss via `diffuse_transmission_fraction`. Behind an `ao_iris` the factor, jitter derivatives, and diffuse share come from the stopped pupil's overlap with the walked-off mode (`pupil_mode_overlap`). |
 | `injection.mode_splitter` | `stages/injection/mode_splitter.py` | `field`, `geometry` | `field`, `geometry` | Guided-mode fanout for duplicated-input Clements mesh studies. |
 | `injection.single_mode_fiber` | `stages/injection/single_mode_fiber.py` | `field`, `throughput`, `wavefront`, `geometry` | `field`, `throughput` | Ruilier-Cassaing SMF coupling. |
 | `delay_lines.geometric` | `stages/delay_lines/geometric.py` | `geometry`, `throughput`, `scene`, `field` | `throughput`, `field` | Delay-line path equalization loss; opt-in chromatic phase diagnostics. |
 | `transport.smf28` | `stages/transport/smf28.py` | `field`, `throughput`, `opd_budget` | `field`, `throughput`, `opd_budget` | SMF-28 loss, phase, and dispersion; publishes the per-mode GVD phase as the field component `static_field_factor`. |
 | `transport.pm980` | `stages/transport/smf28.py` | `field`, `throughput`, `opd_budget` | `field`, `throughput`, `opd_budget` | PM980-XP PM fiber (SMF28Transport subclass). |
 | `transport.pm780` | `stages/transport/smf28.py` | `field`, `throughput`, `opd_budget` | `field`, `throughput`, `opd_budget` | PM780-HP PM fiber for ~800 nm bands (SMF28Transport subclass). |
+| `transport.dichroic_tree` | `stages/transport/dichroic_tree.py` | `field`, `throughput` | `field`, `throughput` | Flat dichroic tree loss `R^n_r T^n_t` on the field; a true loss for diffuse backgrounds too. |
 | `transport.photometric_pickoff` | `stages/transport/photometric_pickoff.py` | `field`, `throughput` | `field`, `throughput` | Fixed photometric tap before the science mesh for amplitude sensing. |
 | `background.nayra_sky` | `stages/background/nayra_sky.py` | `geometry`, `throughput`, `field` | `results` | Per-port sky background rates for single-pupil ELT (NAYRA) pipelines. |
 | `background.sky_surface_brightness` | `stages/background/sky_surface_brightness.py` | `geometry`, `throughput`, `field` | `results` | Generic site sky surface brightness background. |
@@ -187,7 +189,7 @@ the strings used in TOML under `[[pipeline.stages]]`.
 | `polarization.hwp` | `stages/polarization/optics.py` | `field`, `throughput` | `field`, `throughput` | Half-wave plate Jones rotation per port. |
 | `polarization.pbs_split` | `stages/polarization/optics.py` | `field`, `throughput` | `field`, `throughput` | Polarizing beam splitter into two orthogonal polarization arms. |
 | `polarization.pm_fiber` | `stages/polarization/optics.py` | `field`, `throughput` | `field`, `throughput`, `results` | PM fiber Jones propagation with birefringence and leakage; publishes the per-mode, per-arm J00 as `static_field_factor`. |
-| `instrument.nayra_six_chip` | `stages/instrument/nayra_six_chip.py` | none | `results` | NAYRA Y/J/H × dual-pol six-chip channel manifest. |
+| `instrument.nayra_six_chip` | `stages/instrument/nayra_six_chip.py` | none | `results` | NAYRA band × dual-pol six-chip channel manifest; `frontend` is the PM fiber and edge coupler (default) or `free_space_grating_coupler` (dichroic tree and grating couplers). |
 | `chip.identity` | `stages/chip/identity.py` | `field`, `throughput` | `field`, `throughput` | Pass-through chip for smoke tests. |
 | `chip.kernel_mzi_mesh` | `stages/chip/kernel_mzi_mesh.py` | `field`, `throughput` (+ `results` when `optimization_source` is set) | `field`, `throughput`, `results` | Kernel-nulling Clements MZI mesh; supports per-pol-arm deployment. |
 | `chip.quadrature_reference_mesh` | `stages/chip/quadrature_reference_mesh.py` | `field`, `throughput` | `field`, `throughput`, `results` | Ideal 2N-output quadrature-reference mesh (N tracker + N science rows). |
@@ -203,13 +205,37 @@ the strings used in TOML under `[[pipeline.stages]]`.
 | `performance.standard` | `stages/performance/standard.py` | `results`, `scene` | `results` | SNR, integration time, and contrast curve. |
 | `performance.pdi` | `stages/performance/pdi.py` | `results` | `results` | Polarimetric differential imaging SNR. |
 | `performance.hdc` | `stages/performance/hdc.py` | `results`, `scene` | `results` | Detection-mode high dispersion coronagraphy: inverts the matched filter at each `sensitivity.detection_curve` separation anchor for a CCF contrast curve, alongside the broadband curve and their ratio. Needs an upstream `performance.standard`. |
-| `characterization.spectro` | `stages/characterization/spectro.py` | `results`, `geometry`, `scene`, `throughput`, `field` | `results` | Known-position spectro-port retuning and SNR (AWG or MKID-native accounting). Publishes the retuned chip's disk leak against stellar diameter and a candidate-validity verdict (below). |
+| `characterization.spectro` | `stages/characterization/spectro.py` | `results`, `geometry`, `scene`, `throughput`, `field` (+ `wavefront` with `pointing = "planet"` or `chromatic_piston`) | `results` | Known-position spectro-port retuning and SNR (AWG or MKID-native accounting); `awg_window_um` (AWG only) disperses a sub-span of the detector grid, its rates flat-density estimates. Publishes the retuned chip's disk leak against stellar diameter and a candidate-validity verdict (below). `pointing = "planet"` and `chromatic_piston` add the offset-pointing terms (below). |
 | `characterization.detection_curve` | `stages/characterization/detection_curve.py` | `results`, `geometry`, `scene`, `throughput`, `field` | `results` | Characterization-mode contrast curve anchors, with per-anchor disk leak against stellar diameter and candidate validity. Its `Params` model is independent of `characterization.spectro`'s: the two overlap heavily in field names but are separate models with their own defaults, and it reuses that stage's helper functions rather than its schema. |
-| `characterization.hdc_ccf` | `stages/characterization/hdc_ccf.py` | `results`, `scene` | `results` | High dispersion coronagraphy matched-filter cross-correlation on the spectro port (Wang et al. 2017); needs an upstream AWG-mode `characterization.spectro`. Rejects MKID-native spectro payloads (phase 1). |
+| `characterization.hdc_ccf` | `stages/characterization/hdc_ccf.py` | `results`, `scene` | `results` | High dispersion coronagraphy matched-filter cross-correlation on the spectro port (Wang et al. 2017); needs an upstream AWG-mode `characterization.spectro`. Rejects MKID-native spectro payloads (phase 1). Native-content templates (`line_content: native`, the `*_o2` files) are multiplied at their own resolution before the instrument profile, normalized at fixed intrinsic brightness (a featureless source reproduces the upstream rate; telluric absorption of shifted lines removes real photons), and the telluric template is Beer-Lambert rescaled to the scene airmass; a spectrograph window (`awg_window_um`) gets its true share. `star_telluric_rv_kms` moves the star against the tellurics, and the scene planet velocity is relative to the star. `ccf_snr` is the whole-planet statistic; `species_detection_snr` (with `planet_template_without_species`) is the significance of one species' lines alone. `ccf_*_rate_hz_total` are what the channels carry; `upstream_window_*` the width-allocated upstream budget. |
 | `diagnostics.fringe_observability` | `stages/diagnostics/fringe_observability.py` | `field`, `photon_rates`, `results`, `geometry` | `results` | Fringe-tracker piston/amplitude observability audit (SVD/CRLB, acquisition, cophasing handoff). |
 
 Contract notes (subtleties that are easy to get wrong):
 
+- Stellar photons in a band: every stage that prices the star in a
+  photometric band takes `state.scene.star_band_magnitudes[band]` when
+  present, else its legacy rule (scene J straight into the band's zero
+  point, or the detector's `derive_band_mag_from_scene_jmag` colors).
+  Detector and characterization `band` defaults to `"J"` and is not
+  inferred from the grid; a mismatch logs a warning. The background stages
+  and the simultaneous-band helper (`stages/_science_bands.py`) infer the
+  band nearest the grid center from `BANDPASS_UM` (0.7625 um is I).
+  `simultaneous_science_band_specs` adds custom passbands to the letter
+  list on `sensitivity.detection_curve`, `fringe_tracking.closed_loop`, and
+  `diagnostics.fringe_observability`. One rule in `_science_bands.py`
+  (`_pool_bands`) names the run's own band for all three; bands may not
+  overlap; closed loop and observability clip each band on its own
+  detectors, and observability stacks one Fisher block per band.
+- Single-aperture piston (`ao_piston_residual_source = "fringe_observability"`):
+  `fringe_observability_predictive_model = "causal_wiener"` builds the
+  AO-residual piston spectrum from `ao.pyramid_wfs`'s
+  `piston_temporal_model` and takes the Yovits-Jackson MMSE in the noise
+  density `2 x CRLB x frame`; its bandwidth replaces the tracker's `f_3db`
+  for the piston leg (characterization reads it from sensitivity's
+  bandwidth diagnostics). `temporal_kalman` (the AR(1) surrogate stepped at
+  the observability frame, about 40x optimistic in variance for NAYRA) is
+  kept for the retired fiber config. Derivation in
+  `tests/physics/notes/fringe_disturbances.md`.
 - `sensitivity.detection_curve` and `performance.standard` read `opd_budget`
   opportunistically as a `cache_key_extras` entry, not a validated consume.
 - `sensitivity.detection_curve`'s disk floor is the signed excess
@@ -281,6 +307,23 @@ Contract notes (subtleties that are easy to get wrong):
   theta (no wrap), the same branch rule as phi: the torch optimizer publishes
   the stack built from the theta it trained, and the numpy paths all wrap
   theta to `[0, 2 pi)` before building.
+- `injection.grating_coupler`'s `static_field_factor` is the full applied
+  factor (peak efficiency and passband included), like `polarization.pm_fiber`'s
+  J00. Its jitter is not applied by the stage: sensitivity's realized-null MC
+  draws one unit normal per (term, physical mode) on its own stream
+  (`grating_jitter_seed`), shared by both polarization arms and duplicated
+  inputs, and multiplies the field by `exp(z . B + z . H . z / 2)`, exact
+  because `ln f` is quadratic in tilt and decenter. The fringe tracker
+  removes none of it. The variance rides in the amplitude leg of the
+  bandwidth blend (excluded from the piston and fiber legs). Sensitivity
+  publishes `grating_jitter_log_basis_per_arm` and
+  `grating_jitter_log_hessian_per_arm` (per coupler, on the chip inputs,
+  through `_static_field.field_jitter_basis`), `grating_jitter_seed`,
+  `grating_jitter_null_first_order`, and
+  `realized_null_depth_without_grating_jitter`; both characterization stages
+  replay the basis with `include_amplitude`. `sky_tilt_jitter_rms_lambda_over_d`
+  unset takes `ao.pyramid_wfs`'s sub-aperture tilt (a `cache_key_extras`
+  read of `wavefront`), zero without AO.
 - Chip optimizer null keys (`chip_optimization.torch`). The physical nulls
   are measured on the deployed chip (DAC-quantized, unwrapped, exactly
   `optimal_chip_params`) on every detector bin and reduced the way
@@ -312,7 +355,34 @@ Contract notes (subtleties that are easy to get wrong):
   `optimization_disk_coherence_grid` records the result. `kernel_order` and
   `disk_eigenmode_count` are unused. One star replaces a sum of unit rows, so
   the other objective weights must be rescaled when switching bases.
-- Characterization `disk_weighting = "physical"` (the default for
+- Characterization `pointing = "planet"` (`characterization.spectro` only;
+  `characterization.detection_curve` and detection stay star-centered).
+  Every field and published leak fraction is referred to the star-centered
+  coupled star (`detected_stellar_rate_hz`, `leak_fraction_reference`), so
+  nothing divides by the star's offset overlap and a planet on a zero of it
+  runs. `ModeAcceptance.relative_amplitude` is `c(q - p) / c(0)`; the drawn
+  static speckle rides on the acceptance as `star_static_field`
+  (`StaticStarField`), which `star_amplitude` adds to every stellar disk
+  point (never to the planet), so the disk builders and the optimizer rows
+  carry it. Point-star paths fold `_PointingTerms.star_factors` into the
+  stacks; disk paths use plain stacks. `null_floor` and every constraint
+  margin are relative to the band-mean coupled star
+  (`null_floor_reference_ratio`, the optimizer's `stellar_reference_power`
+  scale), which keeps a config's `null_floor` meaning. The MC normalizes by
+  the star-centered star (`realized_null_depth_mc` `reference_power`), the
+  AO halo is an additive MC field with its own leg at
+  `1 / (2 tau_I)` (`halo_intensity_correlation_time_s`), and the analytic
+  halo, speckle, and chromatic lines group duplicated inputs
+  (`_incoherent_port_leak`). Calibration noise (`calibration_n_spectral_coefficients`)
+  and speckle drift are static leak; the drift also adds a slow variance
+  (`static_speckle_drift_var`). The chromatic piston is one tracked
+  design-bin remainder (MC piston covariance, or the scalar RMS) plus an
+  untracked slope line, with an imperfect dry feed-forward
+  (`chromatic_piston_feed_forward_error`). Extra MC inputs ride a
+  stage-local copy of the sensitivity payload (`_with_pointing_terms`). The
+  pooled tracker payload is found as sensitivity finds it
+  (`_find_fringe_observability_payload`, instance ID or type prefix).
+- Characterization `disk_weighting = "physical" (the default for
   `disk_kernel_order <= 1`) builds its optimizer rows from the same
   `disk_coherence_rows` factor that `spectro_disk_leak` integrates, so the
   constraint equals the reported disk leak on the
@@ -342,24 +412,28 @@ pinning rationale live in `tests/physics/notes/*.md`.
 
 | File | Responsibility |
 |---|---|
+| `grating_coupler.py` | Surface grating coupler fed by a lenslet: passband `exp(-u^2)` with `u = (lambda_c/lambda)[(lambda - lambda_c)/L + tau]`, decenter amplitude and chromatic phase `u xi`, 1 dB bandwidth conversions, sky tilt to decenter and pupil shear to tilt at the Ruilier optimum, log-field derivatives for jitter, diffuse acceptance of the walked-off mode. Derivation in `notes/grating_coupler.md`. |
+| `offset_pointing.py` | A mode's acceptance pointed away from the star: `ModeAcceptance` (pointing, iris, fixed-size mode, grating walk-off; `relative_amplitude` = `c(q - p) / c(0)`, the generalization of `angular_coupling_amplitude`; `star_amplitude` adds a `StaticStarField`), tilt moments, `phase_screen_coupling_variance`, the first-order field a residual phase screen couples into an off-axis mode, and `halo_intensity_correlation_time_s`, the frozen-flow integral time of that field's intensity. The overlap itself, with iris and walk-off, is `ruilier_cassaing.pupil_mode_overlap`. Derivation in `notes/offset_pointing.md`. |
+| `chromatic_piston.py` | Ciddor (1996) refractivity of moist air, dry and water vapor chromatic fractions between bands, `chromatic_piston_fractions` (design-bin remainder with an imperfect dry feed-forward, and the untracked slope), and the frozen-flow PSD of the raw von Karman differential piston (pair and pupil-mean-referenced). |
+| `aperture_filters.py` | Noll single-axis Zernike tilt filter `8 J2(x)^2/x^2` and its share of a power-law phase PSD; tilt in `lambda/d` and edge-to-edge OPD. Pinned to `0.448 (d/r0)^(5/3)`. Piston filter and the frozen-flow temporal PSD of a sub-aperture's piston (`frozen_flow_piston_psd`). |
 | `kolmogorov.py` | Kolmogorov turbulence constants, r0 scaling, phase variance, effective wind speed. |
 | `ruilier_cassaing.py` | Single-mode fiber coupling; exact off-axis overlap (`angular_coupling_amplitude`, signed, and `angular_coupling_factor`, by Gauss-Legendre quadrature); `DIFFUSE_SINGLE_MODE_ACCEPTANCE` (1 - exp(-2 rho^2) = 0.919) for diffuse backgrounds. |
 | `clements.py` | Clements unitary decomposition and reconstruction; balanced-MZI chromatic cell (`physical_mzi_cell`, `reconstruct_clements_physical_mzi`, `PhysicalMZIChromaticity`), derivation in `notes/physical_mzi.md`. |
 | `jones.py` | Jones matrices, waveplates, Stokes conversions, PM fiber birefringence/leakage, PBS arms, `DualPolField`. |
-| `photometry.py` | Vega zero points and photon-rate conversions. |
+| `photometry.py` | Vega zero points (V, R, I, Y, J, H, K) and photon-rate conversions; per-band star magnitudes (`resolve_star_band_magnitudes`, catalog over colors over legacy) and a broad-band SED photon rate (`sed_photon_rate_per_m2_per_bin`). |
 | `pupil_geometry.py` | Keck/KILO/E-ELT sub-aperture packing, pupil constraints, seed strategies. |
 | `fresnel.py` | Angular-spectrum scalar propagation. |
 | `uv_coverage.py` | Baseline enumeration, ENU-to-UV projection, off-zenith sky-plane projection. |
 | `stellar_disk.py` | Uniform-disk null floor as the disk excess over the on-axis throughput, on a Gauss-Legendre radial quadrature. |
 | `planet_throughput.py` | Off-axis input fields, chip throughput vs separation, dark-port transmission maps. |
-| `realized_null.py` | Monte Carlo AO-realized null-depth statistics, including IID + common-mode piston covariance; photon-weighted band leakage mean and within-azimuth RMS (`band_leakage_statistics`). |
+| `realized_null.py` | Monte Carlo AO-realized null-depth statistics, including IID + common-mode piston covariance and an optional log-field jitter basis (grating coupler) on its own seeded stream; photon-weighted band leakage mean and within-azimuth RMS (`band_leakage_statistics`); first-order jitter leak (`field_jitter_first_order_leak`). |
 | `quadrature_fringe_tracker.py` | Quadrature-reference mesh primitives and analytic observability/CRLB estimates. |
 | `scintillation.py` | Scintillation and amplitude-servo residual model. |
-| `fringe_tracking.py` | Piston-servo bandwidth, disturbance terms (aperture-filtered von Karman differential piston, Conan et al. 1995), Ornstein-Uhlenbeck fiber drift structure function and tracking residual, photon-Kalman residual budget, AR(1) temporal-Kalman covariance surrogate. |
+| `fringe_tracking.py` | Piston-servo bandwidth, disturbance terms (aperture-filtered von Karman differential piston, Conan et al. 1995), Ornstein-Uhlenbeck fiber drift structure function and tracking residual, photon-Kalman residual budget, AR(1) temporal-Kalman covariance surrogate, and the causal (Yovits-Jackson) MMSE of a stationary process in white noise with its per-mode covariance (`causal_wiener_piston_covariance`). |
 | `systematic_bandwidth.py` | Effective bandwidth for null-instability noise; slow leakage drift as an OU process (`ou_mean_variance_factor`, `leakage_drift_variance`, `integration_time_for_snr_with_drift`). |
 | `spectroscopy.py` | Spectro-port SNR, max resolving power, AWG spectrograph model. |
 | `mkid.py` | MKID resolving power and energy-response matrix primitives. |
-| `spectra.py` | Template spectrum loading, constant-R grids, Doppler shift, resolving-power convolution, flux-conserving resampling. |
+| `spectra.py` | Template spectrum loading, constant-R grids, Doppler shift, resolving-power convolution, flux-conserving resampling; `observe_through_transmission` (multiply at native resolution, then the instrument profile). |
 | `hdc.py` | High dispersion coronagraphy matched-filter CCF budget: channelization, template weights, self-subtraction (global and per island), the RV scan (`ccf_rv_scan`) with its grid-wide localization verdict under a modeled residual leak, and the inverse solve `ccf_contrast_at_target_snr` (faintest contrast reaching a target SNR). |
 | `pdi.py` | Polarimetric differential imaging SNR primitives. |
 | `characterization.py` | Known-position chip optimization for spectro mode (`optimize_characterization`, whose results carry `candidate_valid`, everything but the null margin). Piston-averaged port power (`piston_averaged_port_power`, `mode_piston_opd_covariance_m2`). Stellar disk: `spectro_disk_leak` integrates the cached disk coherence matrix, `disk_coherence_rows` factors it into at most `n_modes` optimizer rows per wavelength, and the quadrature checks are `disk_quadrature_excess` (one refinement per axis), `disk_quadrature_for_tolerance` (refine until it passes), and `disk_pa_aliasing_bound` (fringe-only angle bound, blind to sector coupling harmonics). |
@@ -487,6 +561,25 @@ Tests: `tests/outputs/test_outputs.py`, `test_end_to_end.py`, `test_paper.py`,
   Lambert disk with no clouds, not a representative Earth; `venus_albedo` is
   reflected-only, its 1.7 um thermal emission measured and divided out;
   Armazones is SkyCalc's native 3060 m site model and Maunakea is a proxy.
+  Five more files cover the O2 A band, 0.74-0.79 um, at native line content
+  (`line_content: native`) on an R = 6e5 grid, 1.2 MB each:
+  `telluric_armazones_o2` (SkyCalc at its maximum wres = 1e6, no LSF,
+  airmass 1.41 for an 8 h Proxima track), `earth_albedo_o2` (PSG at
+  R = 5e5 from `psg_config/earth_quadrature_o2.cfg`, the Earth config with
+  only the resolution changed), and PHOENIX `stellar_f5v_o2`,
+  `stellar_m2v_o2`, `stellar_m55v_o2` (3000 K, log g 5.0, for Proxima).
+  A sixth, `earth_albedo_o2_no_o2` (1.18 MB), comes from
+  `psg_config/earth_quadrature_o2_no_o2.cfg`, the O2 config with only the O2
+  abundance scaler set to 0 (the generator enforces both single-line
+  differences). It is the reference for `species_detection_snr`; removing O2
+  also removes its Rayleigh scattering and collision-induced absorption,
+  about a 1% smooth continuum change.
+  Packaged names `armazones_o2`, `earth_o2`, `earth_o2_no_o2`, `f5v_o2`,
+  `m2v_o2`, `m55v_o2`; `generate_hdc_spectra.py o2` writes them and leaves
+  the nine alone. `characterization.hdc_ccf` can now read the sky radiance
+  files (`sky_template`) to spread the sky by spectral shape.
+  `scripts/nayra_o2_hdc_study.py` maps the O2 significance over velocity,
+  resolving power, and barycentric epoch on them.
 
 Tests: `tests/catalogs/test_exoplanets.py` with
 `tests/catalogs/fixtures/sample_catalog.csv`.
@@ -513,8 +606,30 @@ Reference/instrument configs in the root of `examples/`:
 - `examples/kilo_keck_6_honest.toml` — kilo_keck_6 with three conservative
   conventions: chromatic coupling rolloff, segment-gap fill fraction, and
   WFS delivered-flux fraction.
-- `examples/nayra_eelt.toml` — single-pupil E-ELT NAYRA at Cerro Armazones;
-  N=18 sub-aperture J-primary dual-pol baseline.
+- `examples/nayra_eelt.toml` — single-pupil E-ELT NAYRA at Cerro Armazones,
+  N=18 sub-apertures, dual pol, J sub-band (1.20-1.32 um), F star J sweep
+  zipped with the AO loop rate. Free-space front end with no fiber:
+  dichroic tree, HWP, PBS, grating couplers (projected efficiencies),
+  200-across pyramid WFS on 0.55-0.74 and 0.79-1.15 um, tracker and
+  amplitude servo pooling O2/J/H through `simultaneous_science_band_specs`.
+- `examples/nayra_eelt_o2.toml`, `nayra_eelt_h.toml` — the O2 A band
+  (0.745-0.780 um, I zero point) and H sub-band (1.55-1.71 um) runs,
+  extending the J config with band-specific overrides only. The O2 spectro
+  port feeds an R = 30000 spectrograph over 0.7590-0.7716 um
+  (`awg_window_um`, 988 pixels per arm, on-chip AWG throughput 0.7 assumed)
+  with `characterization.hdc_ccf`
+  on the native `*_o2` templates.
+- `examples/nayra_eelt_proxima.toml`, `nayra_eelt_o2_proxima.toml`,
+  `nayra_eelt_h_proxima.toml` — one cell each: Proxima Centauri b
+  (M5.5Ve, 1.3020 pc, catalog magnitudes; planet 37.3 mas at 8.9e-8),
+  observed at the 8 h track's mean altitude (airmass 1.39), star at its
+  systemic -22.204 km/s against the tellurics. The J and H ones run
+  `characterization.hdc_ccf` on an R = 30000 AWG spectro port. The O2 one
+  inherits the O2 config's R = 30000 port over 0.7590-0.7716 um,
+  cross-correlates on the native `*_o2` templates with
+  `species_detection_snr` against `earth_o2_no_o2`, and characterizes with
+  the modes pointed at the planet (`pointing = "planet"`) and the chromatic
+  piston on.
 - `examples/hwo_space.toml` — HWO-class space nuller, no atmosphere/AO
   stages.
 
@@ -522,8 +637,27 @@ Regression and smoke-test configs under `examples/test/`:
 
 - `vertical_slice.toml` — fast architecture smoke test with a J-mag sweep.
 - `kilo_maunakea.toml` — compact four-telescope Maunakea demonstrator.
-- `nayra_eelt_baseline.toml` — fixed-point NAYRA regression reference (no
-  sweeps).
+- `nayra_eelt_baseline.toml` — NAYRA regression reference: a five-cell J
+  sweep (3 to 12), with its kernel order and N = 18 sub-aperture settings
+  pinned by single-value sweep axes.
+- `nayra_eelt_fiber.toml` — the retired PM fiber NAYRA front end (J grid
+  1.25/0.16 um, J/H/K tracker letters); the `nayra_eelt_det_*`,
+  `nayra_eelt_kernel3_ab`, and `nayra_eelt_tracker_floor_probe` tuning
+  configs extend it.
+- `nayra_eelt{,_o2,_h}_grating_today.toml` — the band configs at J = 5
+  with today's measured grating couplers.
+- `nayra_eelt{,_o2}_ao_cases.toml` — J = 5, zip over 128 across at 3 kHz,
+  200 at 4 kHz, and 280 at 4 kHz.
+- `nayra_eelt_o2_proxima_star_centered.toml` — the Proxima O2 config with
+  star-centered characterization, for comparison with the planet-centered
+  baseline.
+- `nayra_eelt_o2_proxima_r120k.toml` — the Proxima O2 config at the
+  previous R = 120000 spectrograph (throughput 0.5, 3952 pixels per arm,
+  filter 120 elements = 0.77 nm), kept as a comparison to the R = 30000
+  baseline.
+- `nayra_eelt_o2_proxima_iris.toml` — star-centered with a 3.228 m iris
+  (`2.405 lambda / (pi theta)` for Proxima b). `nayra_eelt_iris_owa.toml` —
+  the J config at J = 5 with the iris at 100, 70, and 50%.
 - `detection_space_example.toml` — minimal detection-space output exercise.
 - `mkid_native_spectro.toml` — MKID-native spectroscopy smoke config. This
   and the three HDC configs below are one 10 m telescope with four pupil

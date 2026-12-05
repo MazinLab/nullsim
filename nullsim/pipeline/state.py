@@ -252,6 +252,22 @@ class Scene(SubBudget):
     altitude_deg: float | None = None
     azimuth_deg: float | None = None
 
+    @property
+    def star_band_magnitudes(self) -> Mapping[str, float] | None:
+        """Resolved Vega magnitude per band at ``star_jmag``, or None.
+
+        Carried as the ``STAR_BAND_MAGNITUDES_COMPONENT`` component, which a
+        scene stage adds only when catalog magnitudes or scene-level colors
+        are configured (see ``physics.photometry.resolve_star_band_magnitudes``).
+        None keeps every consumer on its legacy J-magnitude path, and keeps
+        the digest of scenes without it unchanged.
+        """
+
+        return self.components.get(STAR_BAND_MAGNITUDES_COMPONENT)
+
+
+STAR_BAND_MAGNITUDES_COMPONENT = "star_band_magnitudes"
+
 
 @dataclass(frozen=True)
 class Geometry(SubBudget):

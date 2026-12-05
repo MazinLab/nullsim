@@ -26,6 +26,7 @@ from nullsim.outputs.plots._chip_field_inputs import (
 from nullsim.physics.imaging import MAS_PER_RAD, MAUNAKEA_LAT_RAD
 from nullsim.physics.planet_throughput import dark_port_transmission_map
 from nullsim.stages._utils import (
+    mode_acceptance_from_state,
     sector_bisector_angles_from_state,
     subaperture_shape_from_state,
 )
@@ -131,6 +132,7 @@ def _maps_for_record(
     from nullsim.stages._utils import sector_coupling_design_wavelength_m
 
     sector_design_wl_m = sector_coupling_design_wavelength_m(record.result.state)
+    acceptance = mode_acceptance_from_state(record.result.state)
     design_map = dark_port_transmission_map(
         u_stack=inputs.u_stack,
         wavelengths_m=inputs.wavelengths_m,
@@ -145,6 +147,7 @@ def _maps_for_record(
         subaperture_shape=subaperture_shape,
         sector_bisector_angles_rad=sector_bisectors,
         sector_design_wavelength_m=sector_design_wl_m,
+        acceptance=acceptance,
     )
     other_indices = tuple(
         idx for idx in range(inputs.wavelengths_m.size) if idx != design_index
@@ -164,6 +167,7 @@ def _maps_for_record(
             subaperture_shape=subaperture_shape,
             sector_bisector_angles_rad=sector_bisectors,
             sector_design_wavelength_m=sector_design_wl_m,
+            acceptance=acceptance,
         )
         band_averaged_map = (
             design_map + float(len(other_indices)) * other_map

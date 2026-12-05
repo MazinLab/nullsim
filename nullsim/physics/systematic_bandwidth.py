@@ -32,6 +32,7 @@ carries it. Derivation: ``tests/physics/notes/leakage_drift.md``.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import math
 
@@ -85,8 +86,13 @@ def split_systematic_bandwidth_hz(
     f_cross_hz: float | None = None,
     piston_static_variance_fraction: float = 0.0,
     piston_fast_bandwidth_hz: float | None = None,
+    extra_legs: Sequence[tuple[float, float]] = (),
 ) -> SystematicBandwidthSplit:
-    """Partition active leakage-variance legs into static (0 Hz) and fast (f > 0) parts."""
+    """Partition active leakage-variance legs into static (0 Hz) and fast (f > 0) parts.
+
+    ``extra_legs`` are further ``(leakage variance, bandwidth Hz)`` pairs, such
+    as the AO halo an off-axis mode collects.
+    """
 
     v_phi = float(piston_leakage_variance)
     v_I = float(amplitude_leakage_variance)
@@ -123,6 +129,7 @@ def split_systematic_bandwidth_hz(
             (v_I, float(f_amp_hz)),
             (v_f, 0.0 if f_fiber_hz is None else float(f_fiber_hz)),
             (v_c, 0.0 if f_cross_hz is None else float(f_cross_hz)),
+            *((float(v), float(f)) for v, f in extra_legs),
         )
     )
     active_legs = [(v, f) for v, f in raw_legs if v > 0.0]

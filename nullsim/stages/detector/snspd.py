@@ -45,6 +45,7 @@ from nullsim.pipeline import (
     Throughput,
     register_stage,
 )
+from nullsim.stages._science_bands import warn_if_band_mismatch
 from nullsim.stages._utils import unique_component_name
 
 
@@ -111,6 +112,7 @@ class SNSPDDetector(BaseStage):
             params,
             self.type_name,
         )
+        warn_if_band_mismatch(params.band, wavelength_grid_um, self.type_name)
         stellar_rate_per_m2_per_bin = _stellar_rate_per_m2_per_bin(
             stellar_magnitude,
             wavelength_grid_um,
@@ -197,7 +199,7 @@ class SNSPDDetector(BaseStage):
                 "integration_time_s": float(params.integration_time_s),
                 "photometric_band": str(params.band).upper(),
                 "star_magnitude": float(stellar_magnitude),
-                "star_magnitude_source": _stellar_magnitude_source(params),
+                "star_magnitude_source": _stellar_magnitude_source(state, params),
                 "derive_band_mag_from_scene_jmag": bool(
                     params.derive_band_mag_from_scene_jmag
                 ),
@@ -360,7 +362,12 @@ def _stellar_rate_per_m2_per_bin(
     )
 
 
-def _stellar_magnitude_source(params: SNSPDDetector.Params) -> str:
+def _stellar_magnitude_source(
+    state: SimulationState, params: SNSPDDetector.Params
+) -> str:
+    band_magnitudes = state.scene.star_band_magnitudes
+    if band_magnitudes is not None and str(params.band).upper() in band_magnitudes:
+        return "scene.star_band_magnitudes (catalog or scene-level colors)."
     if params.derive_band_mag_from_scene_jmag:
         return (
             "scene.star.jmag converted to detector band with "
@@ -382,6 +389,7 @@ def _stellar_magnitude_for_band(
         state.scene.star_spectral_type,
         derive_from_jmag=bool(params.derive_band_mag_from_scene_jmag),
         default_spectral_type=params.default_spectral_type,
+        band_magnitudes=state.scene.star_band_magnitudes,
     )
 
 

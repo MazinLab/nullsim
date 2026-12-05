@@ -88,7 +88,11 @@ from nullsim.pipeline import (
     SimulationState,
     register_stage,
 )
-from nullsim.stages._science_bands import simultaneous_band_rate_scale
+from nullsim.stages._science_bands import (
+    ScienceBandSpec,
+    pooled_band_photon_ratios,
+    simultaneous_band_rate_scale,
+)
 from nullsim.stages._utils import detector_n_pol_arms, unique_component_name
 
 _MICRON_TO_M = 1.0e-6
@@ -228,6 +232,9 @@ class ClosedLoopFringeTracker(BaseStage):
         # summed science-band rate for servo photon noise and auto bandwidth.
         simultaneous_science_bands: tuple[str, ...] = ()
         simultaneous_science_band_transmissions: tuple[float, ...] = ()
+        # Bands outside the letter table (center, width, zero-point band,
+        # relative transmission); pooled with the letters above.
+        simultaneous_science_band_specs: tuple[ScienceBandSpec, ...] = ()
         # Thermomechanical OPD drift per fiber, a stationary Ornstein-Uhlenbeck
         # process independent between fibers (0 disables). The intra-telescope
         # part is tracked per mode; each telescope's fiber mean feeds the
@@ -323,8 +330,12 @@ class ClosedLoopFringeTracker(BaseStage):
 
     def required_consumes(self) -> frozenset[str]:
         required = set(self.consumes)
-        if self.params_model.fiber_crlb_model == "chip_fisher":
+        params = self.params_model
+        if params.fiber_crlb_model == "chip_fisher":
             required.update({"field", "results"})
+        if params.simultaneous_science_bands or params.simultaneous_science_band_specs:
+            # Pooled bands price each band's photons from the scene star.
+            required.add("scene")
         return frozenset(required)
 
     def apply(self, state: SimulationState) -> SimulationState:
@@ -875,10 +886,12 @@ def _tracker_photon_budget(
         n_bright_ports = n_bright_channels
     # Physical photons set the detector cap; information-equivalent photons
     # at the reference wavelength set the phase noise (see
-    # simultaneous_band_rate_scale). The cap clips every band alike per port.
+    # simultaneous_band_rate_scale). Each pooled band has its own chips and
+    # SNSPDs, so each band's photons clip against its own detector set.
     photon_scale, _bands, _current_band = _simultaneous_science_band_scale(
         state, params, stage_name,
     )
+    band_weights = _pooled_band_weights(state, params, stage_name)
     information_scale, _bands, _current_band = _simultaneous_science_band_scale(
         state, params, stage_name, information_weighted=True,
     )
@@ -898,31 +911,41 @@ def _tracker_photon_budget(
                 for arr in np.array_split(np.arange(n_wl_rates, dtype=np.intp), n_ch_cap)
                 if arr.size > 0
             )
-            phys_2d = bright_rates_2d * photon_scale
-            bright_usable_2d = bright_rates_2d * information_scale
+            bright_usable_2d = np.zeros_like(bright_rates_2d)
             rate_clipped = False
-            for grp in wl_groups_cap:
-                grp_phys = phys_2d[:, grp].sum(axis=1)
-                if bool(np.any(grp_phys > per_channel_cap_hz)):
-                    rate_clipped = True
-                grp_clip = np.where(
-                    grp_phys > per_channel_cap_hz,
-                    per_channel_cap_hz / np.maximum(grp_phys, 1.0e-30),
-                    1.0,
-                )
-                bright_usable_2d[:, grp] *= grp_clip[:, np.newaxis]
-            rate_cap_hz = per_channel_cap_hz * n_pol_arms * len(wl_groups_cap)
+            for ratio, weight in band_weights:
+                phys_2d = bright_rates_2d * ratio
+                for grp in wl_groups_cap:
+                    grp_phys = phys_2d[:, grp].sum(axis=1)
+                    if bool(np.any(grp_phys > per_channel_cap_hz)):
+                        rate_clipped = True
+                    grp_clip = np.where(
+                        grp_phys > per_channel_cap_hz,
+                        per_channel_cap_hz / np.maximum(grp_phys, 1.0e-30),
+                        1.0,
+                    )
+                    bright_usable_2d[:, grp] += (
+                        phys_2d[:, grp] * weight * grp_clip[:, np.newaxis]
+                    )
+            rate_cap_hz = (
+                per_channel_cap_hz * n_pol_arms * len(wl_groups_cap) * len(band_weights)
+            )
             usable_rate_per_port_hz = float(bright_usable_2d.sum()) / max(n_bright_ports, 1)
         else:
-            rate_cap_hz = per_channel_cap_hz * n_pol_arms
-            per_channel_phys_hz = bright_rates_2d.sum(axis=1) * photon_scale
-            clip_factors = np.where(
-                per_channel_phys_hz > per_channel_cap_hz,
-                per_channel_cap_hz / np.maximum(per_channel_phys_hz, 1.0e-30),
-                1.0,
-            )
-            rate_clipped = bool(np.any(per_channel_phys_hz > per_channel_cap_hz))
-            bright_usable_2d = bright_rates_2d * (information_scale * clip_factors[:, np.newaxis])
+            rate_cap_hz = per_channel_cap_hz * n_pol_arms * len(band_weights)
+            channel_rates_hz = bright_rates_2d.sum(axis=1)
+            usable_factor = np.zeros_like(channel_rates_hz)
+            rate_clipped = False
+            for ratio, weight in band_weights:
+                per_channel_phys_hz = channel_rates_hz * ratio
+                clip_factors = np.where(
+                    per_channel_phys_hz > per_channel_cap_hz,
+                    per_channel_cap_hz / np.maximum(per_channel_phys_hz, 1.0e-30),
+                    1.0,
+                )
+                rate_clipped |= bool(np.any(per_channel_phys_hz > per_channel_cap_hz))
+                usable_factor += ratio * weight * clip_factors
+            bright_usable_2d = bright_rates_2d * usable_factor[:, np.newaxis]
             usable_rate_per_port_hz = float(bright_usable_2d.sum()) / max(n_bright_ports, 1)
     else:
         per_channel_cap_hz = 0.0
@@ -962,8 +985,11 @@ def _simultaneous_science_band_scale(
     middle bin), giving information-equivalent photons for OPD estimation.
     """
 
+    pooled = bool(
+        params.simultaneous_science_bands or params.simultaneous_science_band_specs
+    )
     if state.scene.star_jmag is None:
-        if params.simultaneous_science_bands:
+        if pooled:
             raise ValueError(
                 f"{stage_name}: simultaneous_science_bands requires "
                 "scene.star_jmag so the extra band photon budget can be "
@@ -975,7 +1001,7 @@ def _simultaneous_science_band_scale(
         state.photon_rates.wavelength_grid_um
         or _require_wavelength_grid_um(state, stage_name)
     )
-    if not params.simultaneous_science_bands:
+    if not pooled:
         return 1.0, (), _infer_current_band(wavelength_grid_um, stage_name)
     reference_wavelength_um = (
         _representative_wavelength_m(_require_wavelength_grid_um(state, stage_name))
@@ -990,6 +1016,43 @@ def _simultaneous_science_band_scale(
         band_transmissions=params.simultaneous_science_band_transmissions,
         stage_name=stage_name,
         reference_wavelength_um=reference_wavelength_um,
+        custom_bands=params.simultaneous_science_band_specs,
+        band_magnitudes=state.scene.star_band_magnitudes,
+    )
+
+
+def _pooled_band_weights(
+    state: SimulationState,
+    params: ClosedLoopFringeTracker.Params,
+    stage_name: str,
+) -> tuple[tuple[float, float], ...]:
+    """``(photon ratio, OPD information weight)`` per pooled band.
+
+    The terms ``simultaneous_band_rate_scale`` sums, kept apart so each
+    band's photons can clip on its own detectors. ``((1, 1),)`` when nothing
+    is pooled: the run's own band alone.
+    """
+
+    if not (params.simultaneous_science_bands or params.simultaneous_science_band_specs):
+        return ((1.0, 1.0),)
+    grid_um = state.photon_rates.wavelength_grid_um or _require_wavelength_grid_um(
+        state, stage_name
+    )
+    reference_um = (
+        _representative_wavelength_m(_require_wavelength_grid_um(state, stage_name))
+        / _MICRON_TO_M
+    )
+    return tuple(
+        (ratio, (reference_um / center_um) ** 2)
+        for _label, center_um, ratio, _is_current in pooled_band_photon_ratios(
+            magnitude=float(state.scene.star_jmag),
+            current_wavelength_grid_um=grid_um,
+            stage_name=stage_name,
+            custom_bands=params.simultaneous_science_band_specs,
+            band_magnitudes=state.scene.star_band_magnitudes,
+            science_bands=params.simultaneous_science_bands,
+            band_transmissions=params.simultaneous_science_band_transmissions,
+        )
     )
 
 

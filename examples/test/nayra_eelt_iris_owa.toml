@@ -1,0 +1,21 @@
+# NAYRA J sub-band at the J = 5 F star with an iris on every photonic
+# sub-aperture at 100%, 70%, and 50% of its diameter: the iris is the
+# outer working angle control. The mode stays matched to the full
+# sub-aperture, so stopping down widens the single-mode field (the off-axis
+# coupling at s lambda/d falls more slowly) at the price of on-axis coupling
+# and of collecting area per mode; the AO piston, tilt, and Strehl filters
+# act over the stopped pupil. Compare the contrast curves across the three.
+
+extends = "../nayra_eelt.toml"
+
+[run]
+name = "nayra_eelt_iris_owa"
+description = "NAYRA E-ELT J sub-band, iris at 100/70/50% of the sub-aperture at J = 5."
+
+[scene.star]
+jmag = 5.0
+
+[[sweep]]
+param = "pipeline.stages.ao.iris_fraction"
+values = [1.0, 0.7, 0.5]
+mode = "zip"

@@ -111,6 +111,13 @@ _PACKAGED_SPECTRA: dict[str, str] = {
     "armazones": "telluric_armazones.csv",
     "maunakea_radiance": "sky_radiance_maunakea.csv",
     "armazones_radiance": "sky_radiance_armazones.csv",
+    # O2 A band, 0.74-0.79 um, native line content (line_content: native).
+    "earth_o2": "earth_albedo_o2.csv",
+    "earth_o2_no_o2": "earth_albedo_o2_no_o2.csv",
+    "armazones_o2": "telluric_armazones_o2.csv",
+    "f5v_o2": "stellar_f5v_o2.csv",
+    "m2v_o2": "stellar_m2v_o2.csv",
+    "m55v_o2": "stellar_m55v_o2.csv",
 }
 
 
@@ -132,6 +139,17 @@ def packaged_spectrum_path(name: str) -> Path:
     - ``"maunakea_radiance"``, ``"armazones_radiance"`` -- sky radiance from
       airglow and atmospheric thermal emission at the same sites, in absolute
       ph/s/m2/um/arcsec2. Packaged and loadable; no stage reads them yet.
+    - ``"earth_o2"``, ``"armazones_o2"``, ``"f5v_o2"``, ``"m2v_o2"``,
+      ``"m55v_o2"`` -- the 0.74-0.79 um O2 A band window at native line
+      content on an R = 6e5 grid (telluric at airmass 1.41, M5.5V at
+      3000 K / log g 5.0 for Proxima). ``characterization.hdc_ccf`` forms
+      their products at that resolution before applying the instrument
+      profile.
+    - ``"earth_o2_no_o2"`` -- the ``"earth_o2"`` PSG request with the O2
+      abundance set to zero and nothing else changed: the reference for
+      ``planet_template_without_species``. Zeroing O2 also removes its
+      Rayleigh scattering and collision-induced absorption, a smooth
+      continuum difference of about 1% that the continuum filter removes.
 
     Every file carries a full provenance header; read it before using the
     values for anything but their spectral shape. Raises ``KeyError`` listing
@@ -361,6 +379,56 @@ def doppler_shift(spectrum: TemplateSpectrum, rv_kms: float) -> TemplateSpectrum
         wavelength_um=spectrum.wavelength_um * factor,
         provenance=provenance,
     )
+
+
+def observe_through_transmission(
+    wavelength_um: NDArray[np.float64],
+    density: NDArray[np.float64],
+    transmission: NDArray[np.float64],
+    r_out: float,
+    r_in: float = math.inf,
+) -> NDArray[np.float64]:
+    """A rate density seen through an absorber by an instrument of resolving power ``r_out``.
+
+    The absorber acts on the light before the spectrograph, so the product is
+    formed at the native resolution of both curves and the instrument profile
+    is applied to it: ``LSF * (f T)``. Blurring each first, ``(LSF * f) (LSF *
+    T)``, is wrong wherever either curve has structure narrower than the
+    profile: a saturated telluric line degraded to the instrument resolution
+    no longer reaches zero, and a planet line sitting in it leaks through.
+    ``r_in`` is the resolving power the native curves already carry.
+    """
+    return convolve_to_resolving_power(
+        wavelength_um,
+        np.asarray(density, dtype=np.float64) * np.asarray(transmission, dtype=np.float64),
+        r_out,
+        r_in,
+    )
+
+
+def rescale_transmission_airmass(
+    transmission: NDArray[np.float64],
+    airmass_from: float,
+    airmass_to: float,
+) -> NDArray[np.float64]:
+    """Beer-Lambert rescale of a line-resolved transmission to another airmass.
+
+    ``T_to = T_from ** (X_to / X_from)``. Exact per wavelength only when the
+    curve resolves its lines: optical depth scales with the path, so
+    ``tau(lambda)`` is proportional to ``X`` at every wavelength, but a curve
+    already blurred by a line-spread function is an average of ``exp(-tau)``
+    and does not obey the power law. Scattering and continuum absorption scale
+    the same way, so the total line-of-sight transmission rescales as one
+    curve. Plane-parallel airmass; the vertical profile of each absorber is
+    assumed not to change between the two pointings.
+    """
+    x_from, x_to = float(airmass_from), float(airmass_to)
+    if not (x_from >= 1.0 and x_to >= 1.0):
+        raise ValueError(
+            f"airmasses must be >= 1, got from {airmass_from!r} to {airmass_to!r}"
+        )
+    values = np.clip(np.asarray(transmission, dtype=np.float64), 0.0, 1.0)
+    return values ** (x_to / x_from)
 
 
 def convolve_to_resolving_power(

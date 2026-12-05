@@ -3,8 +3,8 @@
 SPEC §15.2 calls for pure physics modules guided by KILO/NAYRA behavior while
 pinning their assumptions in tests. This module starts that framework with
 2MASS near-IR Vega zero points from Cohen, Wheaton & Megeath 2003, AJ 126,
-1090; the HWO optical proxy uses a Cousins I zero point from Bessell, Castelli
-& Plez 1998, A&A 333, 231.
+1090; the optical V, R, and I zero points come from Bessell, Castelli & Plez
+1998, A&A 333, 231.
 
 The public API uses SI flux-density units. Cohen+ list the 2MASS J value as
 3.129e-13 W cm^-2 um^-1, which is 3.129e-9 W m^-2 um^-1 after unit conversion.
@@ -23,7 +23,10 @@ require finite positive values and raise ``ValueError`` otherwise.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+
+import numpy as np
+from numpy.typing import NDArray
 
 _VJ_COLOR: dict[str, float] = {
     "O": 0.0,
@@ -141,9 +144,31 @@ def i_band_zero_point_flux_density() -> float:
     return 1.12e-8
 
 
+def v_band_zero_point_flux_density() -> float:
+    """Return the Johnson V-band Vega zero-point flux density.
+
+    Bessell, Castelli & Plez 1998, A&A 333, 231, Table A2: 363.1e-11
+    erg cm^-2 s^-1 A^-1 at lambda_eff = 0.545 um, which is 3.631e-8
+    W m^-2 um^-1.
+    """
+    return 3.631e-8
+
+
+def r_band_zero_point_flux_density() -> float:
+    """Return the Cousins R-band Vega zero-point flux density.
+
+    Bessell, Castelli & Plez 1998, A&A 333, 231, Table A2: 217.7e-11
+    erg cm^-2 s^-1 A^-1 at lambda_eff = 0.641 um, which is 2.177e-8
+    W m^-2 um^-1.
+    """
+    return 2.177e-8
+
+
 # Private dispatch table: normalized band name → zero-point callable.
 # Adding a new band is a one-line change here; no signature change required.
 _ZERO_POINT_FN: dict[str, Callable[[], float]] = {
+    "V": v_band_zero_point_flux_density,
+    "R": r_band_zero_point_flux_density,
     "I": i_band_zero_point_flux_density,
     "Y": y_band_zero_point_flux_density,
     "J": j_band_zero_point_flux_density,
@@ -278,15 +303,22 @@ def stellar_band_magnitude_from_jmag(
     *,
     derive_from_jmag: bool = False,
     default_spectral_type: str = "F",
+    band_magnitudes: Mapping[str, float] | None = None,
 ) -> float:
     """Return the magnitude to use with a band-specific Vega zero point.
 
-    Existing KILO/NAYRA configs pass catalog J magnitudes directly to the
-    detector's selected zero-point band. That legacy behavior remains the
-    default. New optical configs can opt in to a compact color conversion from
-    scene J magnitude and spectral class.
+    Precedence: the scene's resolved per-band magnitudes
+    (``band_magnitudes``, from ``resolve_star_band_magnitudes``) when they
+    hold ``band``; otherwise the compact color conversion from scene J
+    magnitude and spectral class when ``derive_from_jmag``; otherwise the
+    legacy KILO/NAYRA behavior of passing the J magnitude straight to the
+    band's zero point. Legacy remains the default.
     """
 
+    if band_magnitudes is not None:
+        magnitude = band_magnitudes.get(_normalize_band(band))
+        if magnitude is not None:
+            return float(magnitude)
     if derive_from_jmag:
         return jmag_to_band_mag(
             jmag,
@@ -295,6 +327,129 @@ def stellar_band_magnitude_from_jmag(
             default_spectral_type=default_spectral_type,
         )
     return float(jmag)
+
+
+def resolve_star_band_magnitudes(
+    jmag: float,
+    catalog_magnitudes: Mapping[str, float] | None = None,
+    spectral_type: str | None = None,
+    *,
+    derive_colors: bool = False,
+    default_spectral_type: str = "F",
+) -> dict[str, float] | None:
+    """Resolve the star's per-band Vega magnitudes at the scene J magnitude.
+
+    ``catalog_magnitudes`` are the star's catalog magnitudes keyed by band
+    (V, R, I, Y, J, H, K; ``Rc``, ``Ic``, and ``Ks`` alias R, I, and K) and
+    must include J. They enter as colors relative to that J, so
+    ``m_b = jmag + (m_b,cat - J_cat)``: they reproduce the catalog values
+    when ``jmag`` equals the catalog J and follow a sweep over ``jmag``
+    otherwise. ``derive_colors`` fills every band the catalog lacks from the
+    spectral-class color table (``jmag_to_band_mag``). Returns None when
+    neither is requested, which keeps every consumer on its legacy path.
+    """
+
+    if catalog_magnitudes is None and not derive_colors:
+        return None
+    jmag_value = float(jmag)
+    resolved: dict[str, float] = {"J": jmag_value}
+    if derive_colors:
+        for band in _COLOR_BANDS:
+            resolved[band] = jmag_to_band_mag(
+                jmag_value,
+                band,
+                spectral_type,
+                default_spectral_type=default_spectral_type,
+            )
+    if catalog_magnitudes is not None:
+        catalog = normalize_band_magnitudes(catalog_magnitudes)
+        if "J" not in catalog:
+            raise ValueError(
+                "catalog band magnitudes must include J: they enter as colors "
+                "relative to the catalog J magnitude."
+            )
+        j_catalog = catalog["J"]
+        for band, magnitude in catalog.items():
+            resolved[band] = jmag_value + magnitude - j_catalog
+    return resolved
+
+
+def normalize_band_magnitudes(magnitudes: Mapping[str, float]) -> dict[str, float]:
+    """Return ``magnitudes`` keyed by canonical band letter, validated.
+
+    Raises:
+        ValueError: on an unknown band, a duplicate after aliasing, or a
+            non-finite magnitude.
+    """
+
+    out: dict[str, float] = {}
+    for name, value in magnitudes.items():
+        key = _normalize_band(name)
+        band = _BAND_ALIASES.get(key, key)
+        if band not in _ZERO_POINT_FN:
+            supported = ", ".join(sorted(_ZERO_POINT_FN))
+            raise ValueError(
+                f"Unsupported catalog band {name!r}. Supported bands: {supported} "
+                "(aliases Rc, Ic, Ks)."
+            )
+        if band in out:
+            raise ValueError(f"Catalog band {name!r} duplicates band {band}.")
+        out[band] = _require_finite_float(value, f"magnitude for band {name!r}")
+    return out
+
+
+def sed_photon_rate_per_m2_per_bin(
+    band_magnitudes: Mapping[str, float],
+    wavelength_um: NDArray[np.float64],
+    bandwidth_um: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Photon rate per m2 in each bin from a broad-band stellar SED.
+
+    The SED is built from the star's band magnitudes: each band gives a flux
+    density ``F_b = ZP_b 10^(-0.4 m_b)`` at its effective wavelength
+    (``BAND_EFFECTIVE_WAVELENGTH_UM``), interpolated linearly in
+    ``(lambda, log F)`` between bands and held flat beyond the outermost
+    ones. Use it for photon budgets over spans that cross several
+    photometric bands (a wavefront sensor's 0.55 to 1.15 um light), where a
+    single band's zero point would misplace the star's color.
+
+    Args:
+        band_magnitudes: Vega magnitudes keyed by canonical band letter.
+        wavelength_um: Bin centers in micrometers.
+        bandwidth_um: Bin widths in micrometers, same shape.
+
+    Returns:
+        Photons s^-1 m^-2 per bin.
+    """
+
+    bands = sorted(
+        (band for band in band_magnitudes if band in BAND_EFFECTIVE_WAVELENGTH_UM),
+        key=BAND_EFFECTIVE_WAVELENGTH_UM.__getitem__,
+    )
+    if not bands:
+        raise ValueError("band_magnitudes holds no band with a known zero point.")
+    wl = np.asarray(wavelength_um, dtype=np.float64)
+    dl = np.asarray(bandwidth_um, dtype=np.float64)
+    if wl.shape != dl.shape:
+        raise ValueError("wavelength_um and bandwidth_um must have the same shape.")
+    if not (np.all(np.isfinite(wl)) and np.all(wl > 0.0)):
+        raise ValueError("wavelength_um must be finite and positive.")
+    if not (np.all(np.isfinite(dl)) and np.all(dl > 0.0)):
+        raise ValueError("bandwidth_um must be finite and positive.")
+    node_um = np.array([BAND_EFFECTIVE_WAVELENGTH_UM[b] for b in bands])
+    node_log_flux = np.array(
+        [
+            math.log(
+                magnitude_to_flux_density(band_magnitudes[b], _ZERO_POINT_FN[b]())
+            )
+            for b in bands
+        ]
+    )
+    flux_w_m2_um = np.exp(np.interp(wl, node_um, node_log_flux))
+    photon_energy_j = (
+        _planck_constant_j_s() * _speed_of_light_m_per_s() / (wl * 1.0e-6)
+    )
+    return flux_w_m2_um * dl / photon_energy_j
 
 
 def estimate_r_mag_from_j(
@@ -311,6 +466,23 @@ def estimate_r_mag_from_j(
         spectral_type,
         default_spectral_type=default_spectral_type,
     )
+
+
+# Effective wavelengths matching the zero points above (Bessell+ 1998 for
+# V and R, the module's I/Y/J/H/K references otherwise). The SED
+# interpolation in ``sed_photon_rate_per_m2_per_bin`` places each band here.
+BAND_EFFECTIVE_WAVELENGTH_UM: dict[str, float] = {
+    "V": 0.545,
+    "R": 0.641,
+    "I": 0.806,
+    "Y": 1.0305,
+    "J": 1.235,
+    "H": 1.662,
+    "K": 2.159,
+}
+
+_COLOR_BANDS = ("V", "R", "I", "Y", "H", "K")
+_BAND_ALIASES = {"RC": "R", "IC": "I", "KS": "K"}
 
 
 def _normalize_band(band: str) -> str:
@@ -362,6 +534,7 @@ def _speed_of_light_m_per_s() -> float:
 
 
 __all__ = [
+    "BAND_EFFECTIVE_WAVELENGTH_UM",
     "h_band_zero_point_flux_density",
     "i_band_zero_point_flux_density",
     "j_band_zero_point_flux_density",
@@ -369,6 +542,11 @@ __all__ = [
     "y_band_zero_point_flux_density",
     "jmag_to_band_mag",
     "magnitude_to_flux_density",
+    "normalize_band_magnitudes",
     "photon_rate_per_m2_per_bin",
+    "r_band_zero_point_flux_density",
+    "resolve_star_band_magnitudes",
+    "sed_photon_rate_per_m2_per_bin",
     "stellar_band_magnitude_from_jmag",
+    "v_band_zero_point_flux_density",
 ]

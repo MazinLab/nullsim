@@ -625,3 +625,16 @@ def test_write_run_manifest_aggregates_sweep_cache_counts(tmp_path: Path) -> Non
     manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["cache"] == {"hits": 3, "misses": 1, "stage_count": 4}
     assert [cell["cache_hit_count"] for cell in manifest["sweep"]["cells"]] == [1, 2]
+
+
+def test_json_safe_serializes_structured_sweep_values() -> None:
+    # A sweep axis can carry a list of band-spec tables; the manifest writer
+    # raised on it after the cells had already run (2026-12-04).
+    value = [{"center_um": 1.26, "width_um": 0.12, "zero_point_band": "J"}, (1, 2.5)]
+
+    assert json.loads(json.dumps(cli._json_safe(value))) == [
+        {"center_um": 1.26, "width_um": 0.12, "zero_point_band": "J"},
+        [1, 2.5],
+    ]
+    with pytest.raises(TypeError, match="cannot serialize"):
+        cli._json_safe([object()])

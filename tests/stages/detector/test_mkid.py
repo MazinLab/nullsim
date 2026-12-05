@@ -825,3 +825,37 @@ def test_mkid_no_throughput_modifications(tmp_path: Path) -> None:
     assert extra_components == {"detector.mkid_qe"}
     qe_payload = result.throughput.components["detector.mkid_qe"]
     assert qe_payload["qe"] == 1.0
+
+
+def test_mkid_scene_band_magnitudes_take_precedence_over_color(
+    tmp_path: Path,
+) -> None:
+    """A catalog I magnitude on the scene beats the class-letter color."""
+
+    from nullsim.pipeline.state import STAR_BAND_MAGNITUDES_COMPONENT
+
+    state = _state(
+        n_wavelength=1,
+        wl_center_um=0.7625,
+        wl_half_width_um=0.0,
+        star_jmag=5.357,
+        star_spectral_type="M5.5V",
+    )
+    state = replace(
+        state,
+        scene=state.scene.add_component(
+            STAR_BAND_MAGNITUDES_COMPONENT, {"J": 5.357, "I": 7.41}
+        ),
+    )
+    stage = _stage(
+        _context(tmp_path),
+        qe=1.0,
+        mkid_max_count_rate_hz=1.0e15,
+        band="I",
+        derive_band_mag_from_scene_jmag=True,
+    )
+
+    component = stage.apply(state).results.components["detector.mkid"]
+
+    assert component["star_magnitude"] == pytest.approx(7.41)
+    assert component["star_magnitude_source"].startswith("scene.star_band_magnitudes")

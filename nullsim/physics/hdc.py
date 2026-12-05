@@ -1050,12 +1050,23 @@ def matched_filter_ccf(
     telluric_mask_threshold: float,
     leakage_drift_fraction: float = 0.0,
     leakage_drift_correlation_time_s: float = math.inf,
+    template_rate_hz: NDArray[np.float64] | None = None,
 ) -> CcfBudget:
     """Photon-weighted CCF signal-to-noise for one channelized observation.
 
     See the module docstring for the noise model. ``continuum_filter_width_channels
     <= 0`` bypasses continuum filtering entirely (the template is used raw), which
     is the right setting for a deliberately broadband comparison.
+
+    ``template_rate_hz`` (per channel, Hz, may be signed) replaces the planet
+    spectrum as the signal model while ``channels`` keeps supplying the data
+    variance. With ``D = P_1 - P_0``, the difference between two planet
+    hypotheses at the same intrinsic normalization, the returned SNR is the
+    matched-filter significance for telling them apart: signal
+    ``t sum_i w_i (H D)_i`` with ``w = H D / v``, against the same propagated
+    photon, systematic and drift variances. Everything the two hypotheses share
+    (continuum, the other lines) is treated as known and cancels in ``D``.
+    None (the default) uses ``channels.planet_rate_hz``.
 
     ``eps_systematic`` and ``servo_bw_hz`` carry the same meaning as in
     ``nullsim.stages.performance.standard``: a fractional null-instability
@@ -1076,7 +1087,15 @@ def matched_filter_ccf(
         n_ch, telluric_transmission_per_channel, telluric_mask_threshold
     )
     variance_rate = channels.total_rate_hz()
-    planet = channels.planet_rate_hz
+    if template_rate_hz is None:
+        planet = channels.planet_rate_hz
+    else:
+        planet = np.asarray(template_rate_hz, dtype=np.float64)
+        if planet.shape != (n_ch,) or not np.all(np.isfinite(planet)):
+            raise ValueError(
+                f"template_rate_hz must be finite with shape ({n_ch},), got "
+                f"{planet.shape}"
+            )
     admitted = _analysis_indices(keep, variance_rate)
 
     # Raw-channel exclusion: compact to the admitted channels and build the

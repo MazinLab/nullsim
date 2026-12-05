@@ -1321,14 +1321,26 @@ def generate_stellar(keys: list[str], cache_dir: Path, command: str) -> None:
 
 
 def _skycalc_call(
-    key: str, product: str, pwv: float, cache_dir: Path
+    key: str,
+    product: str,
+    pwv: float,
+    cache_dir: Path,
+    *,
+    window_um: tuple[float, float] = (LAMBDA_MIN_UM, LAMBDA_MAX_UM),
+    grid_overrides: dict[str, object] | None = None,
+    raw_name: str | None = None,
 ) -> tuple[object, np.ndarray, dict[str, np.ndarray], str]:
-    """Run one SkyCalc request and return the model, grid, columns and unit."""
+    """Run one SkyCalc request and return the model, grid, columns and unit.
+
+    ``window_um`` and ``grid_overrides`` (wavelength grid and LSF keys) exist
+    for the O2 high-resolution family; their defaults are the 0.5-1.8 um
+    R = 30000 request every other family makes.
+    """
     from astropy.io import fits
     from skycalc_cli.skycalc import SkyModel
 
-    wmin_nm = LAMBDA_MIN_UM * (1.0 - REQUEST_MARGIN) * 1e3
-    wmax_nm = LAMBDA_MAX_UM * (1.0 + REQUEST_MARGIN) * 1e3
+    wmin_nm = window_um[0] * (1.0 - REQUEST_MARGIN) * 1e3
+    wmax_nm = window_um[1] * (1.0 + REQUEST_MARGIN) * 1e3
     emission = (
         SKYCALC_RADIANCE_EMISSION
         if product == "radiance"
@@ -1350,10 +1362,13 @@ def _skycalc_call(
             "wres": SKYCALC_R_SAMPLE,
             "lsf_type": "Gaussian",
             "lsf_gauss_fwhm": SKYCALC_LSF_FWHM_BINS,
+            **(grid_overrides or {}),
         }
     )
+    if (grid_overrides or {}).get("lsf_type") == "none":
+        model.params.pop("lsf_gauss_fwhm")
     model.call()
-    raw = cache_dir / f"skycalc_{product}_{key}.fits"
+    raw = cache_dir / (raw_name or f"skycalc_{product}_{key}.fits")
     raw.parent.mkdir(parents=True, exist_ok=True)
     model.write(str(raw))
 
@@ -1542,6 +1557,323 @@ def generate_radiance(keys: list[str], cache_dir: Path, command: str) -> None:
 
 
 # --------------------------------------------------------------------------
+# O2 A band at native line resolution
+# --------------------------------------------------------------------------
+#
+# A separate family for the 0.76 um O2 A band, written to *_o2.csv files and
+# leaving the nine 0.5-1.8 um R = 30000 snapshots and their code paths alone.
+# The R = 30000 content blurs the saturated telluric O2 cores into shallow
+# dips; an R ~ 1e5 spectrograph needs templates whose lines are limited by
+# the physics (pressure and Doppler widths, lambda/FWHM ~ 1.4e5 to 1.7e5 for
+# O2 at the ground) rather than by an imposed line-spread function.
+#
+# Each upstream is asked for what it can deliver at that level:
+#   SkyCalc  wres = 1e6 (its maximum), no LSF: line-by-line transmission.
+#   PSG      RESOLUTION = 5e5 RP with its kernel; the narrowest Earth O2 lines
+#            measure lambda/FWHM = 1.43e5 there against 1.48e5 at 2e6, so the
+#            kernel broadens them by about 4 per cent.
+#   PHOENIX  the HiRes grid as is: R = 5e5 content on a 0.01 A step.
+# All three are flux-conservingly binned onto one constant-R grid at
+# R = 6e5 (no LSF applied), which every source out-samples. The files carry
+# ``line_content: native`` so characterization.hdc_ccf multiplies them at
+# this resolution and applies the instrument profile to the product.
+
+O2_LAMBDA_MIN_UM = 0.740
+O2_LAMBDA_MAX_UM = 0.790
+O2_R_SAMPLE = 600_000.0
+O2_SKYCALC_R_SAMPLE = 1_000_000
+# The O2 science target is Proxima b (dec -62.68 deg) from Armazones (lat
+# -24.59 deg): transit at altitude 51.9 deg (X = 1.27), X = 1.73 four hours
+# out. The time-averaged plane-parallel airmass of an 8 h track centred on
+# transit is 1.41 (Kasten & Young 1989: 1.409). The template is one airmass;
+# the stage does not rescale line depths with the scene's.
+O2_SKYCALC_AIRMASS = 1.41
+O2_PSG_RESOLUTION = 500_000.0
+O2_PSG_CONFIG = PSG_CONFIG_DIR / "earth_quadrature_o2.cfg"
+# The same frozen request with O2 removed from the atmosphere (its abundance
+# scaler set to 0), so the pair isolates the O2 lines: the continuum, the other
+# seven gases and the geometry are identical by construction.
+O2_PSG_CONFIG_NO_O2 = PSG_CONFIG_DIR / "earth_quadrature_o2_no_o2.cfg"
+
+O2_STELLAR_MODELS = {
+    # key: (PHOENIX stem, spectral type, Teff [K], log g, [Fe/H], file stem)
+    "F": ("lte06500-4.50-0.0", "F5V", 6500, 4.50, 0.0, "stellar_f5v_o2"),
+    "M": ("lte03500-5.00-0.0", "M2V", 3500, 5.00, 0.0, "stellar_m2v_o2"),
+    "M55": ("lte03000-5.00-0.0", "M5.5V", 3000, 5.00, 0.0, "stellar_m55v_o2"),
+}
+
+
+def o2_output_grid() -> tuple[np.ndarray, np.ndarray]:
+    """Return the R = 6e5 O2-window wavelengths and their bin edges."""
+    grid = constant_r_grid(O2_LAMBDA_MIN_UM, O2_LAMBDA_MAX_UM, O2_R_SAMPLE)
+    half = np.exp(0.5 / O2_R_SAMPLE)
+    edges = np.concatenate([grid / half, [grid[-1] * half]])
+    return grid, edges
+
+
+def _o2_check_sampling(wavelength_um: np.ndarray, label: str) -> float:
+    dln = np.diff(np.log(np.asarray(wavelength_um, dtype=np.float64)))
+    r_source = 1.0 / float(np.median(dln))
+    if r_source < O2_R_SAMPLE:
+        raise RuntimeError(
+            f"{label}: source is sampled at R={r_source:.4g}, below the "
+            f"R={O2_R_SAMPLE:.0f} O2 output grid; rebinning would invent samples"
+        )
+    return r_source
+
+
+def _o2_provenance(
+    kind: str, source: str, command: str, lsf: str
+) -> dict[str, str]:
+    return {
+        "kind": kind,
+        "source": source,
+        "generated": dt.datetime.now(dt.UTC).strftime("%Y-%m-%d"),
+        # Native line content: no line-spread function was imposed beyond
+        # what the upstream request states (``upstream_lsf``). The stage reads
+        # lsf_resolving_power as the content R the instrument profile is
+        # convolved from, so it is the request's kernel where there is one
+        # and the sampling where there is none.
+        "line_content": "native",
+        "upstream_lsf": lsf,
+        "lsf_resolving_power": (
+            f"{O2_PSG_RESOLUTION:.0f}" if not lsf.startswith("none") else f"{O2_R_SAMPLE:.0f}"
+        ),
+        "sampling_resolving_power": f"{O2_R_SAMPLE:.0f}",
+        "wavelength_range_um": f"{O2_LAMBDA_MIN_UM}-{O2_LAMBDA_MAX_UM}",
+        "grid": "constant-R log grid (constant_r_grid)",
+        "generator_command": command,
+    }
+
+
+def generate_o2_telluric(cache_dir: Path, command: str) -> None:
+    key = "armazones"
+    label, pwv, _altitude_m, _native = TELLURIC_SITES[key]
+    print(f"[o2 telluric {key}] SkyCalc {label} PWV={pwv} mm, wres=1e6, no LSF")
+    model, wave_um, columns, lam_unit = _skycalc_call(
+        key,
+        "transmission",
+        pwv,
+        cache_dir,
+        window_um=(O2_LAMBDA_MIN_UM, O2_LAMBDA_MAX_UM),
+        grid_overrides={
+            "wres": O2_SKYCALC_R_SAMPLE,
+            "lsf_type": "none",
+            "airmass": O2_SKYCALC_AIRMASS,
+        },
+        raw_name=f"skycalc_transmission_{key}_o2.fits",
+    )
+    r_source = _o2_check_sampling(wave_um, "skycalc o2 transmission")
+    grid, edges = o2_output_grid()
+    resampled = resample_flux_conserving(wave_um, columns["trans"], edges)
+    n_clipped = int(np.count_nonzero((resampled < 0.0) | (resampled > 1.0)))
+    resampled = np.clip(resampled, 0.0, 1.0)
+
+    provenance = _skycalc_provenance(
+        key, "transmission", model, wave_um, lam_unit, command
+    )
+    provenance.pop("samples_per_fwhm")
+    provenance["skycalc_airmass"] = (
+        f"{O2_SKYCALC_AIRMASS} (time average of an 8 h track on Proxima "
+        "Centauri, dec -62.68, from Armazones, lat -24.59)"
+    )
+    provenance.update(
+        _o2_provenance(
+            "transmission",
+            provenance["source"],
+            command,
+            "none (SkyCalc lsf_type=none: line-by-line transmission)",
+        )
+    )
+    provenance.update(
+        {
+            "skycalc_column": "trans -- the TOTAL line-of-sight transmission",
+            "reduction": (
+                f"SkyCalc sampled at R={r_source:.0f} with no LSF; "
+                f"flux-conserving rebin onto the R={O2_R_SAMPLE:.0f} output "
+                f"grid; {n_clipped} samples clipped to [0, 1]"
+            ),
+        }
+    )
+    write_csv(
+        OUT_DIR / f"telluric_{key}_o2.csv", grid, resampled, "transmission", provenance
+    )
+
+
+def _differing_lines(a: str, b: str) -> list[tuple[str, str]]:
+    return [
+        (x, y) for x, y in zip(a.splitlines(), b.splitlines(), strict=True) if x != y
+    ]
+
+
+def _o2_removed(line: str, gases: list[str]) -> str:
+    """The ATMOSPHERE-ABUN line with the O2 scaler set to 0, others kept."""
+    key, _, body = line.partition(">")
+    values = body.split(",")
+    values[gases.index("O2")] = "0"
+    return f"{key}>{','.join(values)}"
+
+
+def _check_o2_configs(target: str) -> None:
+    """Enforce what each O2-window PSG config may differ in, and nothing else.
+
+    The O2 config is the frozen Earth config with only the resolving power
+    changed, so the atmosphere and geometry are the J snapshot's. The no-O2
+    config is the O2 config with only the O2 abundance scaler set to zero.
+    """
+    base = psg_config_path(target).read_text()
+    o2 = O2_PSG_CONFIG.read_text()
+    no_o2 = O2_PSG_CONFIG_NO_O2.read_text()
+    differing = _differing_lines(base, o2)
+    if differing != [
+        ("<GENERATOR-RESOLUTION>30000", f"<GENERATOR-RESOLUTION>{O2_PSG_RESOLUTION:.0f}")
+    ]:
+        raise SystemExit(
+            f"{O2_PSG_CONFIG.name} must differ from {target}_quadrature.cfg in "
+            f"GENERATOR-RESOLUTION alone; found {differing}"
+        )
+    gases = next(
+        ln.partition(">")[2].split(",")
+        for ln in o2.splitlines()
+        if ln.startswith("<ATMOSPHERE-GAS>")
+    )
+    abun = next(ln for ln in o2.splitlines() if ln.startswith("<ATMOSPHERE-ABUN>"))
+    differing = _differing_lines(o2, no_o2)
+    if "O2" not in gases or differing != [(abun, _o2_removed(abun, gases))]:
+        raise SystemExit(
+            f"{O2_PSG_CONFIG_NO_O2.name} must differ from {O2_PSG_CONFIG.name} "
+            f"only by a zero O2 abundance scaler; found {differing}"
+        )
+
+
+def generate_o2_albedo(command: str, *, without_o2: bool = False) -> None:
+    target = "earth"
+    variant = " without O2" if without_o2 else ""
+    print(f"[o2 {target}{variant}] PSG disk-integrated albedo at quadrature, R=5e5")
+    _check_o2_configs(target)
+    config_path = O2_PSG_CONFIG_NO_O2 if without_o2 else O2_PSG_CONFIG
+    config = config_path.read_text()
+    config_hash = _sha256(config_path)
+    lo = O2_LAMBDA_MIN_UM * (1.0 - REQUEST_MARGIN)
+    hi = O2_LAMBDA_MAX_UM * (1.0 + REQUEST_MARGIN)
+    (wavelength, albedo), = _psg_request_chunks(
+        target, config, np.array([lo, hi]), {}, f"I/F O2{variant}"
+    )
+    r_source = _o2_check_sampling(wavelength, f"{target} PSG O2")
+    expected = PSG_SAMPLING_FACTOR * O2_PSG_RESOLUTION
+    if not 0.8 * expected <= r_source <= 1.25 * expected:
+        raise RuntimeError(
+            f"{target}: PSG returned R={r_source:.4g} sampling where "
+            f"RESOLUTION={O2_PSG_RESOLUTION:.0f} should give R={expected:.4g}"
+        )
+    grid, edges = o2_output_grid()
+    resampled = resample_flux_conserving(wavelength, albedo, edges)
+    n_clipped = int(np.count_nonzero((resampled < 0.0) | (resampled > 1.0)))
+    resampled = np.clip(resampled, 0.0, 1.0)
+    provenance = _o2_provenance(
+        "albedo",
+        "NASA Planetary Spectrum Generator (Villanueva et al. 2018, 2022), "
+        f"api.php, object {target.capitalize()}",
+        command,
+        f"PSG Gaussian kernel at R={O2_PSG_RESOLUTION:.0f} (RESOLUTIONKERNEL=Y)",
+    )
+    provenance.update(
+        {
+            "psg_config": f"scripts/psg_config/{config_path.name}",
+            "psg_config_sha256": config_hash,
+            "psg_generator": (
+                f"the frozen {target}_quadrature.cfg with GENERATOR-RESOLUTION="
+                f"{O2_PSG_RESOLUTION:.0f} RP"
+                + (
+                    " and the O2 abundance scaler set to 0 (O2 removed from "
+                    "the atmosphere; every other line of the request identical "
+                    f"to {O2_PSG_CONFIG.name}, enforced by the generator)"
+                    if without_o2
+                    else ""
+                )
+                + "; one request over the window, so no seams; planet column "
+                f"'{target.capitalize()}'"
+            ),
+            "thermal_treatment": "none needed",
+            "thermal_emission": (
+                "a 288 K planet's own emission at 0.76 um is ~e^-65 of the "
+                "reflected light; no audit pass is run"
+            ),
+            "reduction": (
+                f"PSG returns the R={O2_PSG_RESOLUTION:.0f} kernel sampled at "
+                f"R={r_source:.0f}; flux-conserving rebin onto the "
+                f"R={O2_R_SAMPLE:.0f} output grid; {n_clipped} samples clipped "
+                "to [0, 1]"
+            ),
+            "model_caveat": PSG_TARGET_CAVEAT[target],
+        }
+    )
+    stem = f"{target}_albedo_o2_no_o2" if without_o2 else f"{target}_albedo_o2"
+    write_csv(OUT_DIR / f"{stem}.csv", grid, resampled, "albedo", provenance)
+
+
+def generate_o2_stellar(keys: list[str], cache_dir: Path, command: str) -> None:
+    from astropy.io import fits
+
+    wave_path = _download(
+        f"{PHOENIX_BASE}/{PHOENIX_WAVE_FILE}", cache_dir / PHOENIX_WAVE_FILE
+    )
+    with fits.open(wave_path) as hdul:
+        wave_um_all = np.asarray(hdul[0].data, dtype=np.float64) * 1e-4
+    wave_sha256 = _sha256(wave_path)
+    lo = O2_LAMBDA_MIN_UM * (1.0 - REQUEST_MARGIN)
+    hi = O2_LAMBDA_MAX_UM * (1.0 + REQUEST_MARGIN)
+    window = (wave_um_all >= lo) & (wave_um_all <= hi)
+    wave_um = wave_um_all[window]
+    r_source = _o2_check_sampling(wave_um, "PHOENIX O2 window")
+    grid, edges = o2_output_grid()
+
+    for key in keys:
+        stem, sptype, teff, logg, feh, file_stem = O2_STELLAR_MODELS[key]
+        print(f"[o2 stellar {key}] PHOENIX {sptype} {stem}")
+        flux_path = _download(
+            f"{PHOENIX_BASE}/{PHOENIX_SUBDIR}/{stem}{PHOENIX_SUFFIX}",
+            cache_dir / f"{stem}{PHOENIX_SUFFIX}",
+        )
+        with fits.open(flux_path) as hdul:
+            flux_all = np.asarray(hdul[0].data, dtype=np.float64)
+        photon = flux_all[window] * wave_um
+        resampled = resample_flux_conserving(wave_um, photon, edges)
+        if np.any(resampled < 0.0):
+            raise RuntimeError(f"{stem}: negative resampled flux in the O2 window")
+        provenance = _o2_provenance(
+            "stellar_flux",
+            "PHOENIX-ACES-AGSS-COND-2011 HiRes (Husser et al. 2013, A&A 553, "
+            f"A6), {stem}{PHOENIX_SUFFIX}",
+            command,
+            f"PHOENIX HiRes native R={PHOENIX_R_NATIVE:.0f}",
+        )
+        provenance.update(
+            {
+                "phoenix_model": (
+                    f"{sptype}: Teff={teff} K, log g={logg}, [Fe/H]={feh}, alpha=0"
+                ),
+                "phoenix_archive": f"{PHOENIX_BASE}/{PHOENIX_SUBDIR}",
+                "phoenix_flux_sha256": f"{stem}{PHOENIX_SUFFIX} {_sha256(flux_path)}",
+                "phoenix_wave_sha256": f"{PHOENIX_WAVE_FILE} {wave_sha256}",
+                "units": (
+                    "arbitrary photon-flux-density shape (F_lambda * lambda, "
+                    "h c dropped); the consuming stage renormalizes"
+                ),
+                "wavelengths": "vacuum, from WAVE_PHOENIX-ACES-AGSS-COND-2011",
+                "reduction": (
+                    f"native 0.01 A samples (R={r_source:.0f} here), "
+                    f"flux-conserving rebin onto the R={O2_R_SAMPLE:.0f} output "
+                    "grid, no LSF applied"
+                ),
+            }
+        )
+        write_csv(
+            OUT_DIR / f"{file_stem}.csv", grid, resampled, "stellar_flux", provenance
+        )
+
+
+# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
@@ -1579,7 +1911,15 @@ def main(argv: list[str] | None = None) -> int:
     telluric.add_argument("--only", choices=sorted(TELLURIC_SITES), action="append")
     radiance = sub.add_parser("radiance", help="site sky radiance (SkyCalc)")
     radiance.add_argument("--only", choices=sorted(TELLURIC_SITES), action="append")
-    sub.add_parser("all", help="every family")
+    o2 = sub.add_parser(
+        "o2", help="O2 A band 0.74-0.79 um at native line resolution (*_o2.csv)"
+    )
+    o2.add_argument(
+        "--only",
+        choices=["telluric", "earth", "earth_no_o2", *sorted(O2_STELLAR_MODELS)],
+        action="append",
+    )
+    sub.add_parser("all", help="every 0.5-1.8 um family (not o2)")
     args = parser.parse_args(argv)
 
     command = f"python scripts/generate_hdc_spectra.py {args.family}"
@@ -1601,6 +1941,19 @@ def main(argv: list[str] | None = None) -> int:
         generate_telluric(args.only or sorted(TELLURIC_SITES), cache_dir, command)
     elif args.family == "radiance":
         generate_radiance(args.only or sorted(TELLURIC_SITES), cache_dir, command)
+    elif args.family == "o2":
+        only = args.only or [
+            "telluric", "earth", "earth_no_o2", *sorted(O2_STELLAR_MODELS)
+        ]
+        if "telluric" in only:
+            generate_o2_telluric(cache_dir, command)
+        if "earth" in only:
+            generate_o2_albedo(command)
+        if "earth_no_o2" in only:
+            generate_o2_albedo(command, without_o2=True)
+        stellar_keys = [k for k in only if k in O2_STELLAR_MODELS]
+        if stellar_keys:
+            generate_o2_stellar(stellar_keys, cache_dir, command)
     else:
         for target in ("earth", "venus"):
             psg(target)

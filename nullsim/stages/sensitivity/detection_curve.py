@@ -60,7 +60,12 @@ from pydantic import (
     Field as PydanticField,
 )
 
+from nullsim.physics.aperture_filters import frozen_flow_piston_psd
+from nullsim.physics.fringe_observability import differential_piston_basis
 from nullsim.physics.fringe_tracking import (
+    causal_wiener_piston_covariance,
+    half_variance_frequency_hz,
+    spectrum_variance,
     photon_limited_setpoint_trim,
     temporal_kalman_piston_covariance,
 )
@@ -73,6 +78,7 @@ from nullsim.physics.realized_null import (
     band_leakage_statistics,
     bias_cross_moments,
     draw_correlated_opd_realizations,
+    field_jitter_first_order_leak,
     piston_covariance_with_common_mode_m2,
     realized_null_depth_mc,
 )
@@ -100,12 +106,16 @@ from nullsim.stages._mode_splitter import (
     component_mode_diameters_m,
     splitter_physical_indices,
 )
+from nullsim.stages._static_field import field_jitter_basis as _field_jitter_basis
 from nullsim.stages._static_field import static_field_factors as _static_field_factors
 from nullsim.stages._science_bands import (
-    infer_band_from_wavelength_um,
+    ScienceBandSpec,
+    active_zero_point_band,
+    band_magnitude,
     simultaneous_band_rate_scale,
 )
 from nullsim.stages._utils import (
+    mode_acceptance_from_state,
     mode_origin_positions_m,
     project_aperture_positions_for_pointing,
     sector_bisector_angles_from_state,
@@ -1763,6 +1773,7 @@ def _resolve_piston_rms_per_sub_m(
         temporal_sample_time_s=params.fringe_observability_temporal_sample_time_s,
         subaperture_diameter_m=subaperture_diameter_m,
         stage_name=stage_name,
+        state=state,
     )
     if covariance_m2 is not None:
         resolved_nm = _piston_covariance_rms_nm(covariance_m2)
@@ -1792,15 +1803,24 @@ def _find_fringe_observability_payload(
     state: SimulationState,
     stage_name: str,
 ) -> tuple[str, dict[str, Any]]:
-    candidates: list[tuple[str, dict[str, Any]]] = []
-    for name, payload in state.results.components.items():
-        if not isinstance(payload, dict):
-            continue
-        if not name.startswith(_FRINGE_OBSERVABILITY_PREFIXES):
-            continue
-        if "n_differential_piston_modes" not in payload:
-            continue
-        candidates.append((name, payload))
+    """The last ``diagnostics.fringe_observability`` payload: found by its
+    ``stage_type`` marker, else (payloads from before the marker) by an
+    instance-ID or type prefix."""
+
+    payloads = [
+        (name, payload)
+        for name, payload in state.results.components.items()
+        if isinstance(payload, dict) and "n_differential_piston_modes" in payload
+    ]
+    candidates = [
+        (name, payload)
+        for name, payload in payloads
+        if payload.get("stage_type") == "diagnostics.fringe_observability"
+    ] or [
+        (name, payload)
+        for name, payload in payloads
+        if name.startswith(_FRINGE_OBSERVABILITY_PREFIXES)
+    ]
     if not candidates:
         raise ValueError(
             f"{stage_name}: ao_piston_residual_source='fringe_observability' "
@@ -1880,9 +1900,13 @@ def _fringe_observability_piston_covariance_m2(
     temporal_sample_time_s: float | None,
     subaperture_diameter_m: float | None,
     stage_name: str,
+    state: SimulationState | None = None,
 ) -> tuple[NDArray[np.float64] | None, dict[str, Any]]:
     if mode == "disabled":
-        return None, {"fringe_observability_piston_covariance": "disabled"}
+        return None, {
+            "fringe_observability_piston_covariance": "disabled",
+            "fringe_observability_estimator_bypassed": True,
+        }
     if mode not in {"auto", "crlb"}:
         raise ValueError(
             f"{stage_name}: unknown fringe_observability_piston_covariance="
@@ -1896,8 +1920,14 @@ def _fringe_observability_piston_covariance_m2(
                 f"{stage_name}: fringe_observability_piston_covariance='crlb' "
                 "requires a full-rank upstream piston_crlb_covariance_m2."
             )
+        # A rank-deficient tracker (a blind differential direction) has no
+        # finite covariance: the scalar diagnostic RMS then stands in for
+        # every direction and the selected predictive model (temporal_kalman
+        # or causal_wiener) and its bandwidth are not applied. The flag below
+        # makes that visible in every run's ao_piston_residual payload.
         return None, {
             "fringe_observability_piston_covariance": "unavailable_scalar_fallback",
+            "fringe_observability_estimator_bypassed": True,
         }
 
     covariance = np.asarray(raw, dtype=np.float64)
@@ -1942,27 +1972,35 @@ def _fringe_observability_piston_covariance_m2(
             "correlation frequency, optionally rescaled to the RMS floor, "
             "then multiplied by ao_piston_scale^2"
         )
+    elif predictive_model == "causal_wiener":
+        filtered, temporal_diagnostics = _causal_wiener_covariance_m2(
+            state=state,
+            payload=payload,
+            covariance_m2=covariance,
+            temporal_sample_time_s=temporal_sample_time_s,
+            stage_name=stage_name,
+        )
+        magnitude_model = (
+            "steady-state causal (Yovits-Jackson) estimation error of the AO "
+            "residual piston, whose temporal spectrum comes from the AO "
+            "stage's per-term spatial PSDs, observed in the bright-port CRLB "
+            "noise density; optionally rescaled to the RMS floor, then "
+            "multiplied by ao_piston_scale^2"
+        )
     else:
         raise ValueError(
             f"{stage_name}: unknown fringe_observability_predictive_model="
-            f"{predictive_model!r}; expected 'scalar_gain' or 'temporal_kalman'."
+            f"{predictive_model!r}; expected 'scalar_gain', 'temporal_kalman', "
+            "or 'causal_wiener'."
         )
+    filtered, floor_scale = _floor_piston_covariance_m2(filtered, floor_nm)
     filtered_rms_nm = _piston_covariance_rms_nm(filtered)
-    floor_scale = 1.0
-    if floor_nm > 0.0 and filtered_rms_nm < float(floor_nm):
-        if filtered_rms_nm <= 0.0:
-            filtered = np.eye(covariance.shape[0], dtype=np.float64) * (
-                float(floor_nm) * 1.0e-9
-            ) ** 2
-        else:
-            floor_scale = (float(floor_nm) / filtered_rms_nm) ** 2
-            filtered = filtered * floor_scale
-        filtered_rms_nm = _piston_covariance_rms_nm(filtered)
 
     resolved = filtered * (float(ao_piston_scale) ** 2)
     resolved_rms_nm = _piston_covariance_rms_nm(resolved)
     return resolved.astype(np.float64, copy=True), {
         "fringe_observability_piston_covariance": "crlb",
+        "fringe_observability_estimator_bypassed": False,
         "fringe_observability_covariance_raw_rms_nm": float(raw_rms_nm),
         "fringe_observability_covariance_filtered_rms_nm": float(filtered_rms_nm),
         "fringe_observability_covariance_floor_scale": float(floor_scale),
@@ -1971,6 +2009,25 @@ def _fringe_observability_piston_covariance_m2(
         "fringe_observability_covariance_magnitude_model": magnitude_model,
         **temporal_diagnostics,
     }
+
+
+def _floor_piston_covariance_m2(
+    covariance_m2: NDArray[np.float64], floor_nm: float
+) -> tuple[NDArray[np.float64], float]:
+    """Raise a piston covariance to an RMS floor (``floor_nm`` per mode).
+
+    A covariance below the floor is scaled up to it (a zero one becomes
+    ``floor^2 I``); returns the floored covariance and the scale applied
+    (1.0 when the floor does not bind)."""
+
+    rms_nm = _piston_covariance_rms_nm(covariance_m2)
+    if floor_nm <= 0.0 or rms_nm >= float(floor_nm):
+        return covariance_m2, 1.0
+    if rms_nm <= 0.0:
+        n = covariance_m2.shape[0]
+        return np.eye(n, dtype=np.float64) * (float(floor_nm) * 1.0e-9) ** 2, 1.0
+    scale = (float(floor_nm) / rms_nm) ** 2
+    return covariance_m2 * scale, scale
 
 
 def _piston_covariance_rms_nm(covariance_m2: NDArray[np.float64]) -> float:
@@ -2052,6 +2109,127 @@ def _temporal_kalman_covariance_m2(
             "Di Folco et al. 2002 SPIE 4838; "
             "Menu et al. 2012 A&A 541, A81; "
             "Lacour et al. 2019 A&A 624, A99"
+        ),
+    }
+
+
+# Frequency grid for the AO-residual piston spectrum. The servo-lag term
+# rises as f^(-2/3) at low frequency, so the grid starts low enough that the
+# share below it is negligible; the frozen-flow terms
+# end near k_high V (about 2 kHz), WFS noise at the AO servo bandwidth.
+_PISTON_PSD_FREQUENCY_HZ = np.geomspace(1.0e-8, 1.0e5, 2000)
+
+
+def ao_residual_piston_psd_m2_per_hz(
+    model: dict[str, Any], frequency_hz: NDArray[np.float64]
+) -> dict[str, NDArray[np.float64]]:
+    """One-sided piston PSD per AO term (and ``total``) from the AO stage's
+    ``piston_temporal_model``: frozen flow for fitting and servo lag, white
+    to the AO servo bandwidth for WFS noise. Each term integrates to the
+    piston variance the AO stage publishes."""
+
+    spectra: dict[str, NDArray[np.float64]] = {}
+    for term, spec in model["terms"].items():
+        if spec["temporal_model"] == "white":
+            bandwidth = float(model["wfs_noise_bandwidth_hz"])
+            spectra[term] = np.where(
+                frequency_hz <= bandwidth,
+                float(spec["piston_opd_variance_m2"]) / bandwidth,
+                0.0,
+            )
+        else:
+            spectra[term] = float(spec["unfiltered_opd_variance_m2"]) * (
+                frozen_flow_piston_psd(
+                    frequency_hz,
+                    diameter_m=float(model["subaperture_diameter_m"]),
+                    wind_speed_m_s=float(model["wind_speed_m_s"]),
+                    psd_exponent=float(spec["psd_exponent"]),
+                    k_low_m_inv=float(spec["k_low_m_inv"]),
+                    k_high_m_inv=float(spec["k_high_m_inv"]),
+                )
+            )
+    spectra["total"] = np.sum(list(spectra.values()), axis=0)
+    return spectra
+
+
+def _causal_wiener_covariance_m2(
+    *,
+    state: SimulationState | None,
+    payload: dict[str, Any],
+    covariance_m2: NDArray[np.float64],
+    temporal_sample_time_s: float | None,
+    stage_name: str,
+) -> tuple[NDArray[np.float64], dict[str, Any]]:
+    """Causal-estimator residual from the bright-port CRLB and the AO piston PSD.
+
+    The CRLB covariance ``C`` holds for photons counted over the
+    observability frame ``T``, so the tracker's one-sided white-noise
+    density is ``N = 2 C T``, independent of the frame chosen. The loop
+    latency published by the fringe tracker adds the piston's structure
+    function over it.
+    """
+
+    if temporal_sample_time_s is not None:
+        raise ValueError(
+            f"{stage_name}: fringe_observability_temporal_sample_time_s does not "
+            "apply to causal_wiener. The noise density is 2 C T with T the "
+            "exposure that produced the CRLB C (the observability frame), so "
+            "any other time would rescale it wrongly; remove the override."
+        )
+    ao = None if state is None else state.wavefront.components.get("ao_residual")
+    model = ao.get("piston_temporal_model") if isinstance(ao, dict) else None
+    if not isinstance(model, dict):
+        raise ValueError(
+            f"{stage_name}: fringe_observability_predictive_model='causal_wiener' "
+            "needs the piston_temporal_model an upstream ao.pyramid_wfs publishes "
+            "when it resolves a piston sub-aperture diameter."
+        )
+    frame_s = _fringe_observability_sample_time_s(
+        payload, temporal_sample_time_s=None, stage_name=stage_name
+    )
+    latency_s = 0.0
+    for name, ft in reversed(tuple(state.results.components.items())):
+        if name.startswith("fringe_tracking.") and isinstance(ft, dict):
+            latency_s = float(ft.get("loop_latency_s", 0.0) or 0.0)
+            break
+    spectra = ao_residual_piston_psd_m2_per_hz(model, _PISTON_PSD_FREQUENCY_HZ)
+    result = causal_wiener_piston_covariance(
+        noise_density_m2_per_hz=2.0 * covariance_m2 * frame_s,
+        differential_basis=differential_piston_basis(covariance_m2.shape[0]),
+        frequency_hz=_PISTON_PSD_FREQUENCY_HZ,
+        psd_m2_per_hz=spectra["total"],
+        latency_s=latency_s,
+    )
+    prior_m2 = {
+        term: spectrum_variance(_PISTON_PSD_FREQUENCY_HZ, psd)
+        for term, psd in spectra.items()
+    }
+    return result.covariance_m2, {
+        "fringe_observability_causal_wiener_prior_rms_nm": float(
+            math.sqrt(result.prior_variance_m2) * 1.0e9
+        ),
+        "fringe_observability_causal_wiener_prior_rms_nm_by_term": {
+            term: float(math.sqrt(max(v, 0.0)) * 1.0e9) for term, v in prior_m2.items()
+        },
+        "fringe_observability_causal_wiener_half_variance_frequency_hz": (
+            half_variance_frequency_hz(_PISTON_PSD_FREQUENCY_HZ, spectra["total"])
+        ),
+        "fringe_observability_causal_wiener_noise_frame_s": float(frame_s),
+        "fringe_observability_causal_wiener_latency_s": float(latency_s),
+        "fringe_observability_causal_wiener_latency_rms_nm": float(
+            math.sqrt(result.latency_variance_m2) * 1.0e9
+        ),
+        "fringe_observability_causal_wiener_mode_rms_nm": (
+            np.sqrt(result.mode_mmse_m2) * 1.0e9
+        ).astype(np.float64, copy=True),
+        "fringe_observability_causal_wiener_bandwidth_hz": float(
+            result.effective_bandwidth_hz
+        ),
+        "fringe_observability_causal_wiener_model_note": (
+            "Pistons independent and identical across sub-apertures (no "
+            "spatial correlation between neighbours); per noise eigenmode "
+            "MMSE = N int ln(1 + S/N) df (Yovits & Jackson 1955); common "
+            "piston zero; latency adds the structure function."
         ),
     }
 
@@ -2487,11 +2665,19 @@ def _chip_input_stellar_rate_hz(state: SimulationState, params: Any) -> float:
     transmission_arr = _throughput_before_detector_qe(state, wl.size)
     field_loss_arr = _amp_servo_field_applied_transmission(state, wl.size)
 
-    current_band = infer_band_from_wavelength_um(float(wl[len(wl) // 2]))
+    # The run's own band by the pooled-band rule: a custom band containing
+    # the grid center sets the zero point, else the nearest letter.
+    current_band = active_zero_point_band(
+        wavelength_grid_um,
+        tuple(getattr(params, "simultaneous_science_band_specs", ()) or ()),
+    )
+    magnitude = band_magnitude(
+        float(state.scene.star_jmag), current_band, state.scene.star_band_magnitudes
+    )
     rate_per_m2 = np.array(
         [
             photon_rate_per_m2_per_bin(
-                float(state.scene.star_jmag),
+                magnitude,
                 float(w),
                 float(b),
                 band=current_band,
@@ -2607,7 +2793,8 @@ def _simultaneous_science_band_scale(
     current_wavelength_grid_um: tuple[float, ...],
 ) -> float:
     bands = tuple(getattr(params, "simultaneous_science_bands", ()) or ())
-    if not bands:
+    custom_bands = tuple(getattr(params, "simultaneous_science_band_specs", ()) or ())
+    if not bands and not custom_bands:
         return 1.0
     if state.scene.star_jmag is None:
         raise ValueError(
@@ -2624,6 +2811,8 @@ def _simultaneous_science_band_scale(
         science_bands=bands,
         band_transmissions=transmissions,
         stage_name="sensitivity.detection_curve",
+        custom_bands=custom_bands,
+        band_magnitudes=state.scene.star_band_magnitudes,
     )
 
     return float(scale)
@@ -4323,6 +4512,7 @@ def _matched_filter_diagnostics(
     inv_bis_mf: NDArray[np.intp] | None = None
     if sector_bisectors is not None:
         unique_bis_mf, inv_bis_mf = np.unique(sector_bisectors, return_inverse=True)
+    acceptance = mode_acceptance_from_state(state)
 
     def _eval_ang_amp(
         seps_1d: NDArray[np.float64],
@@ -4344,6 +4534,8 @@ def _matched_filter_diagnostics(
             )
             return sec_u[:, inv_bis_mf]
         assert sub_diameters_m is not None
+        if acceptance is not None:
+            return acceptance.relative_amplitude(0.0, seps_1d, sub_diameters_m, wl).real
         return np.asarray(
             angular_coupling_amplitude(
                 seps_1d[:, np.newaxis],
@@ -5085,6 +5277,7 @@ def _effective_bandwidth_diagnostics(
     resolved_amp_servo_bandwidth_hz: float | None,
     effective_bandwidth_hz: float | None,
     resolved_f_piston_hz: float | None = None,
+    f_piston_source: str | None = None,
 ) -> dict[str, Any]:
     """Return provenance for the scalar systematic-bandwidth bridge."""
 
@@ -5123,7 +5316,7 @@ def _effective_bandwidth_diagnostics(
             if resolved_f_piston_hz is not None
             else float(params.auto_f_piston_hz)
         ),
-        "f_piston_source": (
+        "f_piston_source": f_piston_source or (
             "fringe_tracking results f_3db_hz"
             if resolved_f_piston_hz is not None
             else "params.auto_f_piston_hz (fallback)"
@@ -5832,6 +6025,7 @@ class DetectionCurve(BaseStage):
         fringe_observability_predictive_model: Literal[
             "scalar_gain",
             "temporal_kalman",
+            "causal_wiener",
         ] = "scalar_gain"
         # Predictive/Kalman servo assumption applied to the diagnostic residual:
         # variance is divided by this gain, so RMS is divided by sqrt(gain).
@@ -5951,6 +6145,9 @@ class DetectionCurve(BaseStage):
         # photon rate scales from the current grid to the summed bandpasses.
         simultaneous_science_bands: tuple[str, ...] = ()
         simultaneous_science_band_transmissions: tuple[float, ...] = ()
+        # Bands outside the letter table (center, width, zero-point band,
+        # relative transmission); pooled with the letters above.
+        simultaneous_science_band_specs: tuple[ScienceBandSpec, ...] = ()
         # FALLBACK piston servo bandwidth for the variance-weighted f_eff
         # blend, used only when no upstream fringe_tracking results
         # component publishes f_3db_hz/servo_bandwidth_hz (review
@@ -6055,6 +6252,15 @@ class DetectionCurve(BaseStage):
             if self.disk_floor_diameter_max_mas <= self.disk_floor_diameter_min_mas:
                 raise ValueError(
                     "disk_floor_diameter_max_mas must exceed disk_floor_diameter_min_mas."
+                )
+            if (
+                self.fringe_observability_predictive_model == "causal_wiener"
+                and self.fringe_observability_temporal_sample_time_s is not None
+            ):
+                raise ValueError(
+                    "fringe_observability_temporal_sample_time_s does not apply to "
+                    "causal_wiener: its noise density uses the exposure that "
+                    "produced the CRLB. Remove the override."
                 )
             return self
 
@@ -6295,6 +6501,16 @@ class DetectionCurve(BaseStage):
             mode_group_indices=mode_group_indices,
             design_index=phase_ref_design_index,
         )
+        # Grating coupler alignment jitter (injection.grating_coupler): a
+        # log-field basis per arm on the chip inputs, drawn in the realized
+        # null MC and replayed by the characterization stages.
+        grating_jitter = _field_jitter_basis(
+            state=state,
+            n_arms=int(unitary_stacks.shape[0]),
+            n_wl=len(wavelengths_m),
+            n_chip_modes=n_modes,
+            mode_group_indices=mode_group_indices,
+        )
         if static_field_factors is None:
             planet_scales_per_arm: tuple[NDArray[np.complex128] | None, ...] = (
                 (planet_transport_scales,) * int(unitary_stacks.shape[0])
@@ -6487,6 +6703,7 @@ class DetectionCurve(BaseStage):
                         subaperture_shape=subaperture_shape,
                         sector_bisector_angles_rad=sector_bisector_angles_rad,
                         sector_design_wavelength_m=sector_design_wavelength_m,
+                        acceptance=mode_acceptance_from_state(state),
                     )
                     for arm_stack, arm_scales, arm_mode_cov, arm_w_wl in zip(
                         unitary_stacks,
@@ -6560,7 +6777,11 @@ class DetectionCurve(BaseStage):
             or total_per_arm_piston_covariance_m2 is not None
             or np.any(np.asarray(sigma_I_per_sub, dtype=np.float64) > 0.0)
             or float(params.fiber_phase_noise_rms_rad) > 0.0
+            or grating_jitter is not None
         )
+        # One jitter stream for every arm: both PBS arms sit behind the same
+        # sub-aperture, so they see the same sky tilt.
+        grating_jitter_seed = mc_seed + 3_000_017
         mc_kwargs: dict[str, Any] = {
             "dark_indices": dark_indices,
             "bright_indices": bright_indices,
@@ -6577,6 +6798,8 @@ class DetectionCurve(BaseStage):
             "return_dark_fields": True,
             "return_per_port_power": bool(params.compute_matched_filter_metrics),
         }
+        if grating_jitter is not None:
+            mc_kwargs["field_jitter_seed"] = grating_jitter_seed
 
         # Arm-local streams: one per physical fiber set (a shared chip's arms
         # ride one set; per-arm chips have their own). Shared draws (piston,
@@ -6644,6 +6867,9 @@ class DetectionCurve(BaseStage):
                 zip(unitary_stacks, stellar_fields_per_arm, strict=True)
             ):
                 call_kwargs = {**mc_kwargs, **overrides}
+                if grating_jitter is not None and "field_jitter_log_basis" not in overrides:
+                    call_kwargs["field_jitter_log_basis"] = grating_jitter[0][arm_idx]
+                    call_kwargs["field_jitter_log_hessian"] = grating_jitter[1][arm_idx]
                 if "wavelength_weights" not in overrides:
                     call_kwargs["wavelength_weights"] = arm_cond_wl_weights[arm_idx]
                 if not has_explicit_arm_cov:
@@ -6709,6 +6935,42 @@ class DetectionCurve(BaseStage):
                 wavelength_weights,
                 arm_wl_weights=arm_wl_weights_det,
             )
+
+        # Grating coupler jitter as its own budget line: the first-order mean
+        # dark-port leak, photon weighted over arms and bins, and the realized
+        # null with the jitter switched off.
+        grating_jitter_payload: dict[str, Any] = {}
+        if grating_jitter is not None:
+            jitter_leak_arm_wl = np.stack(
+                [
+                    field_jitter_first_order_leak(
+                        u_stack=arm_stack,
+                        stellar_field=arm_field,
+                        dark_indices=dark_indices,
+                        field_jitter_log_basis=grating_jitter[0][arm_idx],
+                        mode_group_indices=mode_group_indices,
+                    ).sum(axis=0)
+                    for arm_idx, (arm_stack, arm_field) in enumerate(
+                        zip(unitary_stacks, stellar_fields_per_arm, strict=True)
+                    )
+                ]
+            )
+            joint_w = np.asarray(arm_wl_weights_det, dtype=np.float64)
+            grating_jitter_payload = {
+                "grating_jitter_log_basis_per_arm": grating_jitter[0],
+                "grating_jitter_log_hessian_per_arm": grating_jitter[1],
+                "grating_jitter_seed": int(grating_jitter_seed),
+                "grating_jitter_source": grating_jitter[2],
+                "grating_jitter_null_first_order": float(
+                    np.sum(joint_w * jitter_leak_arm_wl) / np.sum(joint_w)
+                ),
+                "grating_jitter_null_first_order_per_arm_wavelength": jitter_leak_arm_wl,
+                "realized_null_depth_without_grating_jitter": (
+                    float(run_mc(field_jitter_log_basis=None)[1].mean_null_depth)
+                    if run_realized_mc
+                    else float(mc.mean_null_depth)
+                ),
+            }
 
         # Stellar disk: the realized null already holds the on-axis T(0), so
         # only the resolved-disk excess <T(r) - T(0)> is added (review
@@ -7139,6 +7401,7 @@ class DetectionCurve(BaseStage):
                 **fiber_off,
                 scintillation_index_per_sub=0.0,
                 fiber_phase_noise_rms_rad=0.0,
+                field_jitter_log_basis=None,
                 return_per_port_power=False,
             )
 
@@ -7157,6 +7420,7 @@ class DetectionCurve(BaseStage):
                     ao_piston_opd_covariance_m2=None,
                     scintillation_index_per_sub=0.0,
                     fiber_phase_noise_rms_rad=0.0,
+                    field_jitter_log_basis=None,
                     return_per_port_power=False,
                 )
                 fiber_leakage_variance = float(fiber_only.null_fluctuation_rms) ** 2 + (
@@ -7167,12 +7431,14 @@ class DetectionCurve(BaseStage):
                     total_piston_opd_cov_joint is None
                     and not np.any(np.asarray(sigma_I_per_sub, dtype=np.float64) > 0.0)
                     and float(params.fiber_phase_noise_rms_rad) == 0.0
+                    and grating_jitter is None
                 ):
                     piston_plus_fiber_variance = float(null_fluctuation_rms) ** 2
                 else:
                     pf_arms, pf_only = run_mc(
                         scintillation_index_per_sub=0.0,
                         fiber_phase_noise_rms_rad=0.0,
+                        field_jitter_log_basis=None,
                         include_common_local_cross=False,
                         return_per_port_power=False,
                     )
@@ -7182,6 +7448,14 @@ class DetectionCurve(BaseStage):
             else:
                 piston_arms, piston_only = run_piston_only_mc()
                 piston_plus_fiber_variance = 0.0
+            # The amplitude leg also carries the grating coupler jitter, so it
+            # is booked at this leg's bandwidth (the amplitude servo's, or the
+            # open-loop scintillation bandwidth). Both are per-sub-aperture
+            # residuals the fringe tracker does not see, but this ties the
+            # grating jitter's averaging to the amplitude servo settings even
+            # though an intensity tap cannot sense its phase term. The
+            # piston-grating beat in the full MC has no bandwidth of its own:
+            # the blend weights only the isolated legs. Model limitations.
             amplitude_arms, amplitude_only = run_mc(
                 ao_piston_opd_rms_per_sub_m=0.0,
                 ao_piston_opd_covariance_m2=None,
@@ -7218,6 +7492,17 @@ class DetectionCurve(BaseStage):
             resolved_f_piston_fast_hz,
             resolved_piston_opd_static_frac,
         ) = _ft_published_common_bw_split(state)
+        causal_bandwidth_hz = piston_residual_diagnostics.get(
+            "fringe_observability_causal_wiener_bandwidth_hz"
+        )
+        f_piston_source: str | None = None
+        if causal_bandwidth_hz is not None and causal_bandwidth_hz > 0.0:
+            # The residual's own noise-equivalent bandwidth, not the servo's.
+            resolved_f_piston_hz = resolved_f_piston_fast_hz = float(causal_bandwidth_hz)
+            f_piston_source = (
+                "causal_wiener residual noise-equivalent bandwidth "
+                "(fringe_observability_causal_wiener_bandwidth_hz)"
+            )
         common_only_piston_cov_m2: NDArray[np.float64] | None = None
         if (
             shared_piston_covariance_m2 is not None
@@ -7390,6 +7675,7 @@ class DetectionCurve(BaseStage):
             resolved_amp_servo_bandwidth_hz=resolved_amp_bw_hz,
             effective_bandwidth_hz=effective_bandwidth_hz,
             resolved_f_piston_hz=resolved_f_piston_hz,
+            f_piston_source=f_piston_source,
         )
         if effective_bandwidth_split is not None:
             effective_bandwidth_diagnostics.update(
@@ -7657,6 +7943,7 @@ class DetectionCurve(BaseStage):
             "trim_loop_bandwidth_hz": float(params.trim_loop_bandwidth_hz),
             "n_trim_modes": None if n_trim_modes is None else int(n_trim_modes),
             "realized_null_depth": float(mc.mean_null_depth),
+            **grating_jitter_payload,
             "realized_null_depth_per_arm": tuple(
                 float(arm_result.mean_null_depth) for arm_result in mc_per_arm
             ),

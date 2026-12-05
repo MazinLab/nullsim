@@ -844,3 +844,94 @@ def test_fiber_drift_kalman_bucy_metrology_residual_limits() -> None:
     )
     assert blind.total_m2 == pytest.approx(sigma2, rel=1.0e-9, abs=0.0)
     assert blind.f_3db_equiv_hz == pytest.approx(bandwidth_hz, rel=1.0e-6)
+
+
+def _ou_psd(f: np.ndarray, sigma2: float, tau: float) -> np.ndarray:
+    return 4.0 * sigma2 * tau / (1.0 + (2.0 * math.pi * f * tau) ** 2)
+
+
+@pytest.mark.parametrize("noise_density", [1.0e-6, 1.0e-2, 1.0])
+def test_causal_wiener_mmse_matches_kalman_bucy_for_ou(noise_density: float) -> None:
+    """Yovits-Jackson with one-sided densities reproduces the exact Kalman-Bucy
+    steady state of an OU process: q = 2 sigma^2 / tau, two-sided R = N / 2,
+    P = (R / tau) (sqrt(1 + q tau^2 / R) - 1), which tends to
+    sqrt(sigma^2 N / tau) at high SNR."""
+
+    from nullsim.physics.fringe_tracking import causal_wiener_mmse
+
+    sigma2, tau = 17.8, 0.52
+    f = np.geomspace(1.0e-7, 1.0e8, 40_000)
+    r = noise_density / 2.0
+    exact = (r / tau) * (math.sqrt(1.0 + (2.0 * sigma2 / tau) * tau**2 / r) - 1.0)
+    assert causal_wiener_mmse(f, _ou_psd(f, sigma2, tau), noise_density) == pytest.approx(
+        exact, rel=2e-3
+    )
+    if noise_density == 1.0e-6:
+        assert exact == pytest.approx(math.sqrt(sigma2 * noise_density / tau), rel=1e-3)
+
+
+def test_causal_wiener_mmse_tends_to_the_prior_without_information() -> None:
+    from nullsim.physics.fringe_tracking import causal_wiener_mmse
+
+    f = np.geomspace(1.0e-7, 1.0e8, 40_000)
+    psd = _ou_psd(f, 17.8, 0.52)
+    assert causal_wiener_mmse(f, psd, 1.0e12) == pytest.approx(17.8, rel=1e-3)
+
+
+def test_causal_wiener_covariance_decouples_noise_eigenmodes_and_drops_common_piston() -> None:
+    """Independent identical pistons: each differential noise eigenmode gets
+    the scalar MMSE at its density; the common piston never enters."""
+
+    from nullsim.physics.fringe_observability import differential_piston_basis
+    from nullsim.physics.fringe_tracking import (
+        causal_wiener_mmse,
+        causal_wiener_piston_covariance,
+    )
+
+    rng = np.random.default_rng(3)
+    n = 5
+    basis = differential_piston_basis(n)
+    a = rng.normal(size=(n - 1, n - 1))
+    coordinate_noise = a @ a.T * 1.0e-3
+    noise = basis @ coordinate_noise @ basis.T  # common piston unobserved
+    f = np.geomspace(1.0e-7, 1.0e8, 20_000)
+    psd = _ou_psd(f, 17.8, 0.52)
+
+    result = causal_wiener_piston_covariance(
+        noise_density_m2_per_hz=noise,
+        differential_basis=basis,
+        frequency_hz=f,
+        psd_m2_per_hz=psd,
+    )
+    ones = np.ones(n) / math.sqrt(n)
+    assert ones @ result.covariance_m2 @ ones == pytest.approx(0.0, abs=1e-12)
+    evals, evecs = np.linalg.eigh(coordinate_noise)
+    for value, vector in zip(evals, evecs.T, strict=True):
+        mode = basis @ vector
+        assert mode @ result.covariance_m2 @ mode == pytest.approx(
+            causal_wiener_mmse(f, psd, value), rel=1e-9
+        )
+
+
+def test_causal_wiener_bandwidth_matches_the_delayed_ou_kalman_bucy_limit() -> None:
+    """Review case: unit variance, tau = 1 s, N = 0.01 one-sided. The causal
+    error is OU at a_cl = sqrt(401) /s, bandwidth a_cl / 4 = 5.00625 Hz; the
+    non-causal smoother's DC density would give 9.536 Hz."""
+
+    from nullsim.physics.fringe_tracking import (
+        causal_wiener_dc_error_density,
+        causal_wiener_mmse,
+        fiber_drift_kalman_bucy_residual,
+    )
+
+    sigma2, tau, n = 1.0, 1.0, 0.01
+    f = np.geomspace(1.0e-8, 1.0e9, 60_000)
+    psd = _ou_psd(f, sigma2, tau)
+    bandwidth = causal_wiener_mmse(f, psd, n) / causal_wiener_dc_error_density(
+        4.0 * sigma2 * tau, n
+    )
+    reference = fiber_drift_kalman_bucy_residual(
+        sigma2_m2=sigma2, correlation_time_s=tau, crlb_m_sqrt_s=math.sqrt(n / 2.0), latency_s=0.0
+    ).f_3db_equiv_hz
+    assert reference == pytest.approx(math.sqrt(401.0) / 4.0, rel=1e-9)
+    assert bandwidth == pytest.approx(reference, rel=2e-3)

@@ -1,0 +1,22 @@
+# Comparison case for examples/nayra_eelt_o2_proxima.toml: star-centered
+# modes behind an iris on every sub-aperture, sized to maximize Proxima b's
+# coupling at 37.3 mas and 0.7625 um. The coupled planet power peaks where
+# the iris edge reaches the first zero of J0(pi s u) in the overlap, so
+# D_iris = 2.405 lambda / (pi theta) = 3.228 m, 0.4525 of the 7.133 m packed
+# sub-aperture. There the planet couples 0.0168 and the star 0.082 (open:
+# 0.0017 and 0.8145), before Strehl; the AO filters act over the stopped
+# pupil, so the Strehl rises.
+
+extends = "../nayra_eelt_o2_proxima.toml"
+
+[run]
+name = "nayra_eelt_o2_proxima_b_iris"
+description = "NAYRA E-ELT O2, Proxima b, star-centered with a 3.23 m iris (comparison case)."
+
+[[pipeline.stages]]
+id = "ao"
+iris_fraction = 0.4525
+
+[[pipeline.stages]]
+id = "characterization"
+pointing = "star"

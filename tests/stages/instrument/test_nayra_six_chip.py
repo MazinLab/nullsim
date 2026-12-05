@@ -65,3 +65,44 @@ def test_nayra_six_chip_rejects_port_count_mismatch() -> None:
             n_dark_ports=12,
             n_spectro_ports=1,
         )
+
+
+def test_nayra_six_chip_grating_frontend_replaces_fiber_and_edge_coupler(
+    tmp_path: Path,
+) -> None:
+    from nullsim.physics.grating_coupler import (
+        band_averaged_passband,
+        passband_length_from_bandwidth_um,
+    )
+
+    stage = NayraSixChipArchitecture(
+        {
+            "frontend": "free_space_grating_coupler",
+            "bands": ("I", "J", "H"),
+            "wavelength_center_um": (0.7625, 1.26, 1.63),
+            "wavelength_bandwidth_um": (0.035, 0.12, 0.16),
+            "dichroic_transmission": (0.95, 0.96, 0.97),
+            "grating_coupler_peak_efficiency": (0.6, 0.85, 0.85),
+            "grating_coupler_one_db_bandwidth_um": (0.05, 0.15, 0.2),
+        },
+        _context(tmp_path),
+    )
+
+    channels = stage.apply(SimulationState.empty({})).results.components[
+        "instrument.nayra_six_chip"
+    ]["channels"]
+
+    j_a = next(ch for ch in channels if ch["channel_id"] == "J_A")
+    assert "pm_fiber_transmission" not in j_a
+    coupler = 0.85 * band_averaged_passband(
+        1.20, 1.32, 1.26, passband_length_from_bandwidth_um(0.15, 1.26)
+    )
+    assert j_a["grating_coupler_band_averaged_efficiency"] == pytest.approx(coupler)
+    assert j_a["frontend_to_chip_transmission"] == pytest.approx(
+        0.85 * 0.96 * 0.5 * 10.0 ** (-0.05) * coupler
+    )
+
+
+def test_nayra_six_chip_grating_frontend_requires_per_band_coupler_values() -> None:
+    with pytest.raises(ValidationError, match="grating_coupler_peak_efficiency"):
+        NayraSixChipArchitecture.Params(frontend="free_space_grating_coupler")

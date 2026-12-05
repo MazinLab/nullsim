@@ -236,6 +236,13 @@ def _serialize_coord(coord_tuple: tuple[tuple[str, Any], ...]) -> str:
 def _json_safe(value: Any) -> Any:
     if isinstance(value, (str, bool, int, float)) or value is None:
         return value
+    if isinstance(value, np.generic):
+        return value.item()
+    # Structured sweep values (a list of band-spec tables) stay real JSON.
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
     return repr(value)
 
 

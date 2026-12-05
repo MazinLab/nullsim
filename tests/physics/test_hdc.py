@@ -2371,3 +2371,44 @@ def test_ccf_contrast_solver_with_drift_roundtrips_exactly_on_flat_spectra():
             pytest.approx(budget.drift_var_counts / budget.systematic_var_counts, rel=1e-12)
         )
         assert solution.contrast_at_target_snr > no_drift.contrast_at_target_snr
+
+
+def test_difference_template_gives_the_two_hypothesis_matched_filter_snr():
+    """A signed template D = P1 - P0 against the data variance of P1.
+
+    Unfiltered and photon limited, the matched filter for telling two
+    Poisson-mean hypotheses apart is sqrt(t sum D^2 / v). With the continuum
+    filter on, a difference with no spectral structure (a normalization
+    offset) carries no significance, and D = P reproduces the default call.
+    """
+    n = 80
+    rng = np.random.default_rng(3)
+    p1 = 2.0 + rng.uniform(0.0, 1.0, n)
+    p0 = p1 * (1.0 + 0.3 * (np.arange(n) % 9 == 0))
+    ch = _channels(p1, np.full(n, 50.0))
+    kw = dict(
+        integration_time_s=1000.0,
+        eps_systematic=0.0,
+        servo_bw_hz=100.0,
+        with_fringe_tracking=True,
+        telluric_transmission_per_channel=None,
+        telluric_mask_threshold=0.0,
+    )
+    d = p1 - p0
+    v = ch.total_rate_hz()
+    unfiltered = matched_filter_ccf(
+        ch, continuum_filter_width_channels=0, template_rate_hz=d, **kw
+    )
+    assert unfiltered.ccf_snr == pytest.approx(
+        math.sqrt(1000.0 * np.sum(d * d / v)), rel=1e-12
+    )
+    offset = matched_filter_ccf(
+        ch, continuum_filter_width_channels=11,
+        template_rate_hz=np.full(n, -0.4), **kw,
+    )
+    assert offset.ccf_snr == 0.0
+    default = matched_filter_ccf(ch, continuum_filter_width_channels=11, **kw)
+    explicit = matched_filter_ccf(
+        ch, continuum_filter_width_channels=11, template_rate_hz=p1, **kw
+    )
+    assert explicit.ccf_snr == default.ccf_snr

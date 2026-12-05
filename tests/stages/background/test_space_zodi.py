@@ -361,3 +361,12 @@ def test_space_zodi_splits_etendue_between_pbs_arms(tmp_path: Path) -> None:
     assert _apply(dual, params, tmp_path)[
         "local_zodi_rate_hz_per_dark_port"
     ] == pytest.approx(0.5 * _apply(state, params, tmp_path)["local_zodi_rate_hz_per_dark_port"])
+
+
+def test_optical_grid_between_r_and_i_infers_i() -> None:
+    """V and R joined the shared band table; a 0.70 um grid, nearest R,
+    still resolves to the nearest band this stage supports."""
+
+    from nullsim.stages.background.space_zodi import _resolve_band
+
+    assert _resolve_band(None, (0.70,)) == "I"

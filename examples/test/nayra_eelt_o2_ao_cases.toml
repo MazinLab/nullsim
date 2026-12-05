@@ -1,0 +1,29 @@
+# NAYRA O2 A band at the J = 5 F star across three AO systems, zipped:
+#   128 across at 3 kHz: the ELT PCS as scoped in 2026;
+#   200 across at 4 kHz: the baseline (EPICS-like, 0.2 m pitch);
+#   280 across at 4 kHz.
+# Actuators are n_across^2, as in the baseline's 200 x 200.
+
+extends = "../nayra_eelt_o2.toml"
+
+[run]
+name = "nayra_eelt_o2_ao_cases"
+description = "NAYRA E-ELT O2 A band, AO system comparison at J = 5."
+
+[scene.star]
+jmag = 5.0
+
+[[sweep]]
+param = "pipeline.stages.ao.n_subap_across"
+values = [128, 200, 280]
+mode = "zip"
+
+[[sweep]]
+param = "pipeline.stages.ao.n_actuators"
+values = [16384, 40000, 78400]
+mode = "zip"
+
+[[sweep]]
+param = "pipeline.stages.ao.loop_frequency_hz"
+values = [3000.0, 4000.0, 4000.0]
+mode = "zip"

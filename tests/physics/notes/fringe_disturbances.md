@@ -297,9 +297,109 @@ piston keeps the scalar per-fiber marginal at `sigma_m^2` in that limit. At
 high flux it adds `sigma_m^2 / (2N)` per fiber to that scalar, and that share
 leaks nowhere.
 
+## Causal estimation of the AO-residual sub-aperture piston
+
+`sensitivity.detection_curve` with `fringe_observability_predictive_model =
+"causal_wiener"` replaces the AR(1) surrogate (`temporal_kalman`) for
+single-aperture trackers.
+
+**Process spectrum.** `ao.pyramid_wfs` models each residual term as an
+isotropic 2D phase PSD `Phi(k) = A k^p` on `k_low <= |k| <= k_high`
+(cycles per meter; fitting `p = -11/3` above `1/(2 pitch)`, servo lag
+`p = -5/3` below it, WFS noise `p = 0` below it), normalized to the term's
+variance, and the sub-aperture piston is the aperture average, filter
+`F = (2 J1(pi k d) / (pi k d))^2`. Frozen flow at the effective wind speed
+`V` turns `k_x` into `f = k_x V`, so the one-sided temporal PSD is
+
+    S(f) = (4 / V) int_0^inf Phi(k) F(pi k d) du,  k = sqrt((f/V)^2 + u^2),
+
+which integrates to the piston fraction the stage already publishes
+(`physics.aperture_filters.frozen_flow_piston_psd`; pinned per term in
+`tests/physics/test_aperture_filters.py` and against the published
+variances in `tests/stages/test_pyramid_wfs.py`). WFS noise is not a
+moving screen; it is taken as white up to the AO servo bandwidth
+`loop_frequency / 10` with its published piston variance. The servo-lag
+term's `k^(-5/3)` spatial PSD reaching `k = 0` makes it slow under frozen
+flow (`S ~ f^(-2/3)` at low frequency): for NAYRA it carries nearly all of
+the piston and half its variance lies below 0.04 Hz. That spatial
+convention (KILO's) is the assumption that sets the prior. It has no outer
+scale: with the site's `L0 = 22 m` and a delay rejection `k_par^2 (k^2 +
+L0^-2)^(-11/6)` the prior falls about 2.5 times in RMS and its half-variance
+frequency rises to 0.35 to 0.48 Hz, but on the optimized J = 5 chip the
+filtered residual moves only from 0.238 to 0.232 nm. Treating the isotropic
+radial average as a screen also drops the wind-direction factor of the lag
+rejection. The WFS-noise term is a rectangular spectrum to the AO servo
+bandwidth carrying the per-frame measurement variance, with no closed-loop
+noise-transfer shape; it grows from 0.12 nm at J = 5 to 1.5 nm at J = 12.
+
+Numbers. With ideal-quadrature tracker noise at the pooled rate (an
+illustration, not a NAYRA result) the J = 5 F star gives 0.15 nm against
+0.04 nm from the AR(1) surrogate; a lag piston white to the AO bandwidth
+would give 0.70 nm. A replay of the optimized J = 5 chip's deployed CRLB
+(rank 17/17) gives 0.238 nm from the causal estimator and 0.231 nm from the
+surrogate on the same CRLB.
+
+**Estimation error.** For a stationary Gaussian process with one-sided PSD
+`S` observed in white noise of one-sided density `N`, the causal MMSE is
+(Yovits & Jackson 1955)
+
+    e^2 = N int_0^inf ln(1 + S(f) / N) df,
+
+with no state-space approximation. Check: for an OU process,
+`S = 4 sigma^2 tau / (1 + (2 pi f tau)^2)`, the Kalman-Bucy Riccati gives
+`P = (R/tau)(sqrt(1 + 2 sigma^2 tau / R) - 1)` with two-sided `R = N/2`,
+equal to the integral (pinned at three SNRs), tending to
+`sqrt(sigma^2 N / tau)` at high SNR and to `sigma^2` as `N -> inf`. The
+tracker CRLB `C` holds for photons counted over the observability frame
+`T`, so `N = 2 C T` (two-sided `R = C T`), independent of `T`: this is
+what removes the cadence error of stepping an AR(1) at `T`.
+
+**Modes.** With pistons independent and identical across sub-apertures,
+every unit combination has PSD `S`, so the modes decouple in the eigenbasis
+of `N`; each gets the scalar MMSE at its eigenvalue and the covariance is
+rotated back. The common piston is unobservable and invisible to the null
+and gets zero. Independence ignores the spatial correlation between
+neighbouring sub-apertures.
+
+**Latency.** The estimate is applied a latency `L` later; the residual adds
+the structure function `2 int S (1 - cos 2 pi f L) df` (an upper-side
+estimate: the correlation with the filtering error is dropped). At 50 us
+this is 0.009 nm for NAYRA J = 5.
+
+**Bandwidth.** For slow averaging the residual's noise-equivalent bandwidth
+is `sum e_i^2 / sum S_e,i(0)`, the `sigma^2 / (2 f T)` convention of
+`physics.systematic_bandwidth`; it replaces the tracker's `f_3db` for the
+piston leg. The error density at DC is the causal filter's, not the
+smoother's. With `S + N = |G|^2`, `G` minimum phase and `G -> sqrt(N)` at
+high frequency, the causal filter is `H = 1 - sqrt(N)/G` (Bode & Shannon
+1950), so `|1 - H|^2 = N / (S + N)` and `e = (1 - H) x - H n` gives
+
+    S_e(0) = N S(0) / (S(0) + N) + N (1 - sqrt(N / (S(0) + N)))^2.
+
+The first term alone (the non-causal smoother) gives 9.54 Hz for a unit OU
+process with `tau = 1 s`, `N = 0.01`; the full expression gives the exact
+`a_cl / 4 = 5.00625 Hz` of `fiber_drift_kalman_bucy_residual` (pinned). The
+bandwidth is the OPD error's; a leak quadratic in OPD fluctuates up to twice
+as fast, so the piston leg is conservative. Every port gets the same piston
+bandwidth, and the leg is not forwarded when `auto_amplitude_servo_residual`
+is off.
+
+**Limitations on record.** Characterization reuses the detection chip's
+tracker information after retuning the chip. The pooled band transmissions
+are fixed at the J = 5 operating point, so the faint cells and the AO
+comparison cells carry 10 to 20% inconsistent pooled photons. A rank-deficient
+tracker has no finite covariance and falls back to a scalar RMS that skips
+the estimator; `ao_piston_residual.fringe_observability_estimator_bypassed`
+flags it. The latency term adds the unconditional structure function, which
+can exceed the prior for a weakly measured mode (the exact delayed result
+decays the filtered error); at 50 us it adds under 0.03 nm. Pistons are
+independent across sub-apertures; the frozen screen correlates nearest
+NAYRA neighbours at about 0.7, so their differential prior is overstated.
+
 ## Citations
 
 - Absil, O. et al. 2006, A&A 448, 787.
+- Bode, H. W. and Shannon, C. E. 1950, Proc. IRE 38, 417.
 - Bohm, M. et al. 2014, MNRAS 442, 2446.
 - Choquet, E. et al. 2014, A&A 569, A2.
 - Colavita, M. M. et al. 2013, PASP 125, 1226.
@@ -321,3 +421,32 @@ leaks nowhere.
 - Walter, A. B. et al. 2020, Proc. SPIE 11447.
 - Woillez, J. et al. 2012, Proc. SPIE 8445.
 - Yonezawa, H. et al. 2012, Science 337, 1514.
+- Yovits, M. C. and Jackson, J. L. 1955, IRE Natl. Conv. Rec. 3(4), 3.
+
+## Known limitations (review of 2026-12-04)
+
+Accepted for the final NAYRA runs, beyond the limitations on record above.
+
+- **Sibling band rates and responses.** The pooled sibling bands use
+  reference-cell multiples of the active chip's rates, and their rows reuse
+  the active chip's response. In the O2 iris comparison, where the active
+  coupling falls from about 0.81 to 0.08, unchanged ratios carry that
+  roughly tenfold loss into J and H. The chip-Fisher closed loop can also
+  clip recombined bands against one detector bank.
+- **Characterization design bin.** If characterization's design wavelength
+  differs from sensitivity's, the static field factors stay referenced to
+  sensitivity's bin. The retune then sees a different broadband
+  differential phase from the one requested. The shipped configs use the
+  same bin.
+- **Low-count information.** Below about one expected count per row, the
+  one-count variance floor makes the Fisher information scale as `T^2`. The
+  noise density `2 C T` then depends on the arbitrary diagnostic frame time
+  instead of being independent of it.
+- **Chromatic tracker latency.** The chromatic remainder tracker in
+  `characterization.spectro` uses the same unconditional latency structure
+  function. As measurement information goes to zero, it can exceed the
+  uncorrected prior.
+- **Pooled headline against active-band products.** The observability
+  headline pools bands, but the channel sweep and the nonlinear
+  reconstructions use the active band alone. Improving a sibling band can
+  move the headline without moving the matching sweep point.

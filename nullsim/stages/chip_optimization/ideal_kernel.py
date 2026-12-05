@@ -15,9 +15,11 @@ from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict, model_validator
 from pydantic import Field as PydanticField
 
+from nullsim.physics.offset_pointing import ModeAcceptance
 from nullsim.physics.clements import ClementsDecomposition, decompose_clements
 from nullsim.pipeline import BaseStage, SimulationState, register_stage
 from nullsim.stages._utils import (
+    mode_acceptance_from_state,
     mode_origin_positions_m,
     project_aperture_positions_for_pointing,
 )
@@ -144,6 +146,7 @@ class IdealKernelProjector(BaseStage):
             subaperture_shape=subaperture_shape,
             sector_bisector_angles_rad=sector_bisectors,
             sector_design_wavelength_m=sector_design_wl_m,
+            acceptance=mode_acceptance_from_state(state),
         )
         if rank > int(params.n_bright_ports):
             basis_label = (
@@ -168,6 +171,7 @@ class IdealKernelProjector(BaseStage):
             subaperture_shape=subaperture_shape,
             sector_bisector_angles_rad=sector_bisectors,
             sector_design_wavelength_m=sector_design_wl_m,
+            acceptance=mode_acceptance_from_state(state),
         )
         optimal_params, deployed_u_stack, rescales_per_wavelength = (
             _deployment_payload(u_matrix, params, len(wavelength_grid_um))
@@ -269,6 +273,7 @@ def _stellar_subspace_basis(
     subaperture_shape: Literal["circle", "sector"] = "circle",
     sector_bisector_angles_rad: NDArray[np.float64] | None = None,
     sector_design_wavelength_m: float | None = None,
+    acceptance: ModeAcceptance | None = None,
 ) -> tuple[NDArray[np.complex128], NDArray[np.float64], int]:
     if kernel_basis == "disk_eigenmodes":
         stack = _disk_eigenmode_field_stack(
@@ -280,6 +285,7 @@ def _stellar_subspace_basis(
             subaperture_shape=subaperture_shape,
             sector_bisector_angles_rad=sector_bisector_angles_rad,
             sector_design_wavelength_m=sector_design_wavelength_m,
+            acceptance=acceptance,
         )
     else:
         stack = _kernel_null_field_stack(
@@ -346,6 +352,7 @@ def _kernel_leakage_loss(
     subaperture_shape: Literal["circle", "sector"] = "circle",
     sector_bisector_angles_rad: NDArray[np.float64] | None = None,
     sector_design_wavelength_m: float | None = None,
+    acceptance: ModeAcceptance | None = None,
 ) -> float:
     if params.kernel_basis == "disk_eigenmodes":
         field_stack = _disk_eigenmode_field_stack(
@@ -357,6 +364,7 @@ def _kernel_leakage_loss(
             subaperture_shape=subaperture_shape,
             sector_bisector_angles_rad=sector_bisector_angles_rad,
             sector_design_wavelength_m=sector_design_wavelength_m,
+            acceptance=acceptance,
         )
     else:
         field_stack = _kernel_null_field_stack(

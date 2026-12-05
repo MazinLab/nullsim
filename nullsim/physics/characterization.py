@@ -35,6 +35,7 @@ from nullsim.physics.realized_null import (
     _validate_mode_group_indices,
     _validate_piston_covariance,
 )
+from nullsim.physics.offset_pointing import ModeAcceptance
 from nullsim.physics.ruilier_cassaing import angular_coupling_amplitude
 
 __all__ = [
@@ -223,8 +224,15 @@ def disk_sample_stellar_stack(
     sector_design_wavelength_m: float | None = None,
     n_radial: int = 21,
     n_pa: int = 16,
+    acceptance: ModeAcceptance | None = None,
 ) -> NDArray[np.complex128]:
     """Return stellar field rows representing the resolved host disk.
+
+    ``acceptance`` (circular sub-apertures) gives every disk point its own
+    coupled field ``ModeAcceptance.star_amplitude`` relative to the
+    star-centered coupled star (``base_amplitudes``), static star field
+    included; the on-axis row is the disk center's field. Without it the
+    on-axis row is ``base_amplitudes``.
 
     When ``disk_weighting == "physical"``, the rows are an exact factor of the
     uniform-disk coherence matrix ``C`` that ``spectro_disk_leak`` integrates
@@ -261,7 +269,11 @@ def disk_sample_stellar_stack(
     if positions.shape[0] != base.size or diameters.shape != base.shape:
         raise ValueError("positions_m, base_amplitudes, and sub_diameters_m mismatch.")
 
-    on_axis = base.astype(np.complex128)
+    on_axis = (
+        base.astype(np.complex128)
+        if acceptance is None
+        else base * acceptance.star_amplitude(0.0, 0.0, diameters, wavelength_m)
+    )
     on_axis_norm = float(np.linalg.norm(on_axis))
     sector_bisectors = (
         _resolve_sector_bisectors(base.size, sector_bisector_angles_rad)
@@ -294,6 +306,7 @@ def disk_sample_stellar_stack(
             subaperture_shape=subaperture_shape,
             sector_bisectors=sector_bisectors,
             sector_design_wavelength_m=sector_design_wavelength_m,
+            acceptance=acceptance,
         )
         return disk_coherence_rows(coherence, total_power=total_power)
 
@@ -319,7 +332,7 @@ def disk_sample_stellar_stack(
                     angular_coupling_amplitude(radius, diameters, wavelength_m),
                     dtype=np.float64,
                 )
-                if subaperture_shape != "sector"
+                if subaperture_shape != "sector" and acceptance is None
                 else None
             )
             for azimuth_index in range(n_azimuths):
@@ -335,6 +348,10 @@ def disk_sample_stellar_stack(
                             design_wavelength_m=sector_design_wavelength_m,
                         ),
                         dtype=np.complex128,
+                    )
+                elif acceptance is not None:
+                    amplitudes = base * acceptance.star_amplitude(
+                        radius * np.sin(angle), radius * np.cos(angle), diameters, wavelength_m
                     )
                 else:
                     amplitudes = circ_amplitudes
@@ -369,6 +386,7 @@ def _disk_leak_coherence_matrix_cached(
     subaperture_shape: Literal["circle", "sector"],
     bisectors_bytes: bytes | None,
     sector_design_wavelength_m: float | None = None,
+    acceptance: ModeAcceptance | None = None,
 ) -> NDArray[np.complex128]:
     """Cached ``(M, M)`` Hermitian coherence matrix for ``spectro_disk_leak``.
 
@@ -408,6 +426,13 @@ def _disk_leak_coherence_matrix_cached(
             dtype=np.complex128,
         )
         amplitudes = base * sector[:, :, inverse]
+    elif acceptance is not None:
+        amplitudes = base * acceptance.star_amplitude(
+            radius_rad[:, np.newaxis] * np.sin(pa_grid)[np.newaxis, :],
+            radius_rad[:, np.newaxis] * np.cos(pa_grid)[np.newaxis, :],
+            diameters,
+            wavelength_m,
+        )
     else:
         amplitudes = (
             base
@@ -444,6 +469,7 @@ def spectro_disk_leak(
     subaperture_shape: Literal["circle", "sector"] = "circle",
     sector_bisector_angles_rad: NDArray[np.float64] | Sequence[float] | None = None,
     sector_design_wavelength_m: float | None = None,
+    acceptance: ModeAcceptance | None = None,
 ) -> float:
     """Return PA-averaged disk leakage fraction into spectro ports."""
 
@@ -472,6 +498,7 @@ def spectro_disk_leak(
             else None
         ),
         sector_design_wavelength_m=sector_design_wavelength_m,
+        acceptance=acceptance,
     )
     u_s = np.asarray(unitary, dtype=np.complex128)[spectro_idx, :]
     return float(np.einsum("sm,mn,sn->", u_s, coherence, u_s.conj()).real)
@@ -489,6 +516,7 @@ def _disk_coherence_matrix(
     subaperture_shape: Literal["circle", "sector"],
     sector_bisectors: NDArray[np.float64] | None,
     sector_design_wavelength_m: float | None,
+    acceptance: ModeAcceptance | None = None,
 ) -> NDArray[np.complex128]:
     """Disk coherence ``C`` (normalized by ``sum(base^2)``) shared by the leak
     report and the physical optimizer rows, so both use one quadrature.
@@ -516,6 +544,7 @@ def _disk_coherence_matrix(
         subaperture_shape=subaperture_shape,
         sector_bisectors=sector_bisectors,
         sector_design_wavelength_m=sector_design_wavelength_m,
+        acceptance=acceptance,
     )
     args = key(int(n_radial), int(n_pa))
     coherence = _disk_leak_coherence_matrix_cached(*args)
@@ -546,6 +575,7 @@ def _disk_cache_key(
     subaperture_shape: Literal["circle", "sector"],
     sector_bisectors: NDArray[np.float64] | None,
     sector_design_wavelength_m: float | None,
+    acceptance: ModeAcceptance | None = None,
 ):
     """Hashable arguments of ``_disk_leak_coherence_matrix_cached`` for a grid."""
 
@@ -564,6 +594,7 @@ def _disk_cache_key(
         if sector_bisectors is None
         else np.ascontiguousarray(sector_bisectors, dtype=np.float64).tobytes(),
         None if sector_design_wavelength_m is None else float(sector_design_wavelength_m),
+        acceptance,
     )
     return lambda n_radial, n_pa: (*fixed, int(n_radial), int(n_pa), *tail)
 
@@ -648,6 +679,7 @@ def disk_quadrature_for_tolerance(
     sector_bisector_angles_rad: NDArray[np.float64] | Sequence[float] | None = None,
     sector_design_wavelength_m: float | None = None,
     max_refinements: int = 8,
+    acceptance: ModeAcceptance | None = None,
 ) -> tuple[int, int]:
     """Smallest ``(n_radial, n_pa)`` reached from the given grid, by refining
     the failing axis (``2 n_radial - 1`` or ``2 n_pa``), whose next refinement
@@ -675,6 +707,7 @@ def disk_quadrature_for_tolerance(
             else None
         ),
         sector_design_wavelength_m=sector_design_wavelength_m,
+        acceptance=acceptance,
     )
     n_r, n_p = int(n_radial), int(n_pa)
     if stellar_radius_mas <= 0.0:
@@ -778,6 +811,7 @@ def spectro_disk_leak_from_stack(
     subaperture_shape: Literal["circle", "sector"] = "circle",
     sector_bisector_angles_rad: NDArray[np.float64] | Sequence[float] | None = None,
     sector_design_wavelength_m: float | None = None,
+    acceptance: ModeAcceptance | None = None,
 ) -> tuple[float, NDArray[np.float64]]:
     """Return spectro disk leakage for an already deployed chromatic stack."""
 
@@ -800,6 +834,7 @@ def spectro_disk_leak_from_stack(
             subaperture_shape=subaperture_shape,
             sector_bisector_angles_rad=sector_bisector_angles_rad,
             sector_design_wavelength_m=sector_design_wavelength_m,
+            acceptance=acceptance,
         )
     return float(np.mean(leak_per_wl)), leak_per_wl
 
