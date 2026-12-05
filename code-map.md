@@ -459,9 +459,10 @@ Tests: `tests/outputs/test_outputs.py`, `test_end_to_end.py`, `test_paper.py`,
   packaged snapshot used by detection-space outputs (no host-star columns).
 - `nullsim/data/exoplanet_catalogs/nasa_exoplanet_archive_paperv3_corrected.csv`
   — the paperv3 rows plus `st_rad`, `st_mass`, and `st_spectype` from the
-  archive's pscomppars, and the Lalande 21185 (GJ 411) distance corrected
-  from its parallax. Used by `kilo_keck_6_upgraded.toml`, which records both
-  amendments.
+  archive's pscomppars, the Lalande 21185 (GJ 411) distance corrected
+  from its parallax, and 24 astrometric true masses replaced by the median of
+  their other published (Msini) masses. Used by `kilo_keck_6_upgraded.toml`,
+  which records all three amendments.
 - `nullsim/data/kilo_reference/*.json` — KILO reference data for plot
   overlays and calibration floors.
 - `nullsim/data/nayra_reference/*.json` — NAYRA E-ELT reference data
