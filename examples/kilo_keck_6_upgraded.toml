@@ -131,3 +131,11 @@ columns = ["st_rad", "st_mass", "st_spectype"]
 source_url = "https://exoplanetarchive.ipac.caltech.edu/TAP"
 query = "select pl_name,hostname,sy_dist,sy_jmag,st_rad,st_raderr1,st_raderr2,st_mass,st_spectype,st_teff from pscomppars where sy_dist is not null and sy_dist < 50 and pl_orbsmax is not null and sy_jmag is not null order by sy_dist"
 retrieval_date = "2026-12-03"
+
+[[catalog.exoplanets.amendments]]
+description = "Hand correction: pl_bmasse and pl_bmassj of 24 planets set to the median of the other published masses in the archive's ps table (all RV minimum masses). The composite table had adopted astrometric true-mass estimates (Kiefer et al. 2021; Benedict et al. 2022 for HD 160691 e), 100 to 400 times Msini, which a mass-radius relation turned into 11 Earth-radius giants."
+columns = ["pl_bmasse", "pl_bmassj"]
+rows = ["BD-06 1339 b", "BD-08 2823 b", "HD 10180 c", "HD 10180 d", "HD 10180 g", "HD 125595 b", "HD 160691 e", "HD 176986 b", "HD 176986 c", "HD 181433 b", "HD 181433 c", "HD 215152 b", "HD 215152 c", "HD 215152 d", "HD 215152 e", "HD 215497 b", "HD 40307 b", "HD 40307 c", "HD 40307 d", "HD 7199 b", "HD 7924 b", "HD 7924 c", "HD 7924 d", "HIP 57274 b"]
+source_url = "https://exoplanetarchive.ipac.caltech.edu/TAP"
+query = "select pl_name,pl_bmasse,pl_bmassprov,pl_rade,pl_refname from ps where pl_name in (the 24 rows)"
+retrieval_date = "2026-12-04"
