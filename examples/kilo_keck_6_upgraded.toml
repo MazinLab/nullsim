@@ -25,6 +25,10 @@
 #     per-port MKID-response matched-filter / Rank1DC diagnostics.
 #   - Equal-area physical disk quadrature for characterization mode and
 #     single-Stokes azimuthal-Q (recover_both_qu = false) PDI stage.
+#   - Every characterization number behind the AWG (broadband_through_awg,
+#     2026-12-08): the 0.7 AWG throughput on the broadband SNR, the curve,
+#     and the survey's characterization PDI, not only on the cross
+#     correlation.
 #
 # Subapertures are the baseline's inscribed 3.14 m circles. The 6-sector Keck
 # pupil slicing option (1.43x effective area, 1.37x with a 4% slicer loss) is
@@ -91,15 +95,22 @@ n_spectral_channels = 4
 # cap convention).
 tracker_count_rate_cap_hz_per_channel = 2.0e8
 
+# The spectro port always feeds the on-chip AWG (2026-12-08): its throughput
+# (awg_throughput = 0.7, inherited on characterization) is charged to the
+# broadband characterization SNR, the curve, and the survey's PDI, as the
+# cross correlation already charged it. The retune does not see it.
 [[pipeline.stages]]
 id = "characterization"
 disk_weighting = "physical"
 disk_n_azimuths = 6
+broadband_through_awg = true
 
 [[pipeline.stages]]
 id = "characterization_curve"
 disk_weighting = "physical"
 disk_n_azimuths = 6
+awg_throughput = 0.7
+broadband_through_awg = true
 
 [[pipeline.stages]]
 id = "pdi"
