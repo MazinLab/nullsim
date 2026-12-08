@@ -598,8 +598,8 @@ Reference/instrument configs in the root of `examples/`:
   Taylor values divided by 4), and the chip and both characterization stages
   run restarts with `n_workers = 5`.
 - `examples/kilo_keck_6_upgraded.toml` — upgraded KILO design extending
-  `kilo_keck_6.toml` (inherits `disk_coherence`): unequal coarse delay-line
-  loss, 10% photometric tap, minimal-branch start, 4-channel AWG tracker,
+  `kilo_keck_6.toml` (inherits `disk_coherence`): 2 dB delay stack loss on
+  both telescopes, 10% photometric tap, minimal-branch start, 4-channel AWG tracker,
   SNSPD tracker QE, Kalman-Bucy projected fiber tracking with the chip-Fisher
   CRLB, single-Stokes PDI, and the corrected catalog. Subapertures stay
   circular. Sector slicing is documented in the header but off. Fiber
