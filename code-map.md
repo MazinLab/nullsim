@@ -287,6 +287,23 @@ Contract notes (subtleties that are easy to get wrong):
   effective null (the published leakage-rate keys are debug-report inputs)
   and applies `nsc_systematic_reduction` only to the null-instability
   systematic term, not mean-leakage photon noise.
+- Spectrograph throughput on the broadband characterization numbers.
+  `broadband_through_awg` (default false, on both characterization stages;
+  `characterization.detection_curve` gains its own `awg_throughput` for it)
+  charges `awg_throughput` to every optical term of the broadband SNR: `S`,
+  `B`, `Sky` by the throughput, `systematic_var`, `leakage_drift_var`, and
+  `static_speckle_drift_var` by its square, and so `snr`, `snr_per_anchor`,
+  and `contrast_5sigma`. Under `spectrograph = "mkid"` it also charges the
+  per-bin SNR and max R (an AWG always charges those). Dark counts are not
+  charged. Every published rate, throughput, and leak fraction stays before
+  the spectrograph, which keeps `characterization.hdc_ccf` (built on the
+  already charged `awg_total_*`) from paying twice. Both stages publish
+  `broadband_through_awg` and `broadband_optical_throughput`, and the
+  spectro stage `integration_time_s`. `outputs/paper.py` reads
+  `broadband_optical_throughput` (curve first, then spectro, else 1) when it
+  reprices `char_snr_4h`, records it as `char_broadband_throughput`, and
+  charges it to the characterization PDI's planet, leak, and sky. The
+  retune never sees it.
 - `leakage_drift_fraction` / `leakage_drift_correlation_time_s` (on
   `performance.standard` and both characterization stages) add a slow OU
   drift variance beside `systematic_var`, which keeps its meaning; NSC does
@@ -620,8 +637,9 @@ Reference/instrument configs in the root of `examples/`:
   SNSPD tracker QE, Kalman-Bucy projected fiber tracking with the chip-Fisher
   CRLB, single-Stokes PDI, and the corrected catalog. The optimizer's
   observability terms and the chip-Fisher CRLB see the resolved star
-  (`observability_source`, `fiber_crlb_source = "disk"`). Subapertures stay
-  circular. Sector slicing is documented in the header but off. Fiber
+  (`observability_source`, `fiber_crlb_source = "disk"`). Every
+  characterization number is behind the 0.7 AWG (`broadband_through_awg` on
+  both characterization stages). Subapertures stay circular. Sector slicing is documented in the header but off. Fiber
   metrology is commented out.
 - `examples/kilo_keck_6_honest.toml` — kilo_keck_6 with three conservative
   conventions: chromatic coupling rolloff, segment-gap fill fraction, and

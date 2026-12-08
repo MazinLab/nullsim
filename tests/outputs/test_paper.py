@@ -883,6 +883,51 @@ def test_char_pdi_charges_spectro_port_background(
     assert characterization["dark_rate_hz_per_port_per_arm"] == pytest.approx(1.0)
 
 
+def test_char_pdi_charges_the_broadband_spectrograph_throughput(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The survey's characterization rates are before the spectrograph; the
+    characterization PDI charges char_broadband_throughput (0.5) to the
+    planet, the leak, and the sky, as the broadband SNR did, but not to dark
+    or to detection mode."""
+
+    import nullsim.physics.pdi as pdi
+    from nullsim.outputs.paper import _pdi_row
+
+    calls: list[dict[str, object]] = []
+
+    def fake_signal_to_noise_pdi(**kwargs: object) -> float:
+        calls.append(kwargs)
+        return 1.0
+
+    monkeypatch.setattr(pdi, "signal_to_noise_pdi", fake_signal_to_noise_pdi)
+    row = {
+        "name": "p",
+        "radius_rearth": 10.0,
+        "planet_signal_rate_dark": 4.0,
+        "leakage_rate_dark": 100.0,
+        "sky_rate_per_dark_port": 9.0,
+        "char_planet_signal_rate": 1.0,
+        "char_leakage_rate": 10.0,
+        "char_n_spectro_ports": 3,
+        "char_sky_rate_per_spectro_port": 4.0,
+        "char_dark_rate_per_spectro_port": 2.0,
+    }
+    collection = _collection(_config(), _state(), tmp_path)
+    _pdi_row(row, collection)
+    out = _pdi_row({**row, "char_broadband_throughput": 0.5}, collection)
+
+    det_off, char_off, det_on, char_on = calls
+    assert det_on == det_off
+    for key in ("planet_rate_total_hz", "stellar_leakage_rate_total_hz",
+                "sky_rate_hz_per_dark_port_per_arm"):
+        assert char_on[key] == pytest.approx(0.5 * char_off[key]), key
+    assert char_on["dark_rate_hz_per_port_per_arm"] == char_off["dark_rate_hz_per_port_per_arm"]
+    assert out["char_leakage_rate_pdi"] == pytest.approx(0.5 * 10.0 * (
+        char_off["stellar_leakage_rate_total_hz"] / 10.0
+    ))
+
+
 def test_survey_rows_rescale_borrowed_char_floor_and_flag_rows(
     tmp_path: Path,
 ) -> None:

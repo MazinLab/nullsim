@@ -2361,3 +2361,173 @@ def test_offset_terms_declare_their_wavefront_read_and_a_valid_seed(tmp_path: Pa
         assert "wavefront" in consumed_state_keys(stage)
     with pytest.raises(ValidationError):
         SpectroCharacterization.Params(**base, static_speckle_seed=-1)
+
+
+def _with_integration_time(state: SimulationState, integration_time_s: float) -> SimulationState:
+    components = dict(state.results.components)
+    components["detector.mkid"] = {
+        **components["detector.mkid"], "integration_time_s": integration_time_s,
+    }
+    return replace(state, results=replace(state.results, components=components))
+
+
+def _awg_charged_pair(
+    tmp_path: Path, state: SimulationState, **overrides: object
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The spectro payload with the AWG (throughput 0.5) off and on the
+    broadband path."""
+
+    return tuple(  # type: ignore[return-value]
+        _spectro_stage(
+            tmp_path, awg_throughput=0.5, broadband_through_awg=on, **overrides,
+        ).apply(state).results.components["characterization.spectro"]
+        for on in (False, True)
+    )
+
+
+def test_broadband_through_awg_charges_every_optical_term_but_dark(tmp_path: Path) -> None:
+    """Signal, leak, and sky counts carry the AWG throughput, the systematic
+    and drift variances its square; dark counts, the published rates, the
+    retuned chip, and the AWG spectrum do not move. Off, the counts are the
+    pre-spectrograph rates times the integration time."""
+
+    off, on = _awg_charged_pair(
+        tmp_path,
+        _state(),
+        n_sky_background_hz=50.0,
+        n_dark_count_hz=3.0,
+        residual_speckle_stability_factor=0.1,
+        leakage_drift_fraction=0.05,
+    )
+
+    for key in ("planet_signal_rate_hz", "leakage_rate_hz", "sky_rate_hz_per_spectro_port",
+                "eps_systematic", "servo_bw_hz", "max_spectral_resolution",
+                "awg_total_planet_rate_hz", "awg_total_leakage_rate_hz", "D"):
+        assert on[key] == off[key], key
+    np.testing.assert_array_equal(on["optimal_chip_params"], off["optimal_chip_params"])
+    for key in ("S", "B", "Sky"):
+        assert on[key] == pytest.approx(0.5 * off[key], rel=1e-12), key
+    for key in ("systematic_var", "leakage_drift_var"):
+        assert off[key] > 0.0
+        assert on[key] == pytest.approx(0.25 * off[key], rel=1e-12), key
+    noise = sum(on[k] for k in ("S", "B", "D", "Sky", "systematic_var", "leakage_drift_var"))
+    assert on["snr"] == pytest.approx(on["S"] / math.sqrt(noise), rel=1e-12)
+    # The drift-limited ceiling S / sqrt(drift variance) is a ratio of
+    # optical terms: the throughput cancels.
+    assert on["S"] / math.sqrt(on["leakage_drift_var"]) == pytest.approx(
+        off["S"] / math.sqrt(off["leakage_drift_var"]), rel=1e-12
+    )
+    assert (off["broadband_through_awg"], off["broadband_optical_throughput"]) == (False, 1.0)
+    assert (on["broadband_through_awg"], on["broadband_optical_throughput"]) == (True, 0.5)
+    assert on["integration_time_s"] == off["integration_time_s"] == 100.0
+    assert off["S"] == pytest.approx(off["planet_signal_rate_hz"] * 100.0, rel=1e-12)
+
+
+def test_broadband_through_awg_scales_photon_limited_mkid_snr_by_sqrt_throughput(
+    tmp_path: Path,
+) -> None:
+    """With only photon noise every SNR, broadband and per MKID bin, falls by
+    sqrt(0.5); the SNR-limited resolving power falls with it."""
+
+    state = _state()
+    components = dict(state.results.components)
+    components["detector.mkid"] = {
+        **components["detector.mkid"], "resolving_power_ref": 30.0, "lambda_ref_um": 1.0,
+    }
+    state = replace(
+        state,
+        scene=replace(state.scene, planet_contrast=1.0e-4),
+        results=Results(components=components),
+    )
+    off, on = _awg_charged_pair(tmp_path, state, spectrograph="mkid")
+
+    assert on["snr"] == pytest.approx(math.sqrt(0.5) * off["snr"], rel=1e-12)
+    assert on["mkid_snr_per_bin"] == pytest.approx(
+        math.sqrt(0.5) * off["mkid_snr_per_bin"], rel=1e-12
+    )
+    assert on["max_spectral_resolution_snr_limited"] < off["max_spectral_resolution_snr_limited"]
+
+
+def _curve_stage(tmp_path: Path, **overrides: object) -> CharacterizationDetectionCurve:
+    params: dict[str, object] = {
+        "n_modes": 2,
+        "n_bright_ports": 1,
+        "n_dark_ports": 0,
+        "n_spectro_ports": 1,
+        "null_floor": 1.0,
+        "n_anchors": 2,
+        "separation_min_mas": 1.0,
+        "separation_max_mas": 2.0,
+        "n_restarts": 1,
+        "max_iter": 80,
+        "seed": 0,
+        "backend": "scipy",
+    }
+    params.update(overrides)
+    return CharacterizationDetectionCurve(params=params, context=_context(tmp_path))
+
+
+def test_curve_broadband_through_awg_charges_snr_and_contrast(tmp_path: Path) -> None:
+    """Photon limited, each anchor's SNR falls by sqrt(0.5), and its 5 sigma
+    contrast c solves S^2 = 25 (S + B) with S and B behind the AWG."""
+
+    off, on = (
+        _curve_stage(tmp_path, awg_throughput=0.5, broadband_through_awg=flag)
+        .apply(_state()).results.components["characterization.detection_curve"]
+        for flag in (False, True)
+    )
+
+    for key in ("spectro_throughput_per_anchor", "leakage_rate_hz_per_anchor"):
+        np.testing.assert_array_equal(on[key], off[key])
+    np.testing.assert_allclose(on["snr_per_anchor"], math.sqrt(0.5) * off["snr_per_anchor"], rtol=1e-12)
+    t = on["integration_time_s"]
+    signal = 0.5 * on["detected_stellar_rate_hz"] * on["contrast_5sigma"] * on["spectro_throughput_per_anchor"] * t
+    leak = 0.5 * on["leakage_rate_hz_per_anchor"] * t
+    np.testing.assert_allclose(signal**2 / (signal + leak), 25.0, rtol=1e-9)
+    assert np.all(on["contrast_5sigma"] > off["contrast_5sigma"])
+    assert (on["broadband_through_awg"], on["broadband_optical_throughput"]) == (True, 0.5)
+
+
+def test_survey_writer_reproduces_stage_snr_behind_the_awg(tmp_path: Path) -> None:
+    """outputs/paper.py reprices a planet from the published payloads at 4 h.
+    At the cell's own conditions (its planet rate, 4 h) it must return the
+    stage's SNR, AWG throughput included: from the spectro scalars with sky,
+    dark, a systematic, and drift, and from the curve at an anchor. Leak
+    photon noise leads the budget, so a throughput left out shows (a
+    systematic-limited SNR would hide it)."""
+
+    from nullsim.outputs.paper import _characterization_rates_for_planet
+
+    state = _with_integration_time(_state(), 14_400.0)
+    state = replace(state, scene=replace(state.scene, planet_contrast=1.0e-4))
+    budget = {
+        "awg_throughput": 0.7, "broadband_through_awg": True, "n_sky_background_hz": 50.0,
+        "residual_speckle_stability_factor": 1.0e-3, "leakage_drift_fraction": 1.0e-5,
+    }
+    spectro = _spectro_stage(
+        tmp_path, spectrograph="awg", n_dark_count_hz=3.0, **budget,
+    ).apply(state).results.components["characterization.spectro"]
+    design = int(np.argmin(np.abs(np.asarray(spectro["wavelengths_m"]) - spectro["band_lambda_m"])))
+    # The survey prices the planet with the design-bin throughput; pick the
+    # contrast that gives the stage's band planet rate.
+    contrast = spectro["planet_signal_rate_hz"] / (
+        spectro["detected_stellar_rate_hz"] * spectro["spectro_throughput"]
+        * spectro["spectro_planet_to_star_ratio_per_wavelength"][design]
+    )
+    common = {"record": None, "planet_separation_mas": 10.0,
+              "fallback_planet_rate_hz": 0.0, "fallback_leakage_rate_hz": 0.0}
+    planet, leak, snr, _ = _characterization_rates_for_planet(
+        char=spectro, planet_contrast=contrast, **common,
+    )
+    assert (planet, leak) == pytest.approx(
+        (spectro["planet_signal_rate_hz"], spectro["leakage_rate_hz"]), rel=1e-12
+    )
+    assert snr == pytest.approx(spectro["snr"], rel=1e-9)
+
+    assert spectro["B"] > max(spectro[k] for k in ("S", "D", "Sky", "systematic_var"))
+    curve = _curve_stage(tmp_path, **budget).apply(state).results.components["characterization.detection_curve"]
+    _, _, snr, _ = _characterization_rates_for_planet(
+        char=None, char_curve=curve, planet_contrast=state.scene.planet_contrast,
+        **{**common, "planet_separation_mas": float(curve["separations_mas"][0])},
+    )
+    assert snr == pytest.approx(curve["snr_per_anchor"][0], rel=1e-9)

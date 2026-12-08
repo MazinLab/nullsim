@@ -364,6 +364,35 @@ def test_hdc_ccf_normalizes_to_awg_detected_rates(tmp_path: Path) -> None:
     assert float(lossy_payload["ccf_snr"]) < float(full_payload["ccf_snr"])
 
 
+def test_hdc_ccf_is_unchanged_by_broadband_through_awg(tmp_path: Path) -> None:
+    """With characterization.spectro's broadband_through_awg the counts S, B,
+    and Sky carry the AWG throughput and the systematic variance its square;
+    the rates and awg_total_* do not change, and the integration time is
+    published. The CCF budget comes from the AWG totals (already charged), so
+    it is not charged twice: the payload without the option gives the
+    identical result."""
+
+    legacy = _spectro_payload(awg_throughput=0.5)
+    charged = {
+        **legacy,
+        **{key: 0.5 * float(legacy[key]) for key in ("S", "B", "Sky")},  # type: ignore[arg-type]
+        "systematic_var": 0.25 * float(legacy["systematic_var"]),  # type: ignore[arg-type]
+        "integration_time_s": _INTEGRATION_TIME_S,
+        "broadband_through_awg": True,
+        "broadband_optical_throughput": 0.5,
+    }
+
+    def ccf(spectro: dict[str, object]) -> dict[str, object]:
+        state = _state(with_spectro=False)
+        state = replace(
+            state, results=state.results.add_component("characterization.spectro", spectro)
+        )
+        stage = _stage(_context(tmp_path), snr_vs_r_points=0, rv_scan_points=0)
+        return stage.apply(state).results.components["characterization.hdc_ccf"]
+
+    np.testing.assert_equal(ccf(charged), ccf(legacy))
+
+
 def test_hdc_ccf_zero_awg_throughput_gives_no_signal(tmp_path: Path) -> None:
     result = _stage(
         _context(tmp_path), snr_vs_r_points=0, rv_scan_points=0

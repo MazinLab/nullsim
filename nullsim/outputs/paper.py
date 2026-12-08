@@ -2263,8 +2263,11 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
                 char, "spectro_null_depth", default=0.0
             ),
             "char_dark_null_depth": _first_float(char, "dark_null_depth", default=0.0),
+            # Rates before the spectrograph; the SNR and the characterization
+            # PDI charge char_broadband_throughput to every optical term.
             "char_planet_signal_rate": float(char_planet),
             "char_leakage_rate": float(char_leakage),
+            "char_broadband_throughput": _broadband_throughput(char_curve, char),
             # At the host's diameter when star_disk_source says so.
             "char_disk_leak": _first_float(
                 char, "spectro_band_disk_leak", "spectro_disk_leak", default=0.0
@@ -2459,6 +2462,7 @@ def _exoplanet_table_columns() -> list[str]:
         "char_dark_null_depth",
         "char_planet_signal_rate",
         "char_leakage_rate",
+        "char_broadband_throughput",
         "char_disk_leak",
         "char_design_disk_leak",
         "char_spectro_leak_fraction",
@@ -2789,10 +2793,16 @@ def _pdi_row(row: dict[str, Any], collection: RunCollection) -> dict[str, Any] |
     char_leakage_raw = row.get("char_leakage_rate")
     planet = planet_raw * scale
     leakage = leakage_raw * scale
-    char_planet = scale * float(
+    # The spectrograph's throughput on the characterization port, as the
+    # broadband characterization SNR charged it (1 on the detection fallback).
+    char_optical = (
+        1.0 if char_planet_raw is None or row.get("char_broadband_throughput") is None
+        else float(row["char_broadband_throughput"])
+    )
+    char_planet = scale * char_optical * float(
         planet_raw if char_planet_raw is None else char_planet_raw
     )
-    char_leakage = scale * float(
+    char_leakage = scale * char_optical * float(
         leakage_raw if char_leakage_raw is None else char_leakage_raw
     )
     sky = float(row.get("sky_rate_per_dark_port") or 0.0)
@@ -2873,7 +2883,9 @@ def _pdi_row(row: dict[str, Any], collection: RunCollection) -> dict[str, Any] |
         # arm-total sky and the per-port dark are split evenly across the arms.
         n_spectro = int(row.get("char_n_spectro_ports") or 0)
         if n_spectro > 0:
-            char_sky_arm = 0.5 * float(row.get("char_sky_rate_per_spectro_port") or 0.0)
+            char_sky_arm = 0.5 * char_optical * float(
+                row.get("char_sky_rate_per_spectro_port") or 0.0
+            )
             char_dark_arm = 0.5 * float(row.get("char_dark_rate_per_spectro_port") or 0.0)
             snr_char = _signal_to_noise_pdi_rates(
                 char_planet,
@@ -4480,11 +4492,27 @@ def _char_drift(
 
 
 def _awg_throughput(char: Mapping[str, Any] | None) -> float:
-    """AWG optical throughput of a ``characterization.spectro`` payload, else 1."""
+    """Optical throughput ``characterization.spectro`` charged to its per-bin
+    SNR: the AWG's in AWG mode or under ``broadband_through_awg``, else 1."""
 
-    if char is None or char.get("spectrograph") != "awg":
+    if char is None:
         return 1.0
-    return _first_float(char.get("awg"), "throughput", default=1.0)
+    if char.get("spectrograph") == "awg":
+        return _first_float(char.get("awg"), "throughput", default=1.0)
+    return _first_float(char, "broadband_optical_throughput", default=1.0)
+
+
+def _broadband_throughput(
+    char_curve: Mapping[str, Any] | None,
+    char: Mapping[str, Any] | None,
+) -> float:
+    """Optical throughput the characterization stages charged to every
+    optical term of their broadband SNR (``broadband_through_awg``): curve
+    payload first, then spectro, 1 for payloads that predate it. The rates
+    they publish are before it."""
+
+    key = "broadband_optical_throughput"
+    return _first_float(char_curve, key, default=_first_float(char, key, default=1.0))
 
 
 def _characterization_rates_for_planet(
@@ -4502,7 +4530,11 @@ def _characterization_rates_for_planet(
     char_meta_record: RunRecord | None = None,
     host_stellar_rate_scale: float | None = None,
 ) -> tuple[float, float, float, float]:
-    """Return (planet_rate_hz, leakage_rate_hz, char_snr, char_max_R)."""
+    """Return (planet_rate_hz, leakage_rate_hz, char_snr, char_max_R).
+
+    The rates are before the spectrograph, as the stages publish them; the
+    SNR charges ``_broadband_throughput`` to every optical term.
+    """
 
     effective_host = record if host_record is None else host_record
     effective_char_meta = (
@@ -4629,11 +4661,12 @@ def _characterization_rates_for_planet(
     )
     from nullsim.stages.performance.standard import _compute_snr
 
+    optical = _broadband_throughput(None, char)
     snr = _compute_snr(
-        planet_rate_hz=planet_rate_hz,
-        leakage_rate_hz=leakage_rate_hz,
+        planet_rate_hz=optical * planet_rate_hz,
+        leakage_rate_hz=optical * leakage_rate_hz,
         dark_rate_hz_per_port=dark_rate_hz_per_port,
-        sky_rate_hz_per_port=sky_rate_hz_per_port,
+        sky_rate_hz_per_port=optical * sky_rate_hz_per_port,
         n_dark_ports=n_spectro_ports,
         integration_time_s=integration_time_s,
         eps=eps_systematic,
@@ -4819,11 +4852,12 @@ def _characterization_curve_estimate_for_planet(
     )
     from nullsim.stages.performance.standard import _compute_snr
 
+    optical = _broadband_throughput(char_curve, char)
     snr = _compute_snr(
-        planet_rate_hz=planet_rate_hz,
-        leakage_rate_hz=leakage_rate_hz,
+        planet_rate_hz=optical * planet_rate_hz,
+        leakage_rate_hz=optical * leakage_rate_hz,
         dark_rate_hz_per_port=dark_rate_hz_per_port,
-        sky_rate_hz_per_port=sky_rate_hz_per_port,
+        sky_rate_hz_per_port=optical * sky_rate_hz_per_port,
         n_dark_ports=n_spectro_ports,
         integration_time_s=integration_time_s,
         eps=eps_systematic,

@@ -47,6 +47,7 @@ from nullsim.stages.characterization.spectro import (
     _RAD_PER_MAS,
     _arm_combined_with_index,
     _band_evaluated_spectro_metrics,
+    _broadband_optical_throughput,
     _characterization_wavelength_grid,
     _detected_stellar_rate_by_wavelength_hz,
     _candidate_valid,
@@ -198,6 +199,11 @@ class CharacterizationDetectionCurve(BaseStage):
         n_sky_background_hz: float = PydanticField(default=0.0, ge=0.0)
         with_fringe_tracking: bool = True
         default_servo_bw_hz: float = PydanticField(default=2000.0, gt=0.0)
+        # As in characterization.spectro: with broadband_through_awg every
+        # optical term of each anchor's SNR and contrast carries
+        # awg_throughput; dark counts do not. Set both as on that stage.
+        awg_throughput: float = PydanticField(default=1.0, ge=0.0, le=1.0)
+        broadband_through_awg: bool = False
 
         # Skip cells whose J-mag is in this set (treat the stage as a
         # no-op for those cells). Lets the user run a J-mag sweep but
@@ -789,11 +795,12 @@ class CharacterizationDetectionCurve(BaseStage):
                 planet_rate_per_unit_contrast_hz
                 * float(state.scene.planet_contrast or 0.0)
             )
+            optical = _broadband_optical_throughput(params)
             snr_payload = _compute_snr(
-                planet_rate_hz=planet_rate_hz,
-                leakage_rate_hz=leakage_rate_hz,
+                planet_rate_hz=optical * planet_rate_hz,
+                leakage_rate_hz=optical * leakage_rate_hz,
                 dark_rate_hz_per_port=params.n_dark_count_hz * n_pol_arms,
-                sky_rate_hz_per_port=sky_rate_hz_per_spectro_port,
+                sky_rate_hz_per_port=optical * sky_rate_hz_per_spectro_port,
                 n_dark_ports=params.n_spectro_ports,
                 integration_time_s=integration_time_s,
                 eps=eps_systematic,
@@ -823,9 +830,9 @@ class CharacterizationDetectionCurve(BaseStage):
                 separations_mas=(float(sep_mas),),
                 bright_rate_hz=detected_stellar_rate_hz,
                 stellar_rate_hz=detected_stellar_rate_hz,
-                leakage_rate_hz=leakage_rate_hz,
+                leakage_rate_hz=optical * leakage_rate_hz,
                 dark_rate_hz_per_port=params.n_dark_count_hz * n_pol_arms,
-                sky_rate_hz_per_port=sky_rate_hz_per_spectro_port,
+                sky_rate_hz_per_port=optical * sky_rate_hz_per_spectro_port,
                 n_dark_ports=params.n_spectro_ports,
                 integration_time_s=integration_time_s,
                 eps=eps_systematic,
@@ -834,7 +841,7 @@ class CharacterizationDetectionCurve(BaseStage):
                 static_variance_fraction=anchor_static_var_frac,
                 fast_servo_bw_hz=anchor_fast_bw_hz,
                 target_snr=params.target_snr,
-                planet_throughput_per_sep=(effective_throughput,),
+                planet_throughput_per_sep=(optical * effective_throughput,),
                 drift_eps=float(params.leakage_drift_fraction),
                 drift_correlation_time_s=float(
                     params.leakage_drift_correlation_time_s
@@ -1049,6 +1056,10 @@ class CharacterizationDetectionCurve(BaseStage):
                 detected_stellar_rate_by_wavelength_hz.astype(np.float64, copy=True)
             ),
             "integration_time_s": integration_time_s,
+            # Rates, throughputs, and leak fractions are pre-spectrograph;
+            # snr_per_anchor and contrast_5sigma carry this on every optical term.
+            "broadband_through_awg": bool(params.broadband_through_awg),
+            "broadband_optical_throughput": _broadband_optical_throughput(params),
             "band_lambda_m": float(wl_design_m),
             "band_bandwidth_m": float(band_bandwidth_m),
             "wavelengths_m": tuple(float(w) for w in wavelengths_m),

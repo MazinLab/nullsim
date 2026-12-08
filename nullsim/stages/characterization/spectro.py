@@ -198,6 +198,13 @@ class SpectroCharacterization(BaseStage):
         resolving_power_floor: float = PydanticField(default=1.0, gt=0.0)
         awg_resolving_power: float | None = PydanticField(default=None, gt=0.0)
         awg_throughput: float = PydanticField(default=1.0, ge=0.0, le=1.0)
+        # Every photon on the spectro port passes the AWG before detection:
+        # awg_throughput also charges the broadband SNR terms (S, B, Sky, the
+        # systematic and drift variances) and, under spectrograph = "mkid",
+        # the per-bin SNR and max R. Dark counts are not charged. The
+        # published rates stay pre-spectrograph (characterization.hdc_ccf
+        # applies the AWG itself).
+        broadband_through_awg: bool = False
         awg_free_spectral_range_fraction: float = PydanticField(
             default=1.0,
             gt=0.0,
@@ -1154,11 +1161,12 @@ class SpectroCharacterization(BaseStage):
             u_stack=u_stack,
             spectro_idx=spectro_idx,
         )
+        optical = _broadband_optical_throughput(params)
         snr_breakdown = _compute_snr(
-            planet_rate_hz=planet_signal_rate_hz,
-            leakage_rate_hz=leakage_rate_hz,
+            planet_rate_hz=optical * planet_signal_rate_hz,
+            leakage_rate_hz=optical * leakage_rate_hz,
             dark_rate_hz_per_port=params.n_dark_count_hz * n_pol_arms,
-            sky_rate_hz_per_port=sky_rate_hz_per_spectro_port,
+            sky_rate_hz_per_port=optical * sky_rate_hz_per_spectro_port,
             n_dark_ports=params.n_spectro_ports,
             integration_time_s=float(detector["integration_time_s"]),
             eps=eps_systematic,
@@ -1178,7 +1186,8 @@ class SpectroCharacterization(BaseStage):
             # and characterization.hdc_ccf see only the configured drift.
             speckle_drift_var = leakage_drift_variance(
                 drift_fraction=1.0,
-                leakage_rate_hz=float(rate_weights @ extra_static["drift"])
+                leakage_rate_hz=optical
+                * float(rate_weights @ extra_static["drift"])
                 * detected_stellar_rate_hz,
                 integration_time_s=float(detector["integration_time_s"]),
                 correlation_time_s=float(params.calibration_time_s),
@@ -1406,6 +1415,12 @@ class SpectroCharacterization(BaseStage):
             "detected_stellar_rate_by_wavelength_hz": (
                 detected_stellar_rate_by_wavelength_hz.astype(np.float64, copy=True)
             ),
+            # The rates above are pre-spectrograph. The SNR terms below carry
+            # broadband_optical_throughput (awg_throughput when
+            # broadband_through_awg, else 1) on every optical term.
+            "broadband_through_awg": bool(params.broadband_through_awg),
+            "broadband_optical_throughput": float(optical),
+            "integration_time_s": integration_time_s,
             "snr": float(snr_breakdown["snr"]),
             "S": float(snr_breakdown["S"]),
             "B": float(snr_breakdown["B"]),
@@ -2345,9 +2360,7 @@ def _snr_limited_max_spectral_resolution(
     return max_spectral_resolution(
         planet_rate_total_hz=planet_signal_rate_hz,
         leakage_rate_total_hz=leakage_rate_hz,
-        spectro_throughput=(
-            params.awg_throughput if params.spectrograph == "awg" else 1.0
-        ),
+        spectro_throughput=_per_bin_optical_throughput(params),
         band_lambda_m=wl_design_m,
         band_bandwidth_m=band_bandwidth_m,
         integration_time_s=integration_time_s,
@@ -2369,6 +2382,21 @@ def _snr_limited_max_spectral_resolution(
         leakage_drift_fraction=params.leakage_drift_fraction,
         leakage_drift_correlation_time_s=params.leakage_drift_correlation_time_s,
     )
+
+
+def _broadband_optical_throughput(params: Any) -> float:
+    """Optical throughput between the spectro port and its detector charged
+    to the broadband SNR: the AWG's when every photon passes it."""
+
+    return float(params.awg_throughput) if params.broadband_through_awg else 1.0
+
+
+def _per_bin_optical_throughput(params: SpectroCharacterization.Params) -> float:
+    """The same for the per-bin SNR and max R: an AWG always charges it."""
+
+    if params.spectrograph == "awg":
+        return float(params.awg_throughput)
+    return _broadband_optical_throughput(params)
 
 
 def _servo_bw_hz(
@@ -4137,7 +4165,7 @@ def _mkid_spectrograph_payload(
     mkid_snr_per_bin = per_bin_snr(
         planet_rate_total_hz=planet_signal_rate_hz,
         leakage_rate_total_hz=leakage_rate_hz,
-        spectro_throughput=1.0,
+        spectro_throughput=_per_bin_optical_throughput(params),
         band_lambda_m=wl_design_m,
         band_bandwidth_m=band_bandwidth_m,
         resolving_power=mkid_r,

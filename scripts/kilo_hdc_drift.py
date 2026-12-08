@@ -11,7 +11,9 @@ it), the chip objective weights of the survey's cell at or above that diameter
 its separation a/d and quadrature contrast. It then evaluates the 4 h spectro
 port SNR three ways as a function of the leakage drift fraction eps_d:
 
-- broadband, no drift: the integrated spectro port SNR of the submitted paper;
+- broadband, no drift: the integrated spectro port SNR, behind the AWG's
+  throughput like the CCF (``broadband_through_awg``; the submitted paper's
+  broadband numbers were before it);
 - broadband with drift: ``performance.standard._compute_snr`` with eps_d;
 - matched filter cross correlation with the same drift, Earth and gray albedo.
 
@@ -256,17 +258,20 @@ def _snr(signal: float, variance: float) -> float:
 
 
 def broadband_snr(spectro: dict[str, Any], eps_d: float, tau_s: float) -> float:
-    """``performance.standard._compute_snr`` for the published spectro budget."""
+    """``performance.standard._compute_snr`` for the published spectro budget.
 
-    t = spectro["S"] / spectro["planet_signal_rate_hz"]
+    The counts carry the AWG throughput when the stage ran with
+    ``broadband_through_awg``; the published rates are before it.
+    """
+
     base = (
         spectro["S"] + spectro["B"] + spectro["D"] + spectro["Sky"]
         + spectro["systematic_var"]
     )
     drift = leakage_drift_variance(
         drift_fraction=eps_d,
-        leakage_rate_hz=spectro["leakage_rate_hz"],
-        integration_time_s=t,
+        leakage_rate_hz=spectro["broadband_optical_throughput"] * spectro["leakage_rate_hz"],
+        integration_time_s=spectro["integration_time_s"],
         correlation_time_s=tau_s,
     )
     return _snr(spectro["S"], base + drift)
@@ -338,6 +343,7 @@ def _ccf_summary(hdc: dict[str, Any], spectro: dict[str, Any]) -> dict[str, Any]
     t = hdc["integration_time_s"]
     b_w = abs(hdc["systematic_ccf_leakage"])
     # Drift-limited SNR ceilings (t << tau): S / (eps_d x leak projection).
+    # The spectrograph throughput is common to S and B and cancels here.
     broadband_ceiling = spectro["planet_signal_rate_hz"] / spectro["leakage_rate_hz"]
     ccf_ceiling = hdc["ccf_signal_counts"] / (b_w * t)
     return {
@@ -371,7 +377,7 @@ def analyze_target(target: Target, out_dir: Path, quick: bool) -> dict[str, Any]
     gray = target_run.hdc(planet_template=str(gray_path))
     gray_no_telluric = target_run.hdc(planet_template=str(gray_path), telluric_template=None)
 
-    t_bb = spectro["S"] / spectro["planet_signal_rate_hz"]
+    t_bb = spectro["integration_time_s"]
     assert math.isclose(broadband_snr(spectro, 0.0, 600.0), spectro["snr"], rel_tol=1e-12)
     assert math.isclose(ccf_snr(earth, 0.0, 600.0), earth["ccf_snr"], rel_tol=1e-12)
 
@@ -430,6 +436,9 @@ def analyze_target(target: Target, out_dir: Path, quick: bool) -> dict[str, Any]
         "pdi_stage": {k: v for k, v in pdi.items() if k != "source_model"},
         "broadband": {
             "snr_no_drift": spectro["snr"],
+            # Rates before the spectrograph; S, B, Sky, systematic_var, and
+            # the SNRs carry this throughput on every optical term.
+            "broadband_optical_throughput": spectro["broadband_optical_throughput"],
             "planet_signal_rate_hz": spectro["planet_signal_rate_hz"],
             "leakage_rate_hz": spectro["leakage_rate_hz"],
             "photon_noise_over_leak": 1.0 / math.sqrt(spectro["B"]),
