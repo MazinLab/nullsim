@@ -31,7 +31,7 @@ import warnings
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -494,6 +494,7 @@ class ChipOptimizationTorch(BaseStage):
         if (
             _uses_disk_samples(self.params_model)
             or self.params_model.kernel_basis != "taylor"
+            or self.params_model.observability_source == "disk"
         ):
             required.add("scene")
         if self.params_model.warm_start_source is not None:
@@ -710,6 +711,85 @@ class ChipOptimizationTorch(BaseStage):
             )
         if restart_job is None:
             self._disk_coherence_grid = disk_coherence_grid
+
+        def _disk_rows(
+            source_fields: NDArray[np.complex128],
+            wl_grid_um: tuple[float, ...],
+        ) -> NDArray[np.complex128]:
+            """The star's disk-coherence rows of each source field: ``(S, M,
+            W, P)`` -> ``(S, K, M, W, P)``, zero-padded to one row count."""
+
+            rows = [
+                _disk_coherence_field_stack(
+                    source,
+                    positions_pupil,
+                    wavelength_grid_um=wl_grid_um,
+                    sub_diameters_m=physical_diameters,
+                    stellar_radius_rad=stellar_radius_rad,
+                    n_radial=disk_coherence_grid[0],
+                    n_pa=disk_coherence_grid[1],
+                    grid_checked=True,
+                    subaperture_shape=subaperture_shape_from_state(state),
+                    sector_bisector_angles_rad=sector_bisector_angles_from_state(
+                        state, params.n_modes
+                    ),
+                    sector_design_wavelength_m=sector_coupling_design_wavelength_m(state),
+                    acceptance=mode_acceptance_from_state(state),
+                )
+                for source in source_fields
+            ]
+            out = np.zeros(
+                (len(rows), max(r.shape[0] for r in rows)) + source_fields.shape[1:],
+                dtype=np.complex128,
+            )
+            for index, r in enumerate(rows):
+                out[index, : r.shape[0]] = r
+            return out
+
+        # Observability regularizers on the resolved star: each term's point
+        # fields are replaced by the disk rows of those same fields, laid out
+        # (channel, M, P, K) with channels wavelength-major, states innermost.
+        disk_observability = (
+            params.observability_source == "disk" and stellar_radius_rad > 0.0
+        )
+        if disk_observability and not disk_geometry:
+            raise ValueError(
+                "chip_optimization.torch: observability_source='disk' needs "
+                "state.geometry.aperture_positions_pupil_m and per-mode diameters "
+                "to integrate the resolved star's disk."
+            )
+        disk_rows_by_grid: dict[str, NDArray[np.complex128]] = {}
+
+        def _grid_disk_rows(grid: Literal["optimizer", "full"]) -> NDArray[np.complex128]:
+            """Disk rows of the delay-state fields (else the on-axis field) on
+            the optimizer or the full detector grid, computed once each."""
+
+            if grid not in disk_rows_by_grid:
+                disk_rows_by_grid[grid] = (
+                    _disk_rows(full_source_fields, full_wavelength_grid_um)
+                    if grid == "full"
+                    else _disk_rows(
+                        field_array[np.newaxis]
+                        if delay_state_fields is None
+                        else delay_state_fields,
+                        wavelength_grid_um,
+                    )
+                )
+            return disk_rows_by_grid[grid]
+
+        def _disk_row_tensors(
+            grid: Literal["optimizer", "full"],
+            wave_idx: NDArray[np.integer],
+        ) -> tuple[Any, Any]:
+            selected = np.transpose(
+                _grid_disk_rows(grid)[:, :, :, wave_idx, :], (3, 0, 2, 4, 1)
+            )
+            selected = selected.reshape(-1, *selected.shape[2:])
+            return (
+                torch_mod.from_numpy(np.ascontiguousarray(selected.real)).to(device),
+                torch_mod.from_numpy(np.ascontiguousarray(selected.imag)).to(device),
+            )
+
         if (
             params.kernel_order > 0
             or params.kernel_basis != "taylor"
@@ -973,6 +1053,11 @@ class ChipOptimizationTorch(BaseStage):
             tracker_field_i_sel = torch_mod.from_numpy(
                 np.ascontiguousarray(tracker_field_np.imag, dtype=np.float64),
             ).to(device)
+            if disk_observability:
+                tracker_field_r_sel, tracker_field_i_sel = _disk_row_tensors(
+                    "full" if tracker_uses_full_grid else "optimizer",
+                    tracker_wave_idx_np,
+                )
             tracker_metadata = {
                 "tracker_observability_weight": float(
                     params.tracker_observability_weight
@@ -1198,6 +1283,10 @@ class ChipOptimizationTorch(BaseStage):
                 amplitude_observability_field_source,
                 amplitude_observability_n_field_states,
             ) = _selected_field_tensors(amplitude_observability_wave_idx_np)
+            if disk_observability:
+                amplitude_observability_field_r_sel, amplitude_observability_field_i_sel = (
+                    _disk_row_tensors("optimizer", amplitude_observability_wave_idx_np)
+                )
             amplitude_metadata.update(
                 {
                     "amplitude_observability_weight": float(
@@ -1301,6 +1390,12 @@ class ChipOptimizationTorch(BaseStage):
                     f"rows) for {joint_n_columns} phase+amplitude modes. Increase "
                     "joint_observability_n_spectral_channels, select more ports, "
                     "or disable the joint observability regularizer."
+                )
+            if disk_observability:
+                # The rank bound above counts the point fields' arms; a disk
+                # changes each arm's rows, not their number.
+                joint_field_r_sel, joint_field_i_sel = _disk_row_tensors(
+                    "optimizer", joint_wave_idx_np
                 )
             joint_wavelengths_m_t = wavelengths_m_all_t.index_select(
                 0,
@@ -1821,36 +1916,7 @@ class ChipOptimizationTorch(BaseStage):
             arm_wl_weights = _arm_wavelength_photon_weights(
                 state, full_wavelength_grid_um, n_pol_full
             )
-            full_disk_sources: NDArray[np.complex128] | None = None
-            if disk_geometry:
-                disk_rows = [
-                    _disk_coherence_field_stack(
-                        source,
-                        positions_pupil,
-                        wavelength_grid_um=full_wavelength_grid_um,
-                        sub_diameters_m=physical_diameters,
-                        stellar_radius_rad=stellar_radius_rad,
-                        n_radial=disk_coherence_grid[0],
-                        n_pa=disk_coherence_grid[1],
-                        grid_checked=True,
-                        subaperture_shape=subaperture_shape_from_state(state),
-                        sector_bisector_angles_rad=sector_bisector_angles_from_state(
-                            state, params.n_modes
-                        ),
-                        sector_design_wavelength_m=sector_coupling_design_wavelength_m(
-                            state
-                        ),
-                        acceptance=mode_acceptance_from_state(state),
-                    )
-                    for source in full_source_fields
-                ]
-                full_disk_sources = np.zeros(
-                    (len(disk_rows), max(rows.shape[0] for rows in disk_rows))
-                    + full_field_array.shape,
-                    dtype=np.complex128,
-                )
-                for index, rows in enumerate(disk_rows):
-                    full_disk_sources[index, : rows.shape[0]] = rows
+            full_disk_sources = _grid_disk_rows("full") if disk_geometry else None
             disk_available = disk_geometry or stellar_radius_rad <= 0.0
             selection_null_metric = (
                 "disk_integrated" if disk_available else "on_axis_fallback"
@@ -2081,6 +2147,10 @@ class ChipOptimizationTorch(BaseStage):
                         dtype=np.float64,
                     )
                 ).to(device)
+                if disk_observability:
+                    bs_tracker_field_r_t, bs_tracker_field_i_t = _disk_row_tensors(
+                        "optimizer", np.array([bs_wl_idx])
+                    )
                 bs_tracker_wavelengths_m_t = torch_mod.full(
                     (bs_tracker_n_channels,),
                     float(wavelength_grid_um[bs_wl_idx]) * 1.0e-6,
@@ -2109,6 +2179,14 @@ class ChipOptimizationTorch(BaseStage):
                         dtype=np.float64,
                     )
                 ).to(device)
+                # The amplitude and joint observability terms see the disk
+                # under observability_source = "disk"; the mismatch term
+                # stays on the on-axis field.
+                bs_observability_field_r_t, bs_observability_field_i_t = (
+                    _disk_row_tensors("optimizer", np.array([bs_wl_idx]))
+                    if disk_observability
+                    else (bs_amplitude_field_r_t, bs_amplitude_field_i_t)
+                )
             if joint_observability_active:
                 bs_joint_wavelengths_m_t = torch_mod.full(
                     (bs_amplitude_n_channels,),
@@ -2237,8 +2315,8 @@ class ChipOptimizationTorch(BaseStage):
                                 -1,
                                 -1,
                             ),
-                            field_r_by_wl=bs_amplitude_field_r_t,
-                            field_i_by_wl=bs_amplitude_field_i_t,
+                            field_r_by_wl=bs_observability_field_r_t,
+                            field_i_by_wl=bs_observability_field_i_t,
                             port_indices=amplitude_observability_idx_t,
                             amplitude_basis=amplitude_basis_t,
                             min_singular_per_fractional_intensity=float(
@@ -2277,8 +2355,8 @@ class ChipOptimizationTorch(BaseStage):
                                     -1,
                                     -1,
                                 ),
-                                field_r_by_wl=bs_amplitude_field_r_t,
-                                field_i_by_wl=bs_amplitude_field_i_t,
+                                field_r_by_wl=bs_observability_field_r_t,
+                                field_i_by_wl=bs_observability_field_i_t,
                                 wavelengths_m=bs_joint_wavelengths_m_t,
                                 port_indices=joint_idx_t,
                                 piston_basis=amplitude_basis_t,
@@ -2311,8 +2389,8 @@ class ChipOptimizationTorch(BaseStage):
                                     -1,
                                     -1,
                                 ),
-                                field_r_by_wl=bs_amplitude_field_r_t,
-                                field_i_by_wl=bs_amplitude_field_i_t,
+                                field_r_by_wl=bs_observability_field_r_t,
+                                field_i_by_wl=bs_observability_field_i_t,
                                 wavelengths_m=bs_joint_wavelengths_m_t,
                                 port_indices=joint_idx_t,
                                 piston_basis=amplitude_basis_t,
@@ -3283,6 +3361,16 @@ class ChipOptimizationTorch(BaseStage):
                 **amplitude_final_metadata,
                 **joint_metadata,
                 **joint_final_metadata,
+                **(
+                    {
+                        "observability_source": "disk",
+                        "observability_disk_n_rows": max(
+                            int(rows.shape[1]) for rows in disk_rows_by_grid.values()
+                        ),
+                    }
+                    if disk_observability
+                    else {}
+                ),
                 **objective_component_metadata,
                 **physical_null_metadata,
             },
@@ -3991,6 +4079,45 @@ def _min_independent_arm_rows(
     return (min(counts) if counts else 0), separation
 
 
+def _source_rows_power_and_gram_torch(
+    u_sel_r: Any,
+    u_sel_i: Any,
+    field_r: Any,
+    field_i: Any,
+    *,
+    torch_mod: Any,
+) -> tuple[Any, Any, Any]:
+    """Port powers and ``U_om G_om`` for incoherent source rows.
+
+    ``u_sel`` is ``(W, O, M)`` (selected output rows) and the field ``(W, M,
+    P, K)``: ``K`` incoherent rows per polarization arm. With ``E = U r_k``,
+    returns ``P_o = sum_k |E_ok|^2`` as ``(W, O, P)`` and the real and
+    imaginary parts of ``U_om G_om``, ``G_om = sum_k conj(E_ok) r_km``, as
+    ``(W, O, M, P)``. The piston derivative of ``P_o`` is ``-2 (2 pi /
+    lambda) Im(U_om G_om)`` and the fractional-intensity derivative
+    ``Re(U_om G_om)`` (``physics.fringe_observability.
+    partially_coherent_channel_count_response``). Summing over rows before
+    the mode contraction keeps the cost near one row's.
+    """
+
+    out_r = torch_mod.einsum("wom,wmpk->wopk", u_sel_r, field_r) - torch_mod.einsum(
+        "wom,wmpk->wopk", u_sel_i, field_i
+    )
+    out_i = torch_mod.einsum("wom,wmpk->wopk", u_sel_r, field_i) + torch_mod.einsum(
+        "wom,wmpk->wopk", u_sel_i, field_r
+    )
+    power = torch_mod.sum(out_r**2 + out_i**2, dim=3)
+    g_r = torch_mod.einsum("wopk,wmpk->womp", out_r, field_r) + torch_mod.einsum(
+        "wopk,wmpk->womp", out_i, field_i
+    )
+    g_i = torch_mod.einsum("wopk,wmpk->womp", out_r, field_i) - torch_mod.einsum(
+        "wopk,wmpk->womp", out_i, field_r
+    )
+    u_r4 = u_sel_r.unsqueeze(3)
+    u_i4 = u_sel_i.unsqueeze(3)
+    return power, u_r4 * g_r - u_i4 * g_i, u_r4 * g_i + u_i4 * g_r
+
+
 def _whitening_norm_torch(
     reference_power: Any,
     *,
@@ -4008,7 +4135,8 @@ def _whitening_norm_torch(
     output, and ``P + b`` is used as is for any illuminated arm, however dim.
     An arm with exactly zero input power has zero response rows, so its
     denominator is set to one rather than to a clamp. Without a floor the
-    legacy model applies: ``P`` clamped at ``eps``.
+    legacy model applies: ``P`` clamped at ``eps``. Fields with a trailing row
+    axis ``(W, M, P, K)`` sum the arm power over the rows.
     """
 
     if power_floor_fraction is None:
@@ -4022,7 +4150,9 @@ def _whitening_norm_torch(
         field_r_by_wl**2 + field_i_by_wl**2,
         dim=1,
         keepdim=True,
-    )  # (W, 1, P)
+    )  # (W, 1, P) or (W, 1, P, K)
+    if arm_power.dim() == 4:
+        arm_power = arm_power.sum(dim=3)
     denominator = torch_mod.where(
         arm_power > 0.0,
         reference_power + float(power_floor_fraction) * arm_power,
@@ -4047,6 +4177,11 @@ def _tracker_observability_matrix_torch(
 ) -> Any:
     """Reference-power-weighted bright-port piston response per nm.
 
+    ``field_r_by_wl``/``field_i_by_wl`` are ``(W, M, P)``, one coherent field
+    per polarization arm, or ``(W, M, P, K)``, ``K`` incoherent rows per arm
+    (a resolved star's disk-coherence rows, zero-padded): powers and their
+    derivatives then add over the rows before whitening.
+
     When ``channel_groups`` is provided, sums signed intensity derivatives and
     reference powers within each contiguous wavelength channel group (divided
     by total wavelength count to conserve total bright-port power across the
@@ -4055,33 +4190,43 @@ def _tracker_observability_matrix_torch(
 
     u_b_r = u_r.index_select(1, bright_indices)
     u_b_i = u_i.index_select(1, bright_indices)
-
-    out_r = torch_mod.einsum("wbm,wmp->wbp", u_b_r, field_r_by_wl) - torch_mod.einsum(
-        "wbm,wmp->wbp", u_b_i, field_i_by_wl
-    )
-    out_i = torch_mod.einsum("wbm,wmp->wbp", u_b_r, field_i_by_wl) + torch_mod.einsum(
-        "wbm,wmp->wbp", u_b_i, field_r_by_wl
-    )
-
     phase_per_m = (2.0 * math.pi / wavelengths_m).view(-1, 1, 1, 1)
-    basis = piston_basis.view(1, piston_basis.shape[0], 1, piston_basis.shape[1])
-    d_field_r = -field_i_by_wl.unsqueeze(3) * phase_per_m * basis
-    d_field_i = field_r_by_wl.unsqueeze(3) * phase_per_m * basis
 
-    d_out_r = torch_mod.einsum("wbm,wmpc->wbpc", u_b_r, d_field_r) - torch_mod.einsum(
-        "wbm,wmpc->wbpc", u_b_i, d_field_i
-    )
-    d_out_i = torch_mod.einsum("wbm,wmpc->wbpc", u_b_r, d_field_i) + torch_mod.einsum(
-        "wbm,wmpc->wbpc", u_b_i, d_field_r
-    )
+    if field_r_by_wl.dim() == 4:
+        # Incoherent source rows (W, M, P, K): dP/dp_m = -2 k Im(U_bm G_bm).
+        reference_power, _ug_r, ug_i = _source_rows_power_and_gram_torch(
+            u_b_r, u_b_i, field_r_by_wl, field_i_by_wl, torch_mod=torch_mod
+        )
+        response_power_per_m = torch_mod.einsum(
+            "wbmp,mc->wbpc", -2.0 * phase_per_m * ug_i, piston_basis
+        )  # (W, B, P, C)
+    else:
+        out_r = torch_mod.einsum(
+            "wbm,wmp->wbp", u_b_r, field_r_by_wl
+        ) - torch_mod.einsum("wbm,wmp->wbp", u_b_i, field_i_by_wl)
+        out_i = torch_mod.einsum(
+            "wbm,wmp->wbp", u_b_r, field_i_by_wl
+        ) + torch_mod.einsum("wbm,wmp->wbp", u_b_i, field_r_by_wl)
 
-    if channel_groups is not None and len(channel_groups) > 0:
-        # Keep each polarization arm separately detected per AWG group so
-        # opposite-slope PBS arms never cancel before whitening.
+        basis = piston_basis.view(1, piston_basis.shape[0], 1, piston_basis.shape[1])
+        d_field_r = -field_i_by_wl.unsqueeze(3) * phase_per_m * basis
+        d_field_i = field_r_by_wl.unsqueeze(3) * phase_per_m * basis
+
+        d_out_r = torch_mod.einsum(
+            "wbm,wmpc->wbpc", u_b_r, d_field_r
+        ) - torch_mod.einsum("wbm,wmpc->wbpc", u_b_i, d_field_i)
+        d_out_i = torch_mod.einsum(
+            "wbm,wmpc->wbpc", u_b_r, d_field_i
+        ) + torch_mod.einsum("wbm,wmpc->wbpc", u_b_i, d_field_r)
+        # Keep polarization arms separately detected per bright port and
+        # wavelength (or AWG group) so opposite-slope PBS arms never cancel
+        # before whitening.
         response_power_per_m = 2.0 * (
             out_r.unsqueeze(3) * d_out_r + out_i.unsqueeze(3) * d_out_i
         )  # (W, B, P, C)
         reference_power = out_r**2 + out_i**2  # (W, B, P)
+
+    if channel_groups is not None and len(channel_groups) > 0:
         n_wl_total = float(response_power_per_m.shape[0])
         grp_resp = []
         grp_pow = []
@@ -4107,12 +4252,6 @@ def _tracker_observability_matrix_torch(
         )
         return response_per_nm.reshape(-1, piston_basis.shape[1]) * 1.0e-9
 
-    # Keep polarization arms separately detected per bright port and wavelength
-    # so opposite-slope PBS arms never cancel before whitening.
-    response_power_per_m = 2.0 * (
-        out_r.unsqueeze(3) * d_out_r + out_i.unsqueeze(3) * d_out_i
-    )  # (W, B, P, C)
-    reference_power = out_r**2 + out_i**2  # (W, B, P)
     response_per_nm = response_power_per_m / _whitening_norm_torch(
         reference_power,
         field_r_by_wl=field_r_by_wl,
@@ -4336,36 +4475,46 @@ def _amplitude_observability_matrix_torch(
 
     u_sel_r = u_r.index_select(1, port_indices)
     u_sel_i = u_i.index_select(1, port_indices)
-    out_r = torch_mod.einsum("wom,wmp->wop", u_sel_r, field_r_by_wl) - (
-        torch_mod.einsum("wom,wmp->wop", u_sel_i, field_i_by_wl)
-    )
-    out_i = torch_mod.einsum("wom,wmp->wop", u_sel_r, field_i_by_wl) + (
-        torch_mod.einsum("wom,wmp->wop", u_sel_i, field_r_by_wl)
-    )
+    if field_r_by_wl.dim() == 4:
+        # Incoherent source rows (W, M, P, K): dP/ddelta_m = Re(U_om G_om).
+        reference_power, ug_r, _ug_i = _source_rows_power_and_gram_torch(
+            u_sel_r, u_sel_i, field_r_by_wl, field_i_by_wl, torch_mod=torch_mod
+        )
+        response_per_fraction = torch_mod.einsum(
+            "womp,mc->wopc", ug_r, amplitude_basis
+        )  # (W, O, P, C)
+    else:
+        out_r = torch_mod.einsum("wom,wmp->wop", u_sel_r, field_r_by_wl) - (
+            torch_mod.einsum("wom,wmp->wop", u_sel_i, field_i_by_wl)
+        )
+        out_i = torch_mod.einsum("wom,wmp->wop", u_sel_r, field_i_by_wl) + (
+            torch_mod.einsum("wom,wmp->wop", u_sel_i, field_r_by_wl)
+        )
 
-    basis = amplitude_basis.view(
-        1,
-        amplitude_basis.shape[0],
-        1,
-        amplitude_basis.shape[1],
-    )
-    d_field_r = 0.5 * field_r_by_wl.unsqueeze(3) * basis
-    d_field_i = 0.5 * field_i_by_wl.unsqueeze(3) * basis
+        basis = amplitude_basis.view(
+            1,
+            amplitude_basis.shape[0],
+            1,
+            amplitude_basis.shape[1],
+        )
+        d_field_r = 0.5 * field_r_by_wl.unsqueeze(3) * basis
+        d_field_i = 0.5 * field_i_by_wl.unsqueeze(3) * basis
 
-    d_out_r = torch_mod.einsum("wom,wmpc->wopc", u_sel_r, d_field_r) - (
-        torch_mod.einsum("wom,wmpc->wopc", u_sel_i, d_field_i)
-    )
-    d_out_i = torch_mod.einsum("wom,wmpc->wopc", u_sel_r, d_field_i) + (
-        torch_mod.einsum("wom,wmpc->wopc", u_sel_i, d_field_r)
-    )
+        d_out_r = torch_mod.einsum("wom,wmpc->wopc", u_sel_r, d_field_r) - (
+            torch_mod.einsum("wom,wmpc->wopc", u_sel_i, d_field_i)
+        )
+        d_out_i = torch_mod.einsum("wom,wmpc->wopc", u_sel_r, d_field_i) + (
+            torch_mod.einsum("wom,wmpc->wopc", u_sel_i, d_field_r)
+        )
 
-    # Keep polarization arms separately detected per port and wavelength,
-    # matching _tracker_observability_matrix_torch so joint phase+amplitude
-    # stacking aligns rows across PBS arms and opposite-slope arms never cancel.
-    response_per_fraction = 2.0 * (
-        out_r.unsqueeze(3) * d_out_r + out_i.unsqueeze(3) * d_out_i
-    )  # (W, O, P, C)
-    reference_power = out_r**2 + out_i**2  # (W, O, P)
+        # Keep polarization arms separately detected per port and wavelength,
+        # matching _tracker_observability_matrix_torch so joint phase+amplitude
+        # stacking aligns rows across PBS arms and opposite-slope arms never
+        # cancel.
+        response_per_fraction = 2.0 * (
+            out_r.unsqueeze(3) * d_out_r + out_i.unsqueeze(3) * d_out_i
+        )  # (W, O, P, C)
+        reference_power = out_r**2 + out_i**2  # (W, O, P)
     response_per_fraction = response_per_fraction / _whitening_norm_torch(
         reference_power,
         field_r_by_wl=field_r_by_wl,

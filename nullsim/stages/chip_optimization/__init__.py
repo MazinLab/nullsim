@@ -419,6 +419,15 @@ class ChipOptimizationParams(BaseModel):
         default=1.0e-8,
         gt=0.0,
     )
+    # Torch backend only: the stellar source of the tracker, amplitude, and
+    # joint observability regularizers. "on_axis" is a coherent point source.
+    # "disk" is the scene star's uniform disk, as the disk-coherence rows that
+    # kernel_basis = "disk_coherence" uses (same quadrature grid), whose
+    # powers and derivatives add in every output before whitening. An output
+    # a point source leaves nearly dark keeps finite piston information,
+    # (dP)^2 / P; the disk fills it and the information goes. A zero-diameter
+    # star is the on-axis source under either setting.
+    observability_source: Literal["on_axis", "disk"] = "on_axis"
     # Shared chip chromaticity model used by the optimizer and deployment
     # stages. ``legacy`` preserves the KILO/nullsim convention exactly:
     # theta is achromatic and phi/alpha scale as wl_design / wl. ``parametric``
