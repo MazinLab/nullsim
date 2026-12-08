@@ -356,8 +356,10 @@ Contract notes (subtleties that are easy to get wrong):
   joint terms, their bootstrap versions, rank-priority selection, and the
   published singular values all take it, the amplitude-mismatch term does
   not, and the joint rank bound is still counted on the point fields. The
-  tracker keeps each port's on-axis counts per unit power and rescales the
-  rows to the on-axis total power. Neither path floors row variances at one
+  tracker converts power to counts with one factor per wavelength and arm
+  (total unclipped rate over total output power, all outputs), rescales the
+  rows to the on-axis total power, and then applies the per-group cap to the
+  disk's counts and Jacobian rows. Neither path floors row variances at one
   count as the audit stage does.
 - `kernel_basis = "disk_coherence"` (both chip optimizers): the stellar rows
   are an exact factor of the scene star's disk coherence matrix at every

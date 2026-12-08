@@ -23,9 +23,14 @@ New:
   carries `observability_source` and `observability_disk_n_rows`.
 - `fringe_tracking.closed_loop` `fiber_crlb_source = "on_axis" | "disk"`
   (default `"on_axis"`, needs `fiber_crlb_model = "chip_fisher"`): the chip
-  Fisher bound counts the disk in each bright output at the on-axis counts
-  per unit power and total stellar power. It reads `scene` and `throughput`,
-  now declared consumes when the option is on.
+  Fisher bound counts the disk in each bright output at the detector's
+  counts per unit power (one factor per wavelength and arm, from all outputs'
+  unclipped rates) and the on-axis total stellar power, then applies the
+  per-output, per-AWG-group cap to those counts. It reads `scene` and
+  `throughput`, now declared consumes when the option is on. The payload
+  carries the source beside each CRLB (`crlb_source` for the common loop,
+  `fiber_crlb_source` for the fiber loop), and `tracker_rate_source =
+  "on_axis"` beside the usable rate and clipping flag, which stay on-axis.
 
 `examples/kilo_keck_6_upgraded.toml` turns both on; the survey and per-target
 configs inherit them. Defaults leave every other config unchanged.

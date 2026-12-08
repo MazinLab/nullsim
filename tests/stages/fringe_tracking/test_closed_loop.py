@@ -2515,27 +2515,32 @@ def test_chip_fisher_four_telescope_common_mode_matches_half_split_signs() -> No
 
 
 
-def _disk_fisher_state(u: np.ndarray, field: np.ndarray, diameter_mas: float):
+_DISK_WAVELENGTHS_UM = (1.20, 1.22, 1.24, 1.26, 1.28, 1.30)
+_DISK_POSITIONS_M = np.array([[-41.0, 0.0], [-39.0, 0.0], [39.0, 0.0], [41.0, 0.0]])
+_DISK_RATE_PER_POWER_HZ = 1.0e9
+
+
+def _disk_fisher_state(u: np.ndarray, field: np.ndarray, diameter_mas: float, cap_hz: float):
     """Two telescopes of two fibers 80 m apart, an achromatic 4-mode chip
     ``u`` with every output bright, chip-input ``field`` ``(4,)`` in one arm,
-    and bright rates 1e9 Hz per unit output power."""
+    and unclipped rates of 1e9 Hz per unit output power (an output below 1e-20
+    of the field's power reads exactly zero, as a detector would). ``cap_hz``
+    is the per-output, per-AWG-group cap (0: none)."""
 
     from nullsim.stages.fringe_tracking.closed_loop import _TrackerPhotonBudget
 
-    wavelengths = (1.20, 1.22, 1.24, 1.26, 1.28, 1.30)
-    u_stack = np.repeat(u[:, :, np.newaxis], len(wavelengths), axis=2)
-    field_in = np.repeat(field[:, np.newaxis], len(wavelengths), axis=1)
+    n_wl = len(_DISK_WAVELENGTHS_UM)
+    u_stack = np.repeat(u[:, :, np.newaxis], n_wl, axis=2)
+    field_in = np.repeat(field[:, np.newaxis], n_wl, axis=1)
     field_out = np.einsum("pmw,mw->pw", u_stack, field_in)[:, :, np.newaxis]
-    state = SimulationState.empty({"wavelength_grid_um": wavelengths})
+    state = SimulationState.empty({"wavelength_grid_um": _DISK_WAVELENGTHS_UM})
     state = replace(
         state,
-        field=Field(amplitudes=field_out, wavelength_grid_um=wavelengths,
+        field=Field(amplitudes=field_out, wavelength_grid_um=_DISK_WAVELENGTHS_UM,
                     mode_labels=tuple(f"out_{i}" for i in range(4))),
         geometry=Geometry(
             n_apertures=2,
-            aperture_positions_pupil_m=np.array(
-                [[-41.0, 0.0], [-39.0, 0.0], [39.0, 0.0], [41.0, 0.0]]
-            ),
+            aperture_positions_pupil_m=_DISK_POSITIONS_M,
             effective_collecting_area_m2=4.0,
         ),
         scene=Scene(star_angular_diameter_mas=diameter_mas),
@@ -2543,20 +2548,45 @@ def _disk_fisher_state(u: np.ndarray, field: np.ndarray, diameter_mas: float):
             "chip.kernel_mzi_mesh", {"u_stack": u_stack, "n_bright_ports": 4}
         ),
     )
-    rates = 1.0e9 * np.abs(field_out[:, :, 0]) ** 2
+    power = np.abs(field_out[:, :, 0]) ** 2
+    rates = _DISK_RATE_PER_POWER_HZ * np.where(power > 1e-20 * power.sum(axis=0), power, 0.0)
+    # The on-axis path's group cap, as _tracker_photon_budget applies it.
+    groups = np.array_split(np.arange(n_wl), min(4, n_wl))
+    usable = rates.copy()
+    for g in groups:
+        total = rates[:, g].sum(axis=1)
+        if cap_hz > 0.0:
+            usable[:, g] *= np.where(total > cap_hz, cap_hz / np.maximum(total, 1e-30), 1.0)[:, None]
     budget = _TrackerPhotonBudget(
         photons_per_channel_per_frame=1.0, rate_per_port_hz=1.0,
         usable_rate_per_port_hz=1.0, rate_cap_hz=0.0, rate_clipped=False,
-        bright_usable_rates_by_wl_hz=rates,
+        bright_usable_rates_by_wl_hz=usable,
+        bright_unclipped_phys_by_wl_hz=rates,
+        per_channel_cap_hz=cap_hz,
+        all_unclipped_phys_by_wl_hz=rates,
     )
     return state, budget
 
 
-def _disk_fisher_crlbs(u, field, diameter_mas, **params) -> tuple[float, float]:
-    from nullsim.stages.fringe_tracking.closed_loop import _chip_fisher_result
+def _disk_fisher_inputs(
+    u, field, diameter_mas, *, cap_hz: float = 0.0, monkeypatch=None, **params
+):
+    """``_chip_fisher_result`` CRLBs (common, intra), and with ``monkeypatch``
+    the per-arm counts plus dark and Jacobians it hands the Fisher matrix."""
 
-    state, budget = _disk_fisher_state(u, field, diameter_mas)
-    result = _chip_fisher_result(
+    from nullsim.stages.fringe_tracking import closed_loop as cl_mod
+
+    captured: dict[str, object] = {}
+    if monkeypatch is not None:
+        real = cl_mod._fisher_for_params
+
+        def capture(params, *, arm_jacobians, arm_rates, **kwargs):
+            captured.update(jacobians=arm_jacobians, rates=arm_rates)
+            return real(params, arm_jacobians=arm_jacobians, arm_rates=arm_rates, **kwargs)
+
+        monkeypatch.setattr(cl_mod, "_fisher_for_params", capture)
+    state, budget = _disk_fisher_state(u, field, diameter_mas, cap_hz)
+    result = cl_mod._chip_fisher_result(
         state=state,
         params=ClosedLoopFringeTracker.Params(
             control_model="photon_kalman", fiber_crlb_model="chip_fisher",
@@ -2565,7 +2595,11 @@ def _disk_fisher_crlbs(u, field, diameter_mas, **params) -> tuple[float, float]:
         tracker_budget=budget,
         stage_name="fringe_tracking",
     )
-    return result.common_crlb_m_sqrt_s, result.intra_rms_crlb_m_sqrt_s
+    return (result.common_crlb_m_sqrt_s, result.intra_rms_crlb_m_sqrt_s), captured
+
+
+def _disk_fisher_crlbs(u, field, diameter_mas, **params) -> tuple[float, float]:
+    return _disk_fisher_inputs(u, field, diameter_mas, **params)[0]
 
 
 def _chip_with_dark_output(field: np.ndarray, leak: float, seed: int) -> np.ndarray:
@@ -2582,14 +2616,44 @@ def _chip_with_dark_output(field: np.ndarray, leak: float, seed: int) -> np.ndar
     return q.conj().T
 
 
+_DISK_FIELD = np.array([1.0, 0.9, 1.1, 1.0]) * np.exp(1j * np.array([0.0, 0.3, -0.2, 0.5]))
+
+
+def _disk_counts_by_quadrature(u: np.ndarray, diameter_mas: float) -> np.ndarray:
+    """Disk counts per (channel, output) from an independent quadrature: a
+    Gauss-Legendre grid in (r/R)^2 by 64 azimuths, each point the chip-input
+    field times its off-axis coupling and fringe phase, the summed power
+    rescaled to the on-axis total, at 1e9 counts/s per unit power."""
+
+    from nullsim.physics.ruilier_cassaing import angular_coupling_factor
+
+    radius = 0.5 * diameter_mas * np.pi / (180.0 * 3600.0e3)
+    nodes, weights = np.polynomial.legendre.leggauss(16)
+    r = radius * np.sqrt(0.5 * (nodes + 1.0))
+    az = 2.0 * np.pi * np.arange(64) / 64
+    rr, aa = (g.ravel() for g in np.meshgrid(r, az, indexing="ij"))
+    ww = np.repeat(0.5 * weights, az.size) / az.size
+    counts = []
+    for wl in np.array(_DISK_WAVELENGTHS_UM) * 1e-6:
+        coupling = np.sqrt(angular_coupling_factor(rr, np.sqrt(4.0 / np.pi), wl))
+        opd = rr[:, None] * (np.sin(aa)[:, None] * _DISK_POSITIONS_M[:, 0]
+                             + np.cos(aa)[:, None] * _DISK_POSITIONS_M[:, 1])
+        points = _DISK_FIELD * coupling[:, None] * np.exp(2j * np.pi * opd / wl)
+        power = ww @ np.abs(points @ u.T) ** 2
+        counts.append(_DISK_RATE_PER_POWER_HZ * power * np.sum(np.abs(_DISK_FIELD) ** 2)
+                      / np.sum(power))
+    counts = np.array(counts).T  # (output, wl)
+    groups = np.array_split(np.arange(len(_DISK_WAVELENGTHS_UM)), 4)
+    return np.concatenate([counts[:, g].sum(axis=1) for g in groups])
+
+
 def test_chip_fisher_disk_source_matches_on_axis_for_a_point_star() -> None:
-    field = np.array([1.0, 0.9, 1.1, 1.0]) * np.exp(1j * np.array([0.0, 0.3, -0.2, 0.5]))
-    u = _chip_with_dark_output(field, leak=0.2, seed=1)
-    on_axis = _disk_fisher_crlbs(u, field, 0.0)
-    disk = _disk_fisher_crlbs(u, field, 0.0, fiber_crlb_source="disk")
-    np.testing.assert_allclose(disk, on_axis, rtol=1e-12)
+    u = _chip_with_dark_output(_DISK_FIELD, leak=0.2, seed=1)
+    on_axis = _disk_fisher_crlbs(u, _DISK_FIELD, 0.0)
+    disk = _disk_fisher_crlbs(u, _DISK_FIELD, 0.0, fiber_crlb_source="disk")
+    np.testing.assert_allclose(disk, on_axis, rtol=1e-10)
     # The default reads no scene: a resolved star leaves it unchanged.
-    assert _disk_fisher_crlbs(u, field, 1.0) == on_axis
+    assert _disk_fisher_crlbs(u, _DISK_FIELD, 1.0) == on_axis
 
 
 def test_chip_fisher_disk_source_charges_a_bright_output_dark_on_axis() -> None:
@@ -2597,16 +2661,61 @@ def test_chip_fisher_disk_source_charges_a_bright_output_dark_on_axis() -> None:
     the 1 mas disk on an 80 m baseline fills it and takes that information,
     while a chip without a dark bright output barely notices the disk."""
 
-    field = np.array([1.0, 0.9, 1.1, 1.0]) * np.exp(1j * np.array([0.0, 0.3, -0.2, 0.5]))
     ratios = {}
     for leak in (1.0e-6, 0.2):
-        u = _chip_with_dark_output(field, leak=leak, seed=1)
-        point = np.array(_disk_fisher_crlbs(u, field, 1.0))
-        disk = np.array(_disk_fisher_crlbs(u, field, 1.0, fiber_crlb_source="disk"))
+        u = _chip_with_dark_output(_DISK_FIELD, leak=leak, seed=1)
+        point = np.array(_disk_fisher_crlbs(u, _DISK_FIELD, 1.0))
+        disk = np.array(_disk_fisher_crlbs(u, _DISK_FIELD, 1.0, fiber_crlb_source="disk"))
         assert np.all(np.isfinite(point)) and np.all(np.isfinite(disk))
         ratios[leak] = disk / point
     assert np.all(ratios[1.0e-6] > 1.5)
     assert np.all(ratios[0.2] < 1.1)
+
+
+def test_chip_fisher_disk_counts_fill_an_output_exactly_dark_on_axis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Output 0 is exactly dark on axis (zero detector rate). The disk counts
+    in every output, it included, match an independent disk quadrature at the
+    detector's one counts-per-power, and the Fisher rows add the dark rate."""
+
+    u = _chip_with_dark_output(_DISK_FIELD, leak=0.0, seed=1)
+    dark_hz = 50.0
+    _, inputs = _disk_fisher_inputs(
+        u, _DISK_FIELD, 1.0, monkeypatch=monkeypatch, fiber_crlb_source="disk",
+        dark_rate_hz_per_channel=dark_hz,
+    )
+    expected = _disk_counts_by_quadrature(u, 1.0)
+    (rates,) = inputs["rates"]
+    np.testing.assert_allclose(rates - dark_hz, expected, rtol=2e-3)
+    dark_output = rates.reshape(4, 4)[:, 0] - dark_hz  # (channel, output)
+    assert np.all(dark_output > 1.0e-3 * rates.max())
+
+
+def test_chip_fisher_disk_counts_are_held_at_the_output_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Output 0, dark on axis, is brightened by the disk past the per-group
+    cap and reads the cap; every output reads min(disk counts, cap), with its
+    Jacobian rows scaled by the same factor."""
+
+    u = _chip_with_dark_output(_DISK_FIELD, leak=0.0, seed=1)
+    _, free = _disk_fisher_inputs(
+        u, _DISK_FIELD, 1.0, monkeypatch=monkeypatch, fiber_crlb_source="disk"
+    )
+    free_rates, free_jacobian = free["rates"][0], free["jacobians"][0]
+    cap = 0.5 * free_rates.reshape(4, 4)[:, 0].min()
+    _, capped = _disk_fisher_inputs(
+        u, _DISK_FIELD, 1.0, cap_hz=cap, monkeypatch=monkeypatch, fiber_crlb_source="disk"
+    )
+    capped_rates = capped["rates"][0]
+    np.testing.assert_allclose(capped_rates.reshape(4, 4)[:, 0], cap, rtol=1e-12)
+    np.testing.assert_allclose(capped_rates, np.minimum(free_rates, cap), rtol=1e-12)
+    np.testing.assert_allclose(
+        capped["jacobians"][0],
+        free_jacobian * (capped_rates / free_rates)[:, None],
+        rtol=1e-12,
+    )
 
 
 def test_chip_fisher_disk_source_needs_chip_fisher_and_reads_the_scene() -> None:

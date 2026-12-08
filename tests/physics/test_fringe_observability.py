@@ -989,15 +989,16 @@ def test_partially_coherent_pair_fisher_falls_at_the_null_with_visibility(
     """Two inputs of unit total power and coherence V into a 50:50 combiner:
     n_pm = N (1 +- V cos phi) / 2, so the phase Fisher information is
     N V^2 sin^2 phi / (1 - V^2 cos^2 phi) (tests/physics/notes/
-    partially_coherent_tracking.md). V = 1 keeps all N at every phase; any
-    V < 1 takes it to zero at the null phi = pi."""
+    partially_coherent_tracking.md). V = 1 keeps all N at every phase off
+    the null, and N is the limit at it; any V < 1 takes it to zero at the
+    null phi = pi."""
 
     wavelength = 1.25e-6
     n_photons = 1.0e4
     u = (np.array([[1.0, 1.0], [1.0, -1.0]]) / np.sqrt(2.0))[:, :, np.newaxis]
     for phi in np.pi * np.array([0.1, 0.5, 0.9, 0.99, 0.999, 1.0]):
         if visibility == 1.0 and phi == np.pi:
-            continue  # n_- = 0: the information is a 0/0 limit there
+            continue  # n_+ = 0: the information there is a 0/0 limit
         phase = np.array([1.0, np.exp(1j * phi)])
         rows = np.array([
             np.sqrt((1.0 + visibility) / 4.0) * np.array([1.0, 1.0]),

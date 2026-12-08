@@ -135,6 +135,10 @@ class _TrackerPhotonBudget:
     bright_unclipped_phys_by_wl_hz: np.ndarray | None = None
     information_to_photon_scale: float = 1.0
     per_channel_cap_hz: float = 0.0
+    # Unclipped physical rates of every detector output (bright, dark, and
+    # spectro rows in photon_rates order), QE-adjusted like the bright rows:
+    # the detector's one power-to-counts conversion, for fiber_crlb_source.
+    all_unclipped_phys_by_wl_hz: np.ndarray | None = None
 
 
 @register_stage
@@ -883,10 +887,12 @@ def _tracker_photon_budget(
     raw_detector_rates = _tracker_true_wavelength_rates(state, params, rates)
     n_bright_channels = int(bright_mask.sum())
     bright_rates_2d = np.array(raw_detector_rates[bright_mask], dtype=np.float64, copy=True)
+    qe_scale = 1.0
     if params.tracker_qe is not None:
         upstream_qe = _upstream_detector_qe(state)
         if upstream_qe > 0.0:
-            bright_rates_2d *= float(params.tracker_qe) / upstream_qe
+            qe_scale = float(params.tracker_qe) / upstream_qe
+            bright_rates_2d *= qe_scale
     bright_rate_hz = float(bright_rates_2d.sum())
     # Dual-pol PBS-arm detectors publish each tracker port as n_pol_arms
     # channels (bright_0_A, bright_0_B, ...). Both arms of one physical
@@ -985,6 +991,8 @@ def _tracker_photon_budget(
             float(information_scale / photon_scale) if photon_scale > 0.0 else 1.0
         ),
         per_channel_cap_hz=float(per_channel_cap_hz),
+        all_unclipped_phys_by_wl_hz=np.asarray(raw_detector_rates, dtype=np.float64)
+        * (qe_scale * photon_scale),
     )
 
 
@@ -1516,6 +1524,8 @@ def _photon_kalman_common_terms_rad2(
         "sigma2_photon_rad2": float(estimation_rad2),
         "loop_latency_s": float(params.loop_latency_s),
         "crlb_m_sqrt_s": float(crlb_m_sqrt_s),
+        # The star chip_fisher priced this CRLB with (fiber_crlb_source).
+        "crlb_source": params.fiber_crlb_source,
         "crlb_sample_rate_hz": float(crlb_sample_rate_hz),
         "accelerometer_fusion": bool(params.accelerometer_fusion),
         "fusion_coherent_fraction": float(params.fusion_coherent_fraction),
@@ -1531,6 +1541,9 @@ def _photon_kalman_common_terms_rad2(
         ),
         "tracker_rate_cap_hz": float(tracker_budget.rate_cap_hz),
         "tracker_rate_clipped": bool(tracker_budget.rate_clipped),
+        # The rates and clipping flag above are the on-axis star's, whatever
+        # fiber_crlb_source the chip Fisher CRLB used.
+        "tracker_rate_source": "on_axis",
     }
     if params.fiber_metrology_residual_nm is not None and not tracks_metrology:
         metro_sigma_m = float(params.fiber_metrology_residual_nm) / _M_TO_NM
@@ -1981,6 +1994,7 @@ def _photon_kalman_common_terms_rad2(
                 "fiber_per_mode_f_3db_equiv_hz": float(fiber_f3db_hz),
                 "fiber_per_mode_bandwidth_hz": float(fiber_bandwidth_hz),
                 "fiber_crlb_m_sqrt_s": float(fiber_crlb_m_sqrt_s),
+                "fiber_crlb_source": params.fiber_crlb_source,
                 "fiber_photon_budget": (
                     f"per_pol_arm (1 of {n_arms} pooled arms)"
                     if n_arms > 1
@@ -2745,19 +2759,24 @@ def _chip_fisher_result(
                 wavelength_groups=wl_groups,
                 expected_counts_by_wavelength=arm_rows,
             )
+            mu_src = np.asarray(resp.expected_counts, dtype=np.float64)
+            jacobian = resp.response_counts_per_m
         else:
-            resp = partially_coherent_channel_count_response(
-                u_stack=u_arm,
-                field_rows=disk_rows[..., arm_i],
+            mu_src, jacobian = _disk_channel_counts(
+                u_arm=u_arm,
+                rows=disk_rows[..., arm_i],
+                field_out_arm=field_out[:, :, min(arm_i, field_out.shape[2] - 1)],
                 wavelengths_m=wavelengths_m,
-                port_indices=bright_idx,
-                wavelength_groups=wl_groups,
-                counts_per_power=_counts_per_unit_power(u_arm[bright_idx], in_arm, arm_rows),
+                bright_idx=bright_idx,
+                wl_groups=wl_groups,
+                tracker_budget=tracker_budget,
+                arm_i=arm_i,
+                n_arms=n_arms,
+                stage_name=stage_name,
             )
-        mu_src = np.asarray(resp.expected_counts, dtype=np.float64)
         dark_ch = float(params.dark_rate_hz_per_channel)
         mu_var = np.where(mu_src > 0.0, mu_src + dark_ch, 0.0)
-        arm_jacobians.append(vis * (resp.response_counts_per_m @ collapse))
+        arm_jacobians.append(vis * (jacobian @ collapse))
         arm_rates.append(mu_var)
 
     return _fisher_for_params(
@@ -2842,22 +2861,58 @@ def _stellar_disk_rows(
     return rows * np.sqrt(ratio)
 
 
-def _counts_per_unit_power(
-    u_bright: np.ndarray,
-    in_field: np.ndarray,
-    rates: np.ndarray,
-) -> np.ndarray:
-    """Detector counts per unit chip-output power, ``(n_bright, n_wl)``.
+def _disk_channel_counts(
+    *,
+    u_arm: np.ndarray,
+    rows: np.ndarray,
+    field_out_arm: np.ndarray,
+    wavelengths_m: np.ndarray,
+    bright_idx: np.ndarray,
+    wl_groups: tuple[np.ndarray, ...],
+    tracker_budget: _TrackerPhotonBudget,
+    arm_i: int,
+    n_arms: int,
+    stage_name: str,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Bright channel counts and piston Jacobian of one arm for the star's disk.
 
-    The on-axis rates over the on-axis powers, port by port, so any per-port
-    count cap the rates carry stays with its port. A port the on-axis field
-    leaves exactly dark has no ratio of its own; it takes the largest ratio
-    at its wavelength (an uncapped detector).
+    The detector converts power to counts with one factor per wavelength and
+    arm; it is recovered as the arm's total unclipped rate over its total
+    chip-output power, summed over every output so no port's ratio rests on
+    a near-zero power. The disk's counts are that factor times its power in
+    each output; then the per-output, per-AWG-group SNSPD cap clips counts
+    and Jacobian rows together, as the on-axis path clips its rates.
     """
 
-    power = np.abs(np.einsum("bmk,mk->bk", u_bright, in_field)) ** 2
-    ratio = np.divide(rates, power, out=np.zeros_like(rates), where=power > 0.0)
-    return np.where(power > 0.0, ratio, ratio.max(axis=0))
+    rates = tracker_budget.all_unclipped_phys_by_wl_hz
+    n_ports = field_out_arm.shape[0]
+    if rates is None or rates.shape[0] != n_ports * n_arms:
+        raise ValueError(
+            f"{stage_name}: fiber_crlb_source='disk' needs detector rates for all "
+            f"{n_ports} chip outputs x {n_arms} arm(s); got "
+            f"{None if rates is None else rates.shape[0]} rows."
+        )
+    info_scale = float(tracker_budget.information_to_photon_scale)
+    total_rate = rates[arm_i::n_arms].sum(axis=0) * info_scale
+    total_power = np.sum(np.abs(field_out_arm) ** 2, axis=0)
+    counts_per_power = np.divide(
+        total_rate, total_power, out=np.zeros_like(total_rate), where=total_power > 0.0
+    )
+    resp = partially_coherent_channel_count_response(
+        u_stack=u_arm,
+        field_rows=rows,
+        wavelengths_m=wavelengths_m,
+        port_indices=bright_idx,
+        wavelength_groups=wl_groups,
+        counts_per_power=np.broadcast_to(counts_per_power, (bright_idx.size, total_power.size)),
+    )
+    counts = resp.expected_counts
+    cap = float(tracker_budget.per_channel_cap_hz)
+    clip = np.ones_like(counts)
+    if cap > 0.0 and info_scale > 0.0:
+        phys = counts / info_scale
+        clip = np.where(phys > cap, cap / np.maximum(phys, 1.0e-30), 1.0)
+    return counts * clip, resp.response_counts_per_m * clip[:, np.newaxis]
 
 
 def _fisher_for_params(

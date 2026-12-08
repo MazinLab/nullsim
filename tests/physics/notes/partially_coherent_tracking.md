@@ -48,8 +48,10 @@ n_pm = (N / 2) (1 +- V cos phi),     dn_pm/dphi = -+ (N / 2) V sin phi,
 F(phi) = sum (dn/dphi)^2 / n = N V^2 sin^2 phi / (1 - V^2 cos^2 phi).
 ```
 
-For `V = 1`, `F = N` at every phase, the null included: the dark output's
-`(dn)^2 / n` stays finite as `n -> 0` because `dn` vanishes like `sqrt(n)`.
+For `V = 1`, `F = N` at every phase off the null and tends to `N` at it: the
+dark output's `(dn)^2 / n` stays finite as `n -> 0` because `dn` vanishes
+like `sqrt(n)`. At the null itself `F` is that limit, a 0/0 form, not a
+value the counts define.
 For `V < 1` the dark output never goes below `N (1 - V) / 2`, and near the
 null, `phi = pi + eps`,
 
@@ -73,13 +75,18 @@ trapezoid), a quadrature difference.
 ## Count normalization in the tracker
 
 The detector stages price the star on axis. `fiber_crlb_source = "disk"`
-keeps each port's counts per unit power `c_b` from the on-axis rates (so a
-per-port count cap stays with its port; an output exactly dark on axis takes
-the largest `c_b` at its wavelength), and rescales the disk rows at each
+recovers the detector's one conversion from power to counts at each
+wavelength and arm, the arm's total unclipped rate over its total chip-output
+power summed over every output (a per-output ratio would divide an exactly
+dark output's zero rate by roundoff). It rescales the disk rows at each
 wavelength and arm to the on-axis total power, so the star's total rate is
-unchanged and only its distribution over outputs moves. The rescaling is the
+unchanged and only its distribution over outputs moves; the rescaling is the
 disk-averaged off-axis coupling loss, about 1e-4 for 1 mas on 3 m
-subapertures; the paper script omits it.
+subapertures, which the paper script omits. Only then does the
+per-output, per-AWG-group SNSPD cap act, on the disk's counts and Jacobian
+rows together, as the on-axis path caps its rates. The tracker's published
+usable rate and clipping flag stay the on-axis ones
+(`tracker_rate_source = "on_axis"`).
 
 ## Floors
 
