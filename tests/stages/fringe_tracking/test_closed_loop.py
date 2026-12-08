@@ -17,6 +17,7 @@ import pytest
 from pydantic import ValidationError
 
 from nullsim.pipeline import (
+    Field,
     Geometry,
     OPDBudget,
     OPDComponent,
@@ -2512,3 +2513,108 @@ def test_chip_fisher_four_telescope_common_mode_matches_half_split_signs() -> No
     assert math.isfinite(res_half.common_crlb_m_sqrt_s)
     assert math.isinf(res_pair01.common_crlb_m_sqrt_s)
 
+
+
+def _disk_fisher_state(u: np.ndarray, field: np.ndarray, diameter_mas: float):
+    """Two telescopes of two fibers 80 m apart, an achromatic 4-mode chip
+    ``u`` with every output bright, chip-input ``field`` ``(4,)`` in one arm,
+    and bright rates 1e9 Hz per unit output power."""
+
+    from nullsim.stages.fringe_tracking.closed_loop import _TrackerPhotonBudget
+
+    wavelengths = (1.20, 1.22, 1.24, 1.26, 1.28, 1.30)
+    u_stack = np.repeat(u[:, :, np.newaxis], len(wavelengths), axis=2)
+    field_in = np.repeat(field[:, np.newaxis], len(wavelengths), axis=1)
+    field_out = np.einsum("pmw,mw->pw", u_stack, field_in)[:, :, np.newaxis]
+    state = SimulationState.empty({"wavelength_grid_um": wavelengths})
+    state = replace(
+        state,
+        field=Field(amplitudes=field_out, wavelength_grid_um=wavelengths,
+                    mode_labels=tuple(f"out_{i}" for i in range(4))),
+        geometry=Geometry(
+            n_apertures=2,
+            aperture_positions_pupil_m=np.array(
+                [[-41.0, 0.0], [-39.0, 0.0], [39.0, 0.0], [41.0, 0.0]]
+            ),
+            effective_collecting_area_m2=4.0,
+        ),
+        scene=Scene(star_angular_diameter_mas=diameter_mas),
+        results=state.results.add_component(
+            "chip.kernel_mzi_mesh", {"u_stack": u_stack, "n_bright_ports": 4}
+        ),
+    )
+    rates = 1.0e9 * np.abs(field_out[:, :, 0]) ** 2
+    budget = _TrackerPhotonBudget(
+        photons_per_channel_per_frame=1.0, rate_per_port_hz=1.0,
+        usable_rate_per_port_hz=1.0, rate_cap_hz=0.0, rate_clipped=False,
+        bright_usable_rates_by_wl_hz=rates,
+    )
+    return state, budget
+
+
+def _disk_fisher_crlbs(u, field, diameter_mas, **params) -> tuple[float, float]:
+    from nullsim.stages.fringe_tracking.closed_loop import _chip_fisher_result
+
+    state, budget = _disk_fisher_state(u, field, diameter_mas)
+    result = _chip_fisher_result(
+        state=state,
+        params=ClosedLoopFringeTracker.Params(
+            control_model="photon_kalman", fiber_crlb_model="chip_fisher",
+            fiber_opd_rms_nm=50.0, **params,
+        ),
+        tracker_budget=budget,
+        stage_name="fringe_tracking",
+    )
+    return result.common_crlb_m_sqrt_s, result.intra_rms_crlb_m_sqrt_s
+
+
+def _chip_with_dark_output(field: np.ndarray, leak: float, seed: int) -> np.ndarray:
+    """A random 4x4 unitary whose output 0 carries ``leak`` of the field's power."""
+
+    rng = np.random.default_rng(seed)
+    unit = field / np.linalg.norm(field)
+    w = rng.normal(size=4) + 1j * rng.normal(size=4)
+    w -= np.vdot(unit, w) * unit
+    q0 = np.sqrt(1.0 - leak) * w / np.linalg.norm(w) + np.sqrt(leak) * unit
+    raw = np.column_stack([q0, rng.normal(size=(4, 3)) + 1j * rng.normal(size=(4, 3))])
+    q, r = np.linalg.qr(raw)
+    q[:, 0] *= r[0, 0] / abs(r[0, 0])  # undo QR's phase on the first column
+    return q.conj().T
+
+
+def test_chip_fisher_disk_source_matches_on_axis_for_a_point_star() -> None:
+    field = np.array([1.0, 0.9, 1.1, 1.0]) * np.exp(1j * np.array([0.0, 0.3, -0.2, 0.5]))
+    u = _chip_with_dark_output(field, leak=0.2, seed=1)
+    on_axis = _disk_fisher_crlbs(u, field, 0.0)
+    disk = _disk_fisher_crlbs(u, field, 0.0, fiber_crlb_source="disk")
+    np.testing.assert_allclose(disk, on_axis, rtol=1e-12)
+    # The default reads no scene: a resolved star leaves it unchanged.
+    assert _disk_fisher_crlbs(u, field, 1.0) == on_axis
+
+
+def test_chip_fisher_disk_source_charges_a_bright_output_dark_on_axis() -> None:
+    """Output 0 at 1e-6 of the on-axis power keeps (dn)^2/n for a point star;
+    the 1 mas disk on an 80 m baseline fills it and takes that information,
+    while a chip without a dark bright output barely notices the disk."""
+
+    field = np.array([1.0, 0.9, 1.1, 1.0]) * np.exp(1j * np.array([0.0, 0.3, -0.2, 0.5]))
+    ratios = {}
+    for leak in (1.0e-6, 0.2):
+        u = _chip_with_dark_output(field, leak=leak, seed=1)
+        point = np.array(_disk_fisher_crlbs(u, field, 1.0))
+        disk = np.array(_disk_fisher_crlbs(u, field, 1.0, fiber_crlb_source="disk"))
+        assert np.all(np.isfinite(point)) and np.all(np.isfinite(disk))
+        ratios[leak] = disk / point
+    assert np.all(ratios[1.0e-6] > 1.5)
+    assert np.all(ratios[0.2] < 1.1)
+
+
+def test_chip_fisher_disk_source_needs_chip_fisher_and_reads_the_scene() -> None:
+    with pytest.raises(ValidationError, match="fiber_crlb_source"):
+        ClosedLoopFringeTracker.Params(control_model="photon_kalman", fiber_crlb_source="disk")
+    stage = ClosedLoopFringeTracker(
+        {"control_model": "photon_kalman", "fiber_crlb_model": "chip_fisher",
+         "fiber_crlb_source": "disk"},
+        _context(Path(".")),
+    )
+    assert {"scene", "throughput", "field", "results"} <= stage.required_consumes()

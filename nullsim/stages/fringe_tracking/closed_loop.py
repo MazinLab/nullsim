@@ -65,6 +65,7 @@ from pydantic import Field as PydanticField
 
 from nullsim.physics.fringe_observability import (
     differential_piston_basis,
+    partially_coherent_channel_count_response,
     spectral_channel_count_response_matrix,
 )
 from nullsim.physics.fringe_tracking import (
@@ -252,6 +253,14 @@ class ClosedLoopFringeTracker(BaseStage):
         fiber_covariance_model: Literal["iid", "projected"] = "iid"
         fiber_crlb_model: Literal["scalar", "chip_fisher"] = "scalar"
         fiber_crlb_n_spectral_channels: int = PydanticField(default=4, ge=1)
+        # Star seen by the chip_fisher bright-output counts. "on_axis" is the
+        # detector's on-axis rates. "disk" is the scene star's uniform disk:
+        # the disk-coherence rows of each arm's chip-input field, counted at
+        # the detector's counts per unit power and the on-axis total stellar
+        # power, so an output the on-axis star leaves nearly dark collects
+        # the disk's light (and loses the piston information a near-null
+        # point source keeps). Reads the scene and the pupil geometry.
+        fiber_crlb_source: Literal["on_axis", "disk"] = "on_axis"
         # Optional post-metrology science-wavelength fiber OPD residual (nm).
         # By default it is left uncorrected by starlight (the same disturbance
         # is never corrected twice); fiber_metrology_starlight_tracking below
@@ -298,6 +307,10 @@ class ClosedLoopFringeTracker(BaseStage):
                     "fiber_covariance_model = 'projected', and "
                     "fiber_crlb_model = 'chip_fisher'."
                 )
+            if self.fiber_crlb_source == "disk" and self.fiber_crlb_model != "chip_fisher":
+                raise ValueError(
+                    "fiber_crlb_source = 'disk' needs fiber_crlb_model = 'chip_fisher'."
+                )
             if (
                 self.fiber_opd_rms_nm > 0.0
                 or self.fiber_metrology_residual_nm is not None
@@ -333,6 +346,10 @@ class ClosedLoopFringeTracker(BaseStage):
         params = self.params_model
         if params.fiber_crlb_model == "chip_fisher":
             required.update({"field", "results"})
+        if params.fiber_crlb_source == "disk":
+            # The star's diameter and pointing, and (sector subapertures) the
+            # injection's coupling design wavelength.
+            required.update({"scene", "throughput"})
         if params.simultaneous_science_bands or params.simultaneous_science_band_specs:
             # Pooled bands price each band's photons from the scene star.
             required.add("scene")
@@ -2692,12 +2709,21 @@ def _chip_fisher_result(
 
     collapse = _physical_mode_collapse_matrix(state, n_modes, n_phys)
     vis = float(params.fringe_visibility)
+    in_arms = [
+        np.einsum(
+            "pmk,pk->mk", u_arm.conj(), field_out[:, :, min(arm_i, field_out.shape[2] - 1)]
+        )
+        for arm_i, u_arm in enumerate(arm_stacks)
+    ]
+    disk_rows = (
+        _stellar_disk_rows(state, np.stack(in_arms, axis=2), wavelength_grid_um, stage_name)
+        if params.fiber_crlb_source == "disk"
+        else None
+    )
     arm_jacobians: list[np.ndarray] = []
     arm_rates: list[np.ndarray] = []
     for arm_i, u_arm in enumerate(arm_stacks):
-        pol_i = min(arm_i, field_out.shape[2] - 1)
-        out_arm = field_out[:, :, pol_i]  # (n_ports, n_wl)
-        in_arm = np.einsum("pmk,pk->mk", u_arm.conj(), out_arm)
+        in_arm = in_arms[arm_i]
         if bright_usable_2d.shape[0] == n_bright * n_arms:
             # Match detector.mkid's arm-interleaved (bright_0_A, bright_0_B) layout.
             arm_rows = bright_usable_2d[arm_i::n_arms]
@@ -2710,14 +2736,24 @@ def _chip_fisher_result(
                 f"{stage_name}: bright-port count {bright_usable_2d.shape[0]} "
                 f"does not match n_bright={n_bright} x n_arms={n_arms}."
             )
-        resp = spectral_channel_count_response_matrix(
-            u_stack=u_arm,
-            input_fields=in_arm,
-            wavelengths_m=wavelengths_m,
-            port_indices=bright_idx,
-            wavelength_groups=wl_groups,
-            expected_counts_by_wavelength=arm_rows,
-        )
+        if disk_rows is None:
+            resp = spectral_channel_count_response_matrix(
+                u_stack=u_arm,
+                input_fields=in_arm,
+                wavelengths_m=wavelengths_m,
+                port_indices=bright_idx,
+                wavelength_groups=wl_groups,
+                expected_counts_by_wavelength=arm_rows,
+            )
+        else:
+            resp = partially_coherent_channel_count_response(
+                u_stack=u_arm,
+                field_rows=disk_rows[..., arm_i],
+                wavelengths_m=wavelengths_m,
+                port_indices=bright_idx,
+                wavelength_groups=wl_groups,
+                counts_per_power=_counts_per_unit_power(u_arm[bright_idx], in_arm, arm_rows),
+            )
         mu_src = np.asarray(resp.expected_counts, dtype=np.float64)
         dark_ch = float(params.dark_rate_hz_per_channel)
         mu_var = np.where(mu_src > 0.0, mu_src + dark_ch, 0.0)
@@ -2731,6 +2767,97 @@ def _chip_fisher_result(
         n_apertures=n_ap,
         n_fibers=n_fibers,
     )
+
+
+def _stellar_disk_rows(
+    state: SimulationState,
+    in_fields: np.ndarray,
+    wavelength_grid_um: tuple[float, ...],
+    stage_name: str,
+) -> np.ndarray:
+    """The scene star's uniform disk as incoherent rows of each arm's
+    chip-input field: ``(M, n_wl, n_arms)`` -> ``(K, M, n_wl, n_arms)``.
+
+    The rows are the chip optimizer's disk-coherence rows (the static field
+    phases carried, the quadrature grid converged as there), rescaled at
+    each wavelength and arm to the on-axis field's total power: the detector
+    rates price the star on axis, and the disk redistributes that light over
+    the outputs. The rescaling is the disk-averaged off-axis coupling loss,
+    about 1e-4 for 1 mas on 3 m subapertures. A point star is its field.
+    """
+
+    from nullsim.stages._utils import (
+        mode_acceptance_from_state,
+        mode_origin_positions_m,
+        project_aperture_positions_for_pointing,
+        sector_bisector_angles_from_state,
+        sector_coupling_design_wavelength_m,
+        subaperture_shape_from_state,
+    )
+    from nullsim.stages.chip_optimization import (
+        _converged_disk_coherence_grid,
+        _disk_coherence_field_stack,
+        _mode_diameters_m,
+        _stellar_radius_rad,
+    )
+
+    radius_rad = _stellar_radius_rad(state)
+    if radius_rad <= 0.0:
+        return in_fields[np.newaxis]
+    n_modes = in_fields.shape[0]
+    positions = state.geometry.aperture_positions_pupil_m
+    diameters = _mode_diameters_m(state, n_modes)
+    if positions is None or diameters is None:
+        raise ValueError(
+            f"{stage_name}: fiber_crlb_source='disk' needs "
+            "geometry.aperture_positions_pupil_m and per-mode diameters."
+        )
+    positions = project_aperture_positions_for_pointing(
+        np.asarray(positions, dtype=np.float64),
+        altitude_deg=state.scene.altitude_deg,
+        azimuth_deg=state.scene.azimuth_deg,
+        aperture_origins_m=mode_origin_positions_m(state.geometry, n_modes),
+    )
+    common = dict(
+        wavelength_grid_um=wavelength_grid_um,
+        sub_diameters_m=diameters,
+        stellar_radius_rad=radius_rad,
+        subaperture_shape=subaperture_shape_from_state(state),
+        sector_bisector_angles_rad=sector_bisector_angles_from_state(state, n_modes),
+        sector_design_wavelength_m=sector_coupling_design_wavelength_m(state),
+        acceptance=mode_acceptance_from_state(state),
+    )
+    # The chip optimizer's starting grid (disk_coherence_n_radial, _n_pa).
+    n_radial, n_pa = _converged_disk_coherence_grid(
+        in_fields[np.newaxis], positions, n_radial=41, n_pa=16, **common
+    )
+    rows = _disk_coherence_field_stack(
+        in_fields, positions, n_radial=n_radial, n_pa=n_pa, grid_checked=True, **common
+    )
+    point_power = np.sum(np.abs(in_fields) ** 2, axis=0)
+    disk_power = np.sum(np.abs(rows) ** 2, axis=(0, 1))
+    ratio = np.divide(
+        point_power, disk_power, out=np.zeros_like(point_power), where=disk_power > 0.0
+    )
+    return rows * np.sqrt(ratio)
+
+
+def _counts_per_unit_power(
+    u_bright: np.ndarray,
+    in_field: np.ndarray,
+    rates: np.ndarray,
+) -> np.ndarray:
+    """Detector counts per unit chip-output power, ``(n_bright, n_wl)``.
+
+    The on-axis rates over the on-axis powers, port by port, so any per-port
+    count cap the rates carry stays with its port. A port the on-axis field
+    leaves exactly dark has no ratio of its own; it takes the largest ratio
+    at its wavelength (an uncapped detector).
+    """
+
+    power = np.abs(np.einsum("bmk,mk->bk", u_bright, in_field)) ** 2
+    ratio = np.divide(rates, power, out=np.zeros_like(rates), where=power > 0.0)
+    return np.where(power > 0.0, ratio, ratio.max(axis=0))
 
 
 def _fisher_for_params(
