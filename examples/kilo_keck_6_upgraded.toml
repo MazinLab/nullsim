@@ -5,8 +5,10 @@
 # Extends the paper baseline examples/kilo_keck_6.toml without modifying it.
 #
 # Key upgrades relative to kilo_keck_6.toml:
-#   - Unequal coarse delay-line loss [2.0, 0.0] dB (removes the passive 2 dB
-#     attenuator on the undelayed telescope; chip retunes for unequal inputs).
+#   - Delay stack loss on both telescopes, [2.0, 2.0] dB (2026-12-07). The
+#     geometric delay changes sign across the sky, so each telescope has an
+#     evacuated delay stack and both arms carry its loss. The earlier
+#     [2.0, 0.0] assumed a stack on one telescope only.
 #   - Reduced photometric pickoff tap (0.30 -> 0.10, +28.6% science photons
 #     with 3-sigma headroom for ~3% RMS coupling fluctuations).
 #   - Minimal-branch initialization and power-conserving 4-channel AWG tracker
@@ -36,11 +38,11 @@ extends = "kilo_keck_6.toml"
 
 [run]
 name = "kilo_keck_6_upgraded"
-description = "KILO Keck N=6 upgraded design (unequal delay, 10% tap, 4-ch AWG Kalman-Bucy tracker)."
+description = "KILO Keck N=6 upgraded design (10% tap, 4-ch AWG Kalman-Bucy tracker)."
 
 [[pipeline.stages]]
 id = "delay_lines"
-fixed_delay_line_loss_db_per_telescope = [2.0, 0.0]
+fixed_delay_line_loss_db_per_telescope = [2.0, 2.0]
 fixed_delay_line_loss_mode = "attenuator"
 
 [[pipeline.stages]]
