@@ -17,6 +17,10 @@
 #   - SNSPD tracker QE (0.85), delayed continuous-time Kalman-Bucy fiber-drift
 #     estimator, projected within-telescope fiber covariance, and deployed-chip
 #     4-channel Fisher fiber CRLB.
+#   - Piston observability on the resolved star (2026-12-07): the optimizer's
+#     tracker and joint regularizers and the tracker's Fisher bound count the
+#     stellar disk in every bright output, not an on-axis point. A point
+#     source rewarded bright outputs left nearly dark, which the disk fills.
 #   - Unconstrained low-end amplitude-servo bandwidth (min 10 Hz vs 100 Hz) and
 #     per-port MKID-response matched-filter / Rank1DC diagnostics.
 #   - Equal-area physical disk quadrature for characterization mode and
@@ -55,6 +59,7 @@ minimal_branch_init = true
 tracker_observability_min_singular_per_nm = 5.0e-3
 tracker_observability_n_spectral_channels = 4
 tracker_observability_grouped_channels = true
+observability_source = "disk"
 
 [[pipeline.stages]]
 id = "fringe_tracking"
@@ -63,6 +68,7 @@ fiber_estimator_model = "kalman_bucy"
 fiber_covariance_model = "projected"
 fiber_crlb_model = "chip_fisher"
 fiber_crlb_n_spectral_channels = 4
+fiber_crlb_source = "disk"
 # Keep the inherited 4-SNSPD-per-physical-bright-port hardware budget (1 SNSPD
 # on each of the 4 AWG spectral outputs per port per arm -> 8e8 cps pooled across
 # two PBS arms, matching kilo_keck_6.toml without adding extra detectors).

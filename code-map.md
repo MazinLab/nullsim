@@ -194,12 +194,12 @@ the strings used in TOML under `[[pipeline.stages]]`.
 | `chip.kernel_mzi_mesh` | `stages/chip/kernel_mzi_mesh.py` | `field`, `throughput` (+ `results` when `optimization_source` is set) | `field`, `throughput`, `results` | Kernel-nulling Clements MZI mesh; supports per-pol-arm deployment. |
 | `chip.quadrature_reference_mesh` | `stages/chip/quadrature_reference_mesh.py` | `field`, `throughput` | `field`, `throughput`, `results` | Ideal 2N-output quadrature-reference mesh (N tracker + N science rows). |
 | `chip_optimization.scipy` | `stages/chip_optimization/scipy.py` | `field`, `throughput`, `geometry` (+ `scene` with disk samples or a non-Taylor `kernel_basis`) | `results` | Scipy broadband chip optimization with optional finite-disk constraints. Restarts run in a spawn process pool when `n_workers > 1`. |
-| `chip_optimization.torch` | `stages/chip_optimization/torch.py` | `field`, `throughput`, `geometry` (+ `scene` with disk samples or a non-Taylor `kernel_basis`, + `results` with `warm_start_source`) | `results` | Torch/autograd chip optimization: batched wavelength solves, Taylor, disk-eigenmode, or disk-coherence stellar rows, tracker/amplitude/joint observability regularization. BFGS runs on the BLAS driver in `_bfgs.py` (`bfgs_implementation = "scipy"` for comparison). Restarts run in a spawn process pool when `n_workers > 1`. Restart selection scores the DAC-quantized deployed chip on the full detector grid. |
+| `chip_optimization.torch` | `stages/chip_optimization/torch.py` | `field`, `throughput`, `geometry` (+ `scene` with disk samples or a non-Taylor `kernel_basis`, + `results` with `warm_start_source`) | `results` | Torch/autograd chip optimization: batched wavelength solves, Taylor, disk-eigenmode, or disk-coherence stellar rows, tracker/amplitude/joint observability regularization. BFGS runs on the BLAS driver in `_bfgs.py` (`bfgs_implementation = "scipy"` for comparison). Restarts run in a spawn process pool when `n_workers > 1`. Restart selection scores the DAC-quantized deployed chip on the full detector grid. `observability_source = "disk"` evaluates the observability regularizers on the scene star's disk (contract note below). |
 | `chip_optimization.ideal_kernel` | `stages/chip_optimization/ideal_kernel.py` | `field`, `throughput`, `geometry` | `results` | Guyon et al. (2013) ideal achromatic kernel-null projector; warm-start source for Clements refinements. |
 | `detector.ideal_counter` | `stages/detector/ideal_counter.py` | `field`, `throughput`, `scene`, `geometry` | `photon_rates`, `results` | Simple ideal detector for the vertical slice. |
 | `detector.mkid` | `stages/detector/mkid.py` | `field`, `throughput`, `scene`, `geometry` | `photon_rates`, `results`, `throughput` | MKID QE, saturation, count rates, opt-in energy-resolution redistribution. |
 | `detector.snspd` | `stages/detector/snspd.py` | `field`, `throughput`, `scene`, `geometry` | `photon_rates`, `results`, `throughput` | SNSPD QE, saturation, dark counts. |
-| `fringe_tracking.closed_loop` | `stages/fringe_tracking/closed_loop.py` | `photon_rates`, `opd_budget`, `wavefront`, `geometry` | `opd_budget`, `results` | Closed-loop piston residuals from the full KILO servo model (the legacy servo-lag model is removed; `use_full_piston_servo_residual = false` raises), classical or photon-Kalman control; optional aperture-filtered von Karman piston, vibration, and (photon-Kalman only) Ornstein-Uhlenbeck fiber OPD drift disturbances. Opt-in fiber models: `fiber_estimator_model = "kalman_bucy"` (delayed continuous-time estimator), `fiber_covariance_model = "projected"`, `fiber_crlb_model = "chip_fisher"` (deployed-chip Fisher bound, which also replaces the common loop's CRLB). Laser fiber metrology: `fiber_metrology_residual_nm` and `fiber_metrology_bandwidth_hz` replace the raw drift with an asserted residual, left uncorrected by starlight unless `fiber_metrology_starlight_tracking = true`, which feeds it to the configured fiber estimator as an OU process. |
+| `fringe_tracking.closed_loop` | `stages/fringe_tracking/closed_loop.py` | `photon_rates`, `opd_budget`, `wavefront`, `geometry` | `opd_budget`, `results` | Closed-loop piston residuals from the full KILO servo model (the legacy servo-lag model is removed; `use_full_piston_servo_residual = false` raises), classical or photon-Kalman control; optional aperture-filtered von Karman piston, vibration, and (photon-Kalman only) Ornstein-Uhlenbeck fiber OPD drift disturbances. Opt-in fiber models: `fiber_estimator_model = "kalman_bucy"` (delayed continuous-time estimator), `fiber_covariance_model = "projected"`, `fiber_crlb_model = "chip_fisher"` (deployed-chip Fisher bound, which also replaces the common loop's CRLB; `fiber_crlb_source = "disk"` counts the resolved star's disk in the bright outputs and adds `scene` and `throughput` to the consumes). Laser fiber metrology: `fiber_metrology_residual_nm` and `fiber_metrology_bandwidth_hz` replace the raw drift with an asserted residual, left uncorrected by starlight unless `fiber_metrology_starlight_tracking = true`, which feeds it to the configured fiber estimator as an OU process. |
 | `calibration.floor_lookup` | `stages/calibration/floor_lookup.py` | `results`, `scene` | `results` | Calibration systematic floor lookup/subtraction. |
 | `sensitivity.detection_curve` | `stages/sensitivity/detection_curve.py` | `results`, `geometry`, `wavefront`, `scene`, `field`, `throughput` | `results` | Planet throughput curve, stellar-disk floor (and its value against stellar diameter on the deployed chip), realized/effective null, leakage rates, static/fast systematic split. |
 | `performance.standard` | `stages/performance/standard.py` | `results`, `scene` | `results` | SNR, integration time, and contrast curve. |
@@ -344,6 +344,21 @@ Contract notes (subtleties that are easy to get wrong):
   objective's own spectral reduction and denominator. In the static limit
   the on-axis null equals sensitivity's `ideal_chip_null_depth`, and
   `optimization_disk_null_floor_final` its `disk_null_floor`.
+- Piston observability on the resolved star. `observability_source = "disk"`
+  (`chip_optimization.torch`) and `fiber_crlb_source = "disk"`
+  (`fringe_tracking.closed_loop`, chip Fisher only) replace the on-axis point
+  with the scene star's disk-coherence rows (`_disk_coherence_field_stack`,
+  the grid of `_converged_disk_coherence_grid`). Rows add their powers and
+  derivatives in every output before whitening: they are one source, unlike
+  delay states, which stay separate pointings judged on the worst. In the
+  torch helpers a field with a trailing row axis, `(W, M, P, K)`, selects the
+  row path (`_source_rows_power_and_gram_torch`); the tracker, amplitude, and
+  joint terms, their bootstrap versions, rank-priority selection, and the
+  published singular values all take it, the amplitude-mismatch term does
+  not, and the joint rank bound is still counted on the point fields. The
+  tracker keeps each port's on-axis counts per unit power and rescales the
+  rows to the on-axis total power. Neither path floors row variances at one
+  count as the audit stage does.
 - `kernel_basis = "disk_coherence"` (both chip optimizers): the stellar rows
   are an exact factor of the scene star's disk coherence matrix at every
   optimizer wavelength and arm (`physics.characterization.disk_coherence_rows`,
@@ -440,7 +455,7 @@ pinning rationale live in `tests/physics/notes/*.md`.
 | `characterization_torch.py` | Torch backend for characterization optimization: one memoized forward per SLSQP point serves objective, constraint, and their gradients. Independent starts in a persistent spawn pool (`n_workers`), discarded on any start failure. |
 | `matched_filter.py` | Whitened multi-port spectral matched filter and nuisance-projected SNR (thin SVD). Diagnostics only: no published SNR uses them. |
 | `imaging.py` | Aperture-synthesis image reconstruction: beam patterns, photon-count observations, SNR maps, NNLS. |
-| `fringe_observability.py` | Piston/amplitude observability primitives: response matrices, SVD/CRLB, Monte Carlo estimation, Gauss-Newton capture range, acquisition scans, cophasing handoff. |
+| `fringe_observability.py` | Piston/amplitude observability primitives: response matrices, SVD/CRLB, Monte Carlo estimation, Gauss-Newton capture range, acquisition scans, cophasing handoff. `partially_coherent_channel_count_response`: channel counts and piston and fractional-intensity Jacobians of a source given as incoherent field rows (a resolved star's disk-coherence rows); derivation in `notes/partially_coherent_tracking.md`. |
 | `reflected_light.py` | Reflected-light planet/star contrast (albedo × Lambertian phase × (R_p/a)²). |
 | `ideal_coronagraph.py` | Guyon et al. (2006) ideal coronagraph bound and photon-limited 5σ contrast curve. |
 
@@ -601,7 +616,9 @@ Reference/instrument configs in the root of `examples/`:
   `kilo_keck_6.toml` (inherits `disk_coherence`): 2 dB delay stack loss on
   both telescopes, 10% photometric tap, minimal-branch start, 4-channel AWG tracker,
   SNSPD tracker QE, Kalman-Bucy projected fiber tracking with the chip-Fisher
-  CRLB, single-Stokes PDI, and the corrected catalog. Subapertures stay
+  CRLB, single-Stokes PDI, and the corrected catalog. The optimizer's
+  observability terms and the chip-Fisher CRLB see the resolved star
+  (`observability_source`, `fiber_crlb_source = "disk"`). Subapertures stay
   circular. Sector slicing is documented in the header but off. Fiber
   metrology is commented out.
 - `examples/kilo_keck_6_honest.toml` — kilo_keck_6 with three conservative
