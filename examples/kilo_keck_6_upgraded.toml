@@ -5,10 +5,20 @@
 # Extends the paper baseline examples/kilo_keck_6.toml without modifying it.
 #
 # Key upgrades relative to kilo_keck_6.toml:
-#   - Delay stack loss on both telescopes, [2.0, 2.0] dB (2026-12-07). The
-#     geometric delay changes sign across the sky, so each telescope has an
-#     evacuated delay stack and both arms carry its loss. The earlier
-#     [2.0, 0.0] assumed a stack on one telescope only.
+#   - Delay line loss on both telescopes, [1.0, 1.0] dB (2026-12-08). The
+#     geometric delay changes sign across the sky, so each telescope has its
+#     own delay line and both arms carry its loss. The delay line is a four
+#     pass evacuated rail with metal mirrors, about eight reflections, which
+#     replaces the multipass cell and its 2 dB (2026-12-07: [2.0, 2.0]; before
+#     that [2.0, 0.0], a stack on one telescope only).
+#   - The whole J window, 1.16 to 1.34 um (2026-12-08; was 1.175 to 1.325).
+#     Metal mirrors lift the band limit of the multipass cell coatings, and
+#     the atmosphere sets the edges: SkyCalc transmission at 2.5 mm of water
+#     averages 0.95 over the band and falls below 0.85 outside it. 24 bins
+#     keep the 7.5 nm bin width and the bin centers of the 20 bin grid, so
+#     wl_design_um = 1.25375 is still a bin center, and each of the four
+#     tracker channels holds six bins. The chip optimizer samples six
+#     wavelengths, the 30 nm spacing it had with five on the narrower band.
 #   - Reduced photometric pickoff tap (0.30 -> 0.10, +28.6% science photons
 #     with 3-sigma headroom for ~3% RMS coupling fluctuations).
 #   - Minimal-branch initialization and power-conserving 4-channel AWG tracker
@@ -48,9 +58,13 @@ extends = "kilo_keck_6.toml"
 name = "kilo_keck_6_upgraded"
 description = "KILO Keck N=6 upgraded design (10% tap, 4-ch AWG Kalman-Bucy tracker)."
 
+[grid]
+wavelength_bandwidth_um = 0.18
+n_wavelength_bins = 24
+
 [[pipeline.stages]]
 id = "delay_lines"
-fixed_delay_line_loss_db_per_telescope = [2.0, 2.0]
+fixed_delay_line_loss_db_per_telescope = [1.0, 1.0]
 fixed_delay_line_loss_mode = "attenuator"
 
 [[pipeline.stages]]
@@ -59,6 +73,7 @@ tap_fraction = 0.10
 
 [[pipeline.stages]]
 id = "chip_opt"
+n_wl_optimize = 6
 minimal_branch_init = true
 tracker_observability_min_singular_per_nm = 5.0e-3
 tracker_observability_n_spectral_channels = 4
@@ -104,6 +119,7 @@ id = "characterization"
 disk_weighting = "physical"
 disk_n_azimuths = 6
 broadband_through_awg = true
+broadband_n_wavelengths = 24
 
 [[pipeline.stages]]
 id = "characterization_curve"
@@ -111,6 +127,7 @@ disk_weighting = "physical"
 disk_n_azimuths = 6
 awg_throughput = 0.7
 broadband_through_awg = true
+broadband_n_wavelengths = 24
 
 [[pipeline.stages]]
 id = "pdi"

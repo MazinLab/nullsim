@@ -644,8 +644,9 @@ Reference/instrument configs in the root of `examples/`:
   Taylor values divided by 4), and the chip and both characterization stages
   run restarts with `n_workers = 5`.
 - `examples/kilo_keck_6_upgraded.toml` — upgraded KILO design extending
-  `kilo_keck_6.toml` (inherits `disk_coherence`): 2 dB delay stack loss on
-  both telescopes, 10% photometric tap, minimal-branch start, 4-channel AWG tracker,
+  `kilo_keck_6.toml` (inherits `disk_coherence`): 1 dB delay line loss on
+  both telescopes (four pass vacuum rail), the whole J window (1.16 to
+  1.34 um, 24 bins), 10% photometric tap, minimal-branch start, 4-channel AWG tracker,
   SNSPD tracker QE, Kalman-Bucy projected fiber tracking with the chip-Fisher
   CRLB, single-Stokes PDI, and the corrected catalog. The optimizer's
   observability terms and the chip-Fisher CRLB see the resolved star
