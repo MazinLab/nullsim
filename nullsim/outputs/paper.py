@@ -2505,6 +2505,7 @@ def _pdi_table_columns() -> list[str]:
         "dark_rate_per_dark_port",
         "char_planet_signal_rate_pdi",
         "char_leakage_rate_pdi",
+        "char_broadband_throughput",
         "snr_det_4h",
         "snr_pdi_continuous_4h",
         "snr_char_pdi_continuous_4h",
@@ -2799,12 +2800,14 @@ def _pdi_row(row: dict[str, Any], collection: RunCollection) -> dict[str, Any] |
         1.0 if char_planet_raw is None or row.get("char_broadband_throughput") is None
         else float(row["char_broadband_throughput"])
     )
-    char_planet = scale * char_optical * float(
+    char_planet = scale * float(
         planet_raw if char_planet_raw is None else char_planet_raw
     )
-    char_leakage = scale * char_optical * float(
+    char_leakage = scale * float(
         leakage_raw if char_leakage_raw is None else char_leakage_raw
     )
+    # Detected: the PDI SNR charges the throughput; the exported rates do not.
+    char_planet_det, char_leakage_det = char_optical * char_planet, char_optical * char_leakage
     sky = float(row.get("sky_rate_per_dark_port") or 0.0)
     dark = float(row.get("dark_rate_per_dark_port") or 0.0)
     row_record = _record_for_pdi_row(collection, row)
@@ -2888,8 +2891,8 @@ def _pdi_row(row: dict[str, Any], collection: RunCollection) -> dict[str, Any] |
             )
             char_dark_arm = 0.5 * float(row.get("char_dark_rate_per_spectro_port") or 0.0)
             snr_char = _signal_to_noise_pdi_rates(
-                char_planet,
-                char_leakage,
+                char_planet_det,
+                char_leakage_det,
                 tint,
                 pol,
                 n_spectro,
@@ -2900,8 +2903,8 @@ def _pdi_row(row: dict[str, Any], collection: RunCollection) -> dict[str, Any] |
                 imperfection_budget=char_budget,
             )
             t5_char_h = _time_to_snr5_pdi_h(
-                char_planet,
-                char_leakage,
+                char_planet_det,
+                char_leakage_det,
                 pol,
                 n_spectro,
                 snr_at_tint=snr_char,
@@ -2914,8 +2917,8 @@ def _pdi_row(row: dict[str, Any], collection: RunCollection) -> dict[str, Any] |
             )
         else:
             snr_char = _signal_to_noise_pdi_rates(
-                char_planet,
-                char_leakage,
+                char_planet_det,
+                char_leakage_det,
                 tint,
                 pol,
                 char_n_dark,
@@ -2926,8 +2929,8 @@ def _pdi_row(row: dict[str, Any], collection: RunCollection) -> dict[str, Any] |
                 imperfection_budget=char_budget,
             )
             t5_char_h = _time_to_snr5_pdi_h(
-                char_planet,
-                char_leakage,
+                char_planet_det,
+                char_leakage_det,
                 pol,
                 char_n_dark,
                 snr_at_tint=snr_char,
@@ -2972,8 +2975,11 @@ def _pdi_row(row: dict[str, Any], collection: RunCollection) -> dict[str, Any] |
         "planet_signal_rate_dark": planet_raw,
         "sky_rate_per_dark_port": sky,
         "dark_rate_per_dark_port": dark,
+        # Before the spectrograph, like every survey rate; the
+        # characterization PDI SNR charged char_broadband_throughput to them.
         "char_planet_signal_rate_pdi": float(char_planet),
         "char_leakage_rate_pdi": float(char_leakage),
+        "char_broadband_throughput": float(char_optical),
         "snr_det_4h": float(det),
         "snr_pdi_continuous_4h": float(snr_pdi),
         "snr_char_pdi_continuous_4h": float(snr_char),
@@ -4409,9 +4415,10 @@ def _char_max_resolving_power(
 
     Mirrors ``characterization.spectro``'s own max-R call, read back from its
     payload: the rates are pre-spectrograph, so the AWG optical throughput
-    applies in AWG mode; sky is summed over the spectro ports; the detector
-    pixels per port and the pixels per resolution element (1 for MKID) are
-    the stage's. The band (``band_lambda_m``, ``band_bandwidth_m``) and the
+    applies in AWG mode or under ``broadband_through_awg`` (``_awg_throughput``,
+    which reads the curve when there is no spectro payload); sky is summed
+    over the spectro ports; the detector pixels per port and the pixels per
+    resolution element (1 for MKID) are the stage's. The band (``band_lambda_m``, ``band_bandwidth_m``) and the
     R interval (``snr_min_per_bin``, ``resolving_power_floor`` and
     ``_cap``) come from the curve payload when it has them, else from the
     spectro payload; the band falls back to the global grid last.
@@ -4451,7 +4458,7 @@ def _char_max_resolving_power(
     return max_spectral_resolution(
         planet_rate_total_hz=float(planet_rate_hz),
         leakage_rate_total_hz=max(float(leakage_rate_hz), 0.0),
-        spectro_throughput=_awg_throughput(char),
+        spectro_throughput=_awg_throughput(char, char_curve),
         band_lambda_m=band_lambda_m,
         band_bandwidth_m=band_bandwidth_m,
         integration_time_s=float(integration_time_s),
@@ -4491,12 +4498,17 @@ def _char_drift(
     return fraction, tau_s
 
 
-def _awg_throughput(char: Mapping[str, Any] | None) -> float:
-    """Optical throughput ``characterization.spectro`` charged to its per-bin
-    SNR: the AWG's in AWG mode or under ``broadband_through_awg``, else 1."""
+def _awg_throughput(
+    char: Mapping[str, Any] | None,
+    char_curve: Mapping[str, Any] | None = None,
+) -> float:
+    """Optical throughput charged to the per-bin SNR: the AWG's in AWG mode
+    or under ``broadband_through_awg``, else 1. Without a
+    ``characterization.spectro`` payload, the curve's broadband throughput.
+    """
 
     if char is None:
-        return 1.0
+        return _broadband_throughput(char_curve, None)
     if char.get("spectrograph") == "awg":
         return _first_float(char.get("awg"), "throughput", default=1.0)
     return _first_float(char, "broadband_optical_throughput", default=1.0)

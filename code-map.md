@@ -295,15 +295,27 @@ Contract notes (subtleties that are easy to get wrong):
   `static_speckle_drift_var` by its square, and so `snr`, `snr_per_anchor`,
   and `contrast_5sigma`. Under `spectrograph = "mkid"` it also charges the
   per-bin SNR and max R (an AWG always charges those). Dark counts are not
-  charged. Every published rate, throughput, and leak fraction stays before
-  the spectrograph, which keeps `characterization.hdc_ccf` (built on the
-  already charged `awg_total_*`) from paying twice. Both stages publish
-  `broadband_through_awg` and `broadband_optical_throughput`, and the
-  spectro stage `integration_time_s`. `outputs/paper.py` reads
+  charged. It is rejected with an AWG that disperses part of the band
+  (`awg_window_um`, `awg_free_spectral_range_fraction < 1`), whose lost
+  light the broadband number does not model. Which keys are before the
+  spectrograph: `planet_signal_rate_hz`, `leakage_rate_hz`, the sky rates,
+  the throughputs, and the leak fractions of both stages, and the survey's
+  `char_planet_signal_rate`, `char_leakage_rate`,
+  `char_sky_rate_per_spectro_port`, `char_planet_signal_rate_pdi`, and
+  `char_leakage_rate_pdi`. Detected (after it): `awg_total_*` and the AWG
+  per-bin arrays (`awg`), which always carried the AWG, so
+  `characterization.hdc_ccf`, built on them, does not pay twice. Both stages
+  publish `broadband_through_awg` and `broadband_optical_throughput`, and
+  the spectro stage `integration_time_s`. `outputs/paper.py` reads
   `broadband_optical_throughput` (curve first, then spectro, else 1) when it
-  reprices `char_snr_4h`, records it as `char_broadband_throughput`, and
-  charges it to the characterization PDI's planet, leak, and sky. The
-  retune never sees it.
+  reprices `char_snr_4h` and `char_max_R`, records it as
+  `char_broadband_throughput` in the survey and PDI tables, and charges it
+  to the characterization PDI's planet, leak, and sky. The survey assumes
+  one throughput across its grid: a row blended from two cells carries the
+  nearer cell's. The retune never sees it. The upgraded KILO survey keeps
+  `spectrograph = "mkid"` accounting (MKID resolving power and sampling)
+  with the AWG throughput charged; only the HDC target child
+  (`kilo_keck_6_upgraded_hdc_targets.toml`) samples with the AWG.
 - `leakage_drift_fraction` / `leakage_drift_correlation_time_s` (on
   `performance.standard` and both characterization stages) add a slow OU
   drift variance beside `systematic_var`, which keeps its meaning; NSC does
@@ -639,8 +651,8 @@ Reference/instrument configs in the root of `examples/`:
   observability terms and the chip-Fisher CRLB see the resolved star
   (`observability_source`, `fiber_crlb_source = "disk"`). Every
   characterization number is behind the 0.7 AWG (`broadband_through_awg` on
-  both characterization stages). Subapertures stay circular. Sector slicing is documented in the header but off. Fiber
-  metrology is commented out.
+  both characterization stages). Subapertures stay circular. Sector slicing
+  is documented in the header but off. Fiber metrology is commented out.
 - `examples/kilo_keck_6_honest.toml` — kilo_keck_6 with three conservative
   conventions: chromatic coupling rolloff, segment-gap fill fraction, and
   WFS delivered-flux fraction.

@@ -2385,32 +2385,93 @@ def _awg_charged_pair(
     )
 
 
-def test_broadband_through_awg_charges_every_optical_term_but_dark(tmp_path: Path) -> None:
-    """Signal, leak, and sky counts carry the AWG throughput, the systematic
-    and drift variances its square; dark counts, the published rates, the
-    retuned chip, and the AWG spectrum do not move. Off, the counts are the
-    pre-spectrograph rates times the integration time."""
+@pytest.fixture(scope="module")
+def _planet_pointing_upstream(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[SimulationState, dict[str, Any], Path]:
+    """examples/test/hdc_ccf_smoke.toml up to its characterization stage, with
+    30 nm of static WFE on the AO and a fringe observability audit, so a
+    planet-pointed retune carries a static speckle drift term. Returns the
+    state, the config's characterization params, and a run directory."""
 
-    off, on = _awg_charged_pair(
-        tmp_path,
-        _state(),
-        n_sky_background_hz=50.0,
-        n_dark_count_hz=3.0,
-        residual_speckle_stability_factor=0.1,
-        leakage_drift_fraction=0.05,
+    import tomllib
+
+    from nullsim.config import load_config
+    from nullsim.config.hashes import canonical_toml_dumps
+    from nullsim.pipeline import run
+
+    tmp = tmp_path_factory.mktemp("pointing")
+    smoke = Path(__file__).resolve().parents[3] / "examples" / "test" / "hdc_ccf_smoke.toml"
+    base = tomllib.loads(smoke.read_text())
+    stages = base["pipeline"]["stages"]
+    cut = [stage["id"] for stage in stages].index("characterization")
+    cfg = {key: base[key] for key in ("run", "grid", "scene", "observation")}
+    cfg["cache"] = {"enabled": False}
+    cfg["output"] = {"dir": str(tmp / "{timestamp}"), "plots": [], "tables": []}
+    cfg["pipeline"] = {
+        "stages": [
+            {**stage, "static_wfe_nm_rms": 30.0} if stage["id"] == "ao" else stage
+            for stage in stages[:cut]
+        ]
+        + [{"id": "fringe_observability", "type": "diagnostics.fringe_observability"}]
+    }
+    path = tmp / "upstream.toml"
+    path.write_text(canonical_toml_dumps(cfg))
+    char = {k: v for k, v in stages[cut].items() if k not in ("id", "type")}
+    return run(load_config(str(path))).state, char, tmp
+
+
+def _planet_pointing_spectro(
+    upstream: tuple[SimulationState, dict[str, Any], Path], **overrides: object
+) -> dict[str, Any]:
+    state, char, tmp = upstream
+    params = {
+        **char,
+        "pointing": "planet",
+        "static_speckle_drift_fraction": 0.1,
+        "resolving_power_cap": 1.0e9,
+        **overrides,
+    }
+    return SpectroCharacterization(params, _context(tmp)).apply(state).results.components[
+        "characterization.spectro"
+    ]
+
+
+def test_broadband_through_awg_charges_every_optical_term_but_dark(
+    _planet_pointing_upstream: tuple[SimulationState, dict[str, Any], Path],
+) -> None:
+    """AWG accounting, planet pointing: signal, leak, and sky counts carry
+    the AWG throughput, the systematic, drift, and static speckle drift
+    variances its square; dark counts, the published rates, the retuned chip,
+    the AWG spectrum, and the (interior) max R do not move. Off, the counts
+    are the pre-spectrograph rates times the integration time."""
+
+    off, on = (
+        _planet_pointing_spectro(
+            _planet_pointing_upstream,
+            awg_throughput=0.5,
+            broadband_through_awg=flag,
+            n_sky_background_hz=50.0,
+            n_dark_count_hz=3.0,
+            residual_speckle_stability_factor=1.0e-3,
+            leakage_drift_fraction=1.0e-4,
+        )
+        for flag in (False, True)
     )
 
     for key in ("planet_signal_rate_hz", "leakage_rate_hz", "sky_rate_hz_per_spectro_port",
                 "eps_systematic", "servo_bw_hz", "max_spectral_resolution",
                 "awg_total_planet_rate_hz", "awg_total_leakage_rate_hz", "D"):
         assert on[key] == off[key], key
+    assert 1.0 < off["max_spectral_resolution"] < 1.0e9
     np.testing.assert_array_equal(on["optimal_chip_params"], off["optimal_chip_params"])
     for key in ("S", "B", "Sky"):
         assert on[key] == pytest.approx(0.5 * off[key], rel=1e-12), key
-    for key in ("systematic_var", "leakage_drift_var"):
-        assert off[key] > 0.0
+    for key in ("systematic_var", "leakage_drift_var", "static_speckle_drift_var"):
+        assert off[key] > 0.0, key
         assert on[key] == pytest.approx(0.25 * off[key], rel=1e-12), key
-    noise = sum(on[k] for k in ("S", "B", "D", "Sky", "systematic_var", "leakage_drift_var"))
+    noise = sum(on[k] for k in ("S", "B", "D", "Sky", "systematic_var", "leakage_drift_var",
+                                "static_speckle_drift_var"))
     assert on["snr"] == pytest.approx(on["S"] / math.sqrt(noise), rel=1e-12)
     # The drift-limited ceiling S / sqrt(drift variance) is a ratio of
     # optical terms: the throughput cancels.
@@ -2419,8 +2480,30 @@ def test_broadband_through_awg_charges_every_optical_term_but_dark(tmp_path: Pat
     )
     assert (off["broadband_through_awg"], off["broadband_optical_throughput"]) == (False, 1.0)
     assert (on["broadband_through_awg"], on["broadband_optical_throughput"]) == (True, 0.5)
-    assert on["integration_time_s"] == off["integration_time_s"] == 100.0
-    assert off["S"] == pytest.approx(off["planet_signal_rate_hz"] * 100.0, rel=1e-12)
+    t = off["integration_time_s"]
+    assert on["integration_time_s"] == t
+    assert off["S"] == pytest.approx(off["planet_signal_rate_hz"] * t, rel=1e-12)
+
+
+def test_closed_awg_port_reports_zero_broadband_snr(
+    _planet_pointing_upstream: tuple[SimulationState, dict[str, Any], Path],
+) -> None:
+    """Throughput 0 with planet pointing and static speckle drift: every
+    count and variance is zero, and the SNR is 0, not a division by zero."""
+
+    payload = _planet_pointing_spectro(
+        _planet_pointing_upstream, awg_throughput=0.0, broadband_through_awg=True,
+    )
+
+    assert payload["static_speckle_drift_var"] == 0.0
+    assert payload["snr"] == 0.0
+
+
+def test_partial_band_awg_rejects_broadband_through_awg() -> None:
+    base = {"n_modes": 2, "n_bright_ports": 1, "n_dark_ports": 0, "broadband_through_awg": True}
+    for partial in ({"awg_free_spectral_range_fraction": 0.5}, {"awg_window_um": (1.2, 1.25)}):
+        with pytest.raises(ValidationError, match="disperses part of the band"):
+            SpectroCharacterization.Params(**base, **partial)
 
 
 def test_broadband_through_awg_scales_photon_limited_mkid_snr_by_sqrt_throughput(
@@ -2505,7 +2588,7 @@ def test_survey_writer_reproduces_stage_snr_behind_the_awg(tmp_path: Path) -> No
         "residual_speckle_stability_factor": 1.0e-3, "leakage_drift_fraction": 1.0e-5,
     }
     spectro = _spectro_stage(
-        tmp_path, spectrograph="awg", n_dark_count_hz=3.0, **budget,
+        tmp_path, spectrograph="awg", n_dark_count_hz=3.0, resolving_power_cap=1.0e9, **budget,
     ).apply(state).results.components["characterization.spectro"]
     design = int(np.argmin(np.abs(np.asarray(spectro["wavelengths_m"]) - spectro["band_lambda_m"])))
     # The survey prices the planet with the design-bin throughput; pick the
@@ -2516,18 +2599,34 @@ def test_survey_writer_reproduces_stage_snr_behind_the_awg(tmp_path: Path) -> No
     )
     common = {"record": None, "planet_separation_mas": 10.0,
               "fallback_planet_rate_hz": 0.0, "fallback_leakage_rate_hz": 0.0}
-    planet, leak, snr, _ = _characterization_rates_for_planet(
+    planet, leak, snr, max_r = _characterization_rates_for_planet(
         char=spectro, planet_contrast=contrast, **common,
     )
     assert (planet, leak) == pytest.approx(
         (spectro["planet_signal_rate_hz"], spectro["leakage_rate_hz"]), rel=1e-12
     )
     assert snr == pytest.approx(spectro["snr"], rel=1e-9)
+    assert 1.0 < spectro["max_spectral_resolution"] < 1.0e9
+    assert max_r == pytest.approx(spectro["max_spectral_resolution"], rel=1e-6)
 
     assert spectro["B"] > max(spectro[k] for k in ("S", "D", "Sky", "systematic_var"))
     curve = _curve_stage(tmp_path, **budget).apply(state).results.components["characterization.detection_curve"]
-    _, _, snr, _ = _characterization_rates_for_planet(
-        char=None, char_curve=curve, planet_contrast=state.scene.planet_contrast,
-        **{**common, "planet_separation_mas": float(curve["separations_mas"][0])},
-    )
+    def curve_only(payload: dict[str, Any]) -> tuple[float, float]:
+        _, _, snr, max_r = _characterization_rates_for_planet(
+            char=None, char_curve=payload, planet_contrast=state.scene.planet_contrast,
+            **{**common, "planet_separation_mas": float(curve["separations_mas"][0])},
+        )
+        return snr, max_r
+
+    snr, max_r = curve_only(curve)
     assert snr == pytest.approx(curve["snr_per_anchor"][0], rel=1e-9)
+    # Without a spectro payload the per-bin R takes the curve's throughput:
+    # the same as a curve whose star and sky arrive already attenuated.
+    attenuated = {
+        key: value for key, value in curve.items() if key != "broadband_optical_throughput"
+    }
+    attenuated["detected_stellar_rate_hz"] = 0.7 * curve["detected_stellar_rate_hz"]
+    for key in ("sky_rate_hz_per_spectro_port", "sky_rate_hz_per_spectro_port_per_anchor"):
+        attenuated[key] = 0.7 * np.asarray(curve[key])
+    assert 1.0 < max_r < 1.0e4
+    assert curve_only(attenuated) == pytest.approx((snr, max_r), rel=1e-9)

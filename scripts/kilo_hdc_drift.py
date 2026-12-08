@@ -257,6 +257,21 @@ def _snr(signal: float, variance: float) -> float:
     return signal / math.sqrt(variance) if variance > 0.0 and signal > 0.0 else 0.0
 
 
+def optical_throughput(spectro: dict[str, Any]) -> float:
+    """The throughput the spectro stage charged to its counts (1 before it
+    published one)."""
+
+    return float(spectro.get("broadband_optical_throughput", 1.0))
+
+
+def exposure_s(spectro: dict[str, Any]) -> float:
+    """The spectro integration time; before the stage published it, the
+    counts carried no throughput and S over the planet rate recovers it."""
+
+    t = spectro.get("integration_time_s")
+    return float(t) if t is not None else spectro["S"] / spectro["planet_signal_rate_hz"]
+
+
 def broadband_snr(spectro: dict[str, Any], eps_d: float, tau_s: float) -> float:
     """``performance.standard._compute_snr`` for the published spectro budget.
 
@@ -270,8 +285,8 @@ def broadband_snr(spectro: dict[str, Any], eps_d: float, tau_s: float) -> float:
     )
     drift = leakage_drift_variance(
         drift_fraction=eps_d,
-        leakage_rate_hz=spectro["broadband_optical_throughput"] * spectro["leakage_rate_hz"],
-        integration_time_s=spectro["integration_time_s"],
+        leakage_rate_hz=optical_throughput(spectro) * spectro["leakage_rate_hz"],
+        integration_time_s=exposure_s(spectro),
         correlation_time_s=tau_s,
     )
     return _snr(spectro["S"], base + drift)
@@ -377,7 +392,7 @@ def analyze_target(target: Target, out_dir: Path, quick: bool) -> dict[str, Any]
     gray = target_run.hdc(planet_template=str(gray_path))
     gray_no_telluric = target_run.hdc(planet_template=str(gray_path), telluric_template=None)
 
-    t_bb = spectro["integration_time_s"]
+    t_bb = exposure_s(spectro)
     assert math.isclose(broadband_snr(spectro, 0.0, 600.0), spectro["snr"], rel_tol=1e-12)
     assert math.isclose(ccf_snr(earth, 0.0, 600.0), earth["ccf_snr"], rel_tol=1e-12)
 
@@ -438,7 +453,7 @@ def analyze_target(target: Target, out_dir: Path, quick: bool) -> dict[str, Any]
             "snr_no_drift": spectro["snr"],
             # Rates before the spectrograph; S, B, Sky, systematic_var, and
             # the SNRs carry this throughput on every optical term.
-            "broadband_optical_throughput": spectro["broadband_optical_throughput"],
+            "broadband_optical_throughput": optical_throughput(spectro),
             "planet_signal_rate_hz": spectro["planet_signal_rate_hz"],
             "leakage_rate_hz": spectro["leakage_rate_hz"],
             "photon_noise_over_leak": 1.0 / math.sqrt(spectro["B"]),

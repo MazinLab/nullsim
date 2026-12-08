@@ -298,6 +298,17 @@ class SpectroCharacterization(BaseStage):
                         "awg_window_um applies to the AWG spectrograph only; the "
                         "MKID spectrograph resolves the whole band."
                     )
+            if self.broadband_through_awg and (
+                self.awg_window_um is not None
+                or self.awg_free_spectral_range_fraction < 1.0
+            ):
+                raise ValueError(
+                    "broadband_through_awg charges only the AWG's throughput to "
+                    "the broadband SNR. An AWG that disperses part of the band "
+                    "(awg_window_um, or awg_free_spectral_range_fraction < 1) "
+                    "drops the rest before the detector, which the broadband "
+                    "number does not model; leave broadband_through_awg off."
+                )
             return self
 
         @model_validator(mode="after")
@@ -1196,7 +1207,10 @@ class SpectroCharacterization(BaseStage):
                 float(snr_breakdown[k])
                 for k in ("S", "B", "D", "Sky", "systematic_var", "leakage_drift_var")
             )
-            snr_breakdown["snr"] = float(snr_breakdown["S"]) / math.sqrt(noise_var)
+            signal = float(snr_breakdown["S"])
+            snr_breakdown["snr"] = (
+                signal / math.sqrt(noise_var) if noise_var > 0.0 and signal > 0.0 else 0.0
+            )
 
         band_bandwidth_m = _resolve_band_bandwidth_m(
             wavelengths_m,

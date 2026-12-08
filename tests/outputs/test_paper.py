@@ -888,8 +888,8 @@ def test_char_pdi_charges_the_broadband_spectrograph_throughput(
 ) -> None:
     """The survey's characterization rates are before the spectrograph; the
     characterization PDI charges char_broadband_throughput (0.5) to the
-    planet, the leak, and the sky, as the broadband SNR did, but not to dark
-    or to detection mode."""
+    planet, the leak, and the sky, as the broadband SNR did, but not to dark,
+    to detection mode, or to the rates it exports."""
 
     import nullsim.physics.pdi as pdi
     from nullsim.outputs.paper import _pdi_row
@@ -923,9 +923,13 @@ def test_char_pdi_charges_the_broadband_spectrograph_throughput(
                 "sky_rate_hz_per_dark_port_per_arm"):
         assert char_on[key] == pytest.approx(0.5 * char_off[key]), key
     assert char_on["dark_rate_hz_per_port_per_arm"] == char_off["dark_rate_hz_per_port_per_arm"]
-    assert out["char_leakage_rate_pdi"] == pytest.approx(0.5 * 10.0 * (
-        char_off["stellar_leakage_rate_total_hz"] / 10.0
-    ))
+    # The exported rates stay before the spectrograph; the throughput is its
+    # own column.
+    assert out["char_planet_signal_rate_pdi"] == pytest.approx(char_off["planet_rate_total_hz"])
+    assert out["char_leakage_rate_pdi"] == pytest.approx(
+        char_off["stellar_leakage_rate_total_hz"]
+    )
+    assert out["char_broadband_throughput"] == 0.5
 
 
 def test_survey_rows_rescale_borrowed_char_floor_and_flag_rows(

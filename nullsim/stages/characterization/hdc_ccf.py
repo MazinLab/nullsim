@@ -2304,13 +2304,16 @@ def _resolve_resolving_power(
 
 
 def _spectro_integration_time_s(spectro: dict[str, Any]) -> float:
-    """Recover the upstream integration time from published counts and rates.
+    """The upstream integration time.
 
-    ``characterization.spectro`` publishes ``S``/``B`` as counts and
-    ``planet_signal_rate_hz``/``leakage_rate_hz`` as rates, but not the
-    integration time itself; the ratio recovers it exactly.
+    ``characterization.spectro`` publishes it. Payloads that predate that
+    carry no spectrograph throughput in ``S``/``B``, so there the ratio of
+    those counts to ``planet_signal_rate_hz``/``leakage_rate_hz`` recovers it
+    exactly (under ``broadband_through_awg`` it would not).
     """
 
+    if spectro.get("integration_time_s") is not None:
+        return float(spectro["integration_time_s"])
     for count_key, rate_key in (
         ("S", "planet_signal_rate_hz"),
         ("B", "leakage_rate_hz"),
