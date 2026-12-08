@@ -61,6 +61,17 @@ class SpectralChannelFractionalIntensityResponse:
 
 
 @dataclass(frozen=True)
+class PartiallyCoherentCountResponse:
+    """Count response of a partially coherent source in tracker channels."""
+
+    response_counts_per_m: NDArray[np.float64]
+    response_counts_per_fractional_intensity: NDArray[np.float64]
+    expected_counts: NDArray[np.float64]
+    row_port_indices: NDArray[np.intp]
+    row_channel_indices: NDArray[np.intp]
+
+
+@dataclass(frozen=True)
 class ObservabilitySVD:
     """SVD diagnostics for a whitened piston response matrix."""
 
@@ -697,6 +708,74 @@ def spectral_channel_fractional_intensity_response_matrix(
         row_port_indices=row_ports,
         row_channel_indices=row_channels,
         row_wavelength_indices=row_waves,
+    )
+
+
+def partially_coherent_channel_count_response(
+    *,
+    u_stack: NDArray[np.complexfloating],
+    field_rows: NDArray[np.complexfloating],
+    wavelengths_m: NDArray[np.floating],
+    port_indices: NDArray[np.integer],
+    wavelength_groups: tuple[NDArray[np.integer], ...],
+    counts_per_power: NDArray[np.floating],
+) -> PartiallyCoherentCountResponse:
+    """Channel counts and their piston and fractional-intensity Jacobians for
+    a partially coherent source given as incoherent field rows.
+
+    ``field_rows`` is ``(n_rows, n_modes, n_wl)``: rows ``r_k`` with
+    ``sum_k r_k r_k^H = Gamma``, the input coherence matrix at each wavelength
+    (``physics.characterization.disk_coherence_rows`` factors a stellar disk
+    this way). Output ``b`` receives ``P_b = sum_k |U_b r_k|^2 = [U Gamma
+    U^H]_bb``. A piston ``p_m`` multiplies input ``m`` by ``exp(2 pi i p_m /
+    lambda)`` and a fractional intensity ``delta_m`` by ``sqrt(1 + delta_m)``
+    in every row, so with ``G_bm = sum_k conj(U_b r_k) r_km``
+
+        dP_b / dp_m     = -(4 pi / lambda) Im(U_bm G_bm)
+        dP_b / ddelta_m = Re(U_bm G_bm).
+
+    Counts are ``counts_per_power[b, w] * P_b`` (``(n_ports, n_wl)``, the
+    detector's counts per unit power on the selected ports), summed with their
+    Jacobians over each channel's wavelength bins. Counts add over rows before
+    any whitening: the rows are one source, not separate pointings. One row is
+    a coherent point source, for which this equals
+    ``spectral_channel_count_response_matrix`` and its fractional-intensity
+    counterpart with ``expected_counts = counts_per_power * |U e|^2``. Rows are
+    ordered by channel, then port.
+    """
+
+    u_arr = _as_unitary_stack(u_stack)
+    rows = np.asarray(field_rows, dtype=np.complex128)
+    if rows.ndim != 3 or rows.shape[1:] != u_arr.shape[1:]:
+        raise ValueError(
+            "field_rows must have shape (n_rows, n_modes, n_wavelength) = "
+            f"(n_rows, {u_arr.shape[1]}, {u_arr.shape[2]}); got {rows.shape}."
+        )
+    wavelengths = _as_wavelengths(wavelengths_m, u_arr.shape[2])
+    ports = _as_indices(port_indices, upper=u_arr.shape[0], name="port_indices")
+    groups = _as_wavelength_groups(wavelength_groups, n_wavelengths=u_arr.shape[2])
+    scale = _as_counts_by_wavelength(
+        counts_per_power, n_ports=ports.size, n_wavelengths=u_arr.shape[2]
+    )
+
+    u_b = u_arr[ports]  # (B, M, W)
+    electric = np.einsum("bmw,kmw->kbw", u_b, rows)
+    power = np.sum(np.abs(electric) ** 2, axis=0)  # (B, W)
+    ug = u_b * np.einsum("kbw,kmw->bmw", electric.conj(), rows)
+    d_piston = (-2.0 * _TWO_PI / wavelengths) * ug.imag  # (B, M, W)
+    d_intensity = ug.real
+
+    def channels(x: NDArray[np.float64]) -> NDArray[np.float64]:
+        """(B, [M,] W) in power units -> (channel * port, [M]) in counts."""
+        counts = x * (scale[:, np.newaxis, :] if x.ndim == 3 else scale)
+        return np.concatenate([counts[..., g].sum(axis=-1) for g in groups])
+
+    return PartiallyCoherentCountResponse(
+        response_counts_per_m=channels(d_piston),
+        response_counts_per_fractional_intensity=channels(d_intensity),
+        expected_counts=channels(power),
+        row_port_indices=np.tile(ports, len(groups)),
+        row_channel_indices=np.repeat(np.arange(len(groups), dtype=np.intp), ports.size),
     )
 
 
@@ -3061,6 +3140,8 @@ __all__ = [
     "intensity_response_matrix",
     "intensity_response_matrix_at_pistons",
     "linearized_reconstruction_monte_carlo",
+    "PartiallyCoherentCountResponse",
+    "partially_coherent_channel_count_response",
     "piston_measurement_covariance_from_svd",
     "port_powers_for_pistons",
     "reconstruction_monte_carlo",

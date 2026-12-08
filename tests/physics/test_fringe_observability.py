@@ -17,6 +17,7 @@ from nullsim.physics.fringe_observability import (
     intensity_response_matrix,
     intensity_response_matrix_at_pistons,
     linearized_reconstruction_monte_carlo,
+    partially_coherent_channel_count_response,
     piston_measurement_covariance_from_svd,
     reconstruction_monte_carlo,
     scale_response_to_counts,
@@ -904,3 +905,119 @@ def test_abcd_pair_estimate_uses_count_weighted_harmonic_wavelength() -> None:
         shot_noise=False,
     )
     assert edge_opd[0] == pytest.approx(opd_m, rel=1e-6)
+
+
+def _partially_coherent_case(seed: int) -> dict:
+    """Random chip, three incoherent rows, per-port count scales."""
+
+    n_modes, n_wl, n_rows = 4, 4, 3
+    rng = np.random.default_rng(seed)
+    u = np.stack([_random_unitary(n_modes, seed=seed + i) for i in range(n_wl)], axis=2)
+    rows = rng.normal(size=(n_rows, n_modes, n_wl)) + 1j * rng.normal(
+        size=(n_rows, n_modes, n_wl)
+    )
+    return dict(
+        u_stack=u,
+        field_rows=rows,
+        wavelengths_m=np.linspace(1.20e-6, 1.30e-6, n_wl),
+        port_indices=np.array([0, 2, 3], dtype=np.intp),
+        wavelength_groups=(np.array([0, 1]), np.array([2, 3])),
+        counts_per_power=rng.uniform(50.0, 150.0, size=(3, n_wl)),
+    )
+
+
+def test_partially_coherent_response_with_one_row_is_the_point_source() -> None:
+    case = _partially_coherent_case(seed=61)
+    case["field_rows"] = case["field_rows"][:1]
+    field = np.moveaxis(case["field_rows"], 0, -1)  # (M, W, 1)
+    ports = case["port_indices"]
+    power = np.abs(np.einsum("bmw,mw->bw", case["u_stack"][ports], field[..., 0])) ** 2
+    point_kwargs = dict(
+        u_stack=case["u_stack"],
+        input_fields=field,
+        wavelengths_m=case["wavelengths_m"],
+        port_indices=ports,
+        wavelength_groups=case["wavelength_groups"],
+        expected_counts_by_wavelength=case["counts_per_power"] * power,
+    )
+    piston = spectral_channel_count_response_matrix(**point_kwargs)
+    intensity = spectral_channel_fractional_intensity_response_matrix(**point_kwargs)
+
+    got = partially_coherent_channel_count_response(**case)
+
+    np.testing.assert_allclose(got.response_counts_per_m, piston.response_counts_per_m,
+                               rtol=1e-10)
+    np.testing.assert_allclose(got.response_counts_per_fractional_intensity,
+                               intensity.response_counts_per_fractional_intensity,
+                               rtol=1e-10)
+    np.testing.assert_allclose(got.expected_counts, piston.expected_counts, rtol=1e-12)
+    np.testing.assert_array_equal(got.row_port_indices, piston.row_port_indices)
+    np.testing.assert_array_equal(got.row_channel_indices, piston.row_channel_indices)
+
+
+def test_partially_coherent_jacobians_match_finite_differences() -> None:
+    case = _partially_coherent_case(seed=71)
+    response = partially_coherent_channel_count_response(**case)
+    wavelengths = case["wavelengths_m"]
+    n_modes = case["field_rows"].shape[1]
+
+    def counts(factor: np.ndarray) -> np.ndarray:
+        """Counts with every row's input m multiplied by factor[m, w]."""
+        perturbed = dict(case, field_rows=case["field_rows"] * factor[np.newaxis])
+        return partially_coherent_channel_count_response(**perturbed).expected_counts
+
+    step_m, step_i = 1.0e-12, 1.0e-6
+    for mode in range(n_modes):
+        piston = np.ones((n_modes, wavelengths.size), dtype=np.complex128)
+        piston[mode] = np.exp(2j * np.pi * step_m / wavelengths)
+        fd = (counts(piston) - counts(piston.conj())) / (2.0 * step_m)
+        np.testing.assert_allclose(response.response_counts_per_m[:, mode], fd, rtol=1e-5)
+
+        up = np.ones((n_modes, wavelengths.size), dtype=np.complex128)
+        down = up.copy()
+        up[mode], down[mode] = np.sqrt(1.0 + step_i), np.sqrt(1.0 - step_i)
+        fd = (counts(up) - counts(down)) / (2.0 * step_i)
+        np.testing.assert_allclose(
+            response.response_counts_per_fractional_intensity[:, mode], fd, rtol=1e-6
+        )
+
+
+@pytest.mark.parametrize("visibility", [1.0, 0.99, 0.9, 0.5])
+def test_partially_coherent_pair_fisher_falls_at_the_null_with_visibility(
+    visibility: float,
+) -> None:
+    """Two inputs of unit total power and coherence V into a 50:50 combiner:
+    n_pm = N (1 +- V cos phi) / 2, so the phase Fisher information is
+    N V^2 sin^2 phi / (1 - V^2 cos^2 phi) (tests/physics/notes/
+    partially_coherent_tracking.md). V = 1 keeps all N at every phase; any
+    V < 1 takes it to zero at the null phi = pi."""
+
+    wavelength = 1.25e-6
+    n_photons = 1.0e4
+    u = (np.array([[1.0, 1.0], [1.0, -1.0]]) / np.sqrt(2.0))[:, :, np.newaxis]
+    for phi in np.pi * np.array([0.1, 0.5, 0.9, 0.99, 0.999, 1.0]):
+        if visibility == 1.0 and phi == np.pi:
+            continue  # n_- = 0: the information is a 0/0 limit there
+        phase = np.array([1.0, np.exp(1j * phi)])
+        rows = np.array([
+            np.sqrt((1.0 + visibility) / 4.0) * np.array([1.0, 1.0]),
+            np.sqrt((1.0 - visibility) / 4.0) * np.array([1.0, -1.0]),
+        ]) * phase
+        response = partially_coherent_channel_count_response(
+            u_stack=u,
+            field_rows=rows[:, :, np.newaxis],
+            wavelengths_m=np.array([wavelength]),
+            port_indices=np.array([0, 1]),
+            wavelength_groups=(np.array([0]),),
+            counts_per_power=np.full((2, 1), n_photons),
+        )
+        np.testing.assert_allclose(
+            response.expected_counts,
+            0.5 * n_photons * (1.0 + np.array([1.0, -1.0]) * visibility * np.cos(phi)),
+            rtol=1e-12, atol=1e-12 * n_photons,
+        )
+        dn_dphi = response.response_counts_per_m[:, 1] * wavelength / (2.0 * np.pi)
+        fisher = np.sum(dn_dphi**2 / response.expected_counts)
+        expected = (n_photons * visibility**2 * np.sin(phi) ** 2
+                    / (1.0 - visibility**2 * np.cos(phi) ** 2))
+        assert fisher == pytest.approx(expected, rel=1e-9, abs=1e-9 * n_photons)
