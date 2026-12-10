@@ -435,6 +435,8 @@ PHOENIX_R_WORK = 300_000.0
 
 STELLAR_MODELS = {
     # key: (PHOENIX stem, spectral type, Teff [K], log g, [Fe/H])
+    # F has no packaged name in characterization.hdc_ccf yet: pass the CSV path.
+    "F": ("lte06200-4.50-0.0", "F8V", 6200, 4.50, 0.0),
     "G": ("lte05800-4.50-0.0", "G2V", 5800, 4.50, 0.0),
     "K": ("lte04900-4.50-0.0", "K2V", 4900, 4.50, 0.0),
     "M": ("lte03500-5.00-0.0", "M2V", 3500, 5.00, 0.0),

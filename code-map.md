@@ -597,6 +597,9 @@ Tests: `tests/outputs/test_outputs.py`, `test_end_to_end.py`, `test_paper.py`,
   (`telluric_maunakea`, `telluric_armazones`), and SkyCalc sky radiance
   (`sky_radiance_maunakea`, `sky_radiance_armazones`, airglow plus atmospheric
   thermal emission; packaged and loadable, consumed by no stage yet).
+  A tenth, `stellar_f8v` (PHOENIX 6200 K), has no packaged name: a config
+  passes its path as `star_template` (`scripts/kilo_hdc_drift.py` does for
+  ups And).
   `scripts/generate_hdc_spectra.py` regenerates all nine, each from its own
   upstream: the albedos from the PSG web API driven by the frozen configs in
   `scripts/psg_config/*.cfg` (which pin the entire `GENERATOR` block, because

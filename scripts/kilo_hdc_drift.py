@@ -85,6 +85,7 @@ REPO = Path(__file__).resolve().parent.parent
 BASE_CONFIG = REPO / "examples" / "test" / "kilo_keck_6_upgraded_hdc_targets.toml"
 # Source of the diameter-dependent chip objective weights (its zip axes).
 SURVEY_CONFIG = REPO / "examples" / "kilo_keck_6_upgraded_survey.toml"
+SPECTRA = REPO / "nullsim" / "data" / "spectra"
 
 AU_M = 1.495978707e11
 GM_SUN_M3_S2 = 1.32712440018e20
@@ -105,12 +106,14 @@ class Target:
     # None: inclination unknown (RV only); sin i = pi/4, the isotropic mean.
     inclination_deg: float | None = None
     reference: str = "sin i = pi/4 (inclination unknown)"
+    # Stellar template CSV for a host whose class the stage cannot resolve by name (F).
+    star_template: Path | None = None
 
 
 TARGETS = (
     # The table's four giants, for the gray template: reflected stellar lines at the planet's velocity.
     Target("51 Peg b"),
-    Target("ups And b"),
+    Target("ups And b", star_template=SPECTRA / "stellar_f8v.csv"),
     Target("55 Cnc b"),
     Target("GJ 876 c"),
     Target("GJ 411 b"),
@@ -196,6 +199,7 @@ def target_scene(target: Target) -> dict[str, Any]:
         "radial_velocity_kms": v_orb_kms * sin_i,
         "chip_opt_weights": survey_weights(float(diameter_mas)),
         "reference": target.reference,
+        "star_template": target.star_template and str(target.star_template),
     }
 
 
@@ -228,6 +232,8 @@ def write_config(scene: dict[str, Any], out_dir: Path, quick: bool) -> Path:
         '\n[[pipeline.stages]]\nid = "chip_opt"\n'
         + "".join(f"{k} = {v!r}\n" for k, v in chip_opt.items())
         + quick_block
+        + (f'\n[[pipeline.stages]]\nid = "hdc"\nstar_template = "{scene["star_template"]}"\n'
+           if scene["star_template"] else "")
     )
     return path
 
