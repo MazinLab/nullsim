@@ -108,6 +108,11 @@ class Target:
 
 
 TARGETS = (
+    # The table's four giants, for the gray template: reflected stellar lines at the planet's velocity.
+    Target("51 Peg b"),
+    Target("ups And b"),
+    Target("55 Cnc b"),
+    Target("GJ 876 c"),
     Target("GJ 411 b"),
     Target("Barnard d"),
     Target("Barnard b"),
