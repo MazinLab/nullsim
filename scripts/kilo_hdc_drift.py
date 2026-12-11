@@ -40,6 +40,13 @@ The detection mode chain runs in the same pipeline, so each target's result
 also records ``performance.standard`` (detection SNR at the planet's
 separation, throughput averaged over position angle) and ``performance.pdi``.
 
+``characterization_variants`` repeats the spectro budget and both CCFs for
+the tracking and trim cases of ``CASES``, the configured one included. Each
+case reapplies ``characterization.spectro`` with changed params to the state
+it saw in the run, then ``characterization.hdc_ccf`` to the result. These
+options do not enter the retune, so the stage retunes the same chip, which is
+asserted; the cost is one more retune per case.
+
 Usage::
 
     uv run python scripts/kilo_hdc_drift.py            # all targets
@@ -61,6 +68,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import time
 import tomllib
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -80,6 +88,7 @@ from nullsim.physics.spectra import constant_r_grid
 from nullsim.physics.systematic_bandwidth import leakage_drift_variance
 from nullsim.pipeline.runner import build_stage_instances, run
 from nullsim.stages.characterization.hdc_ccf import HdcCcfStage
+from nullsim.stages.characterization.spectro import SpectroCharacterization
 
 REPO = Path(__file__).resolve().parent.parent
 BASE_CONFIG = REPO / "examples" / "test" / "kilo_keck_6_upgraded_hdc_targets.toml"
@@ -96,6 +105,36 @@ RV_SCAN_KMS = (0.0, 2.0, 5.0, 10.0, 15.0, 20.0, 30.0, 50.0, 75.0, 100.0, 150.0)
 # Drift level at which the RV dependence is quoted: the gray-template CCF only
 # feels the drift near this level.
 REFERENCE_DRIFT = 1e-1
+
+# Tracking and trim cases of the spectro port, as overrides of the configured
+# characterization stage (tracking on the retuned mesh, setpoint trim on).
+_NO_TRIM = {
+    "spectro_setpoint_trim": False,
+    "spectro_n_trim_modes": None,
+    "spectro_trim_loop_bandwidth_hz": None,
+}
+CASES = {
+    "configured": ({}, "the config as it is: fringe tracking rerun on the retuned "
+                   "mesh and the spectrograph port's own setpoint trim with the "
+                   "detection loop's setpoint count (12 for KILO); equals the "
+                   "target's top-level broadband, ccf_earth, ccf_gray, and drift"),
+    "one_setpoint": ({"spectro_n_trim_modes": 1}, "configured, with one trim setpoint"),
+    "tracking_only": (_NO_TRIM, "tracking on the retuned mesh, no spectrograph setpoint trim"),
+    "detection_tracking": (
+        {"tracking_mesh": "detection", **_NO_TRIM},
+        "the detection mesh's tracker residuals and no spectrograph trim (the "
+        "assumption before 2026-12-10), on the same retuned mesh",
+    ),
+}
+# Spectro payload keys of the tracking and trim recorded per case.
+TRACKING_KEYS = (
+    "tracking_mesh", "spectro_setpoint_trim", "spectro_n_trim_modes",
+    "spectro_leak_fraction", "spectro_static_leak_fraction",
+    "spectro_leak_fraction_without_trim", "spectro_trim_leakage",
+    "spectro_trim_leakage_per_arm", "tracker_detection_mesh",
+    "tracker_characterization_mesh", "tracker_rate_clipped",
+    "planet_signal_rate_hz", "spectro_throughput",
+)
 
 
 @dataclass(frozen=True)
@@ -343,7 +382,8 @@ def smooth_leak_projection(hdc: dict[str, Any]) -> float:
 
 
 class TargetRun:
-    """One finished pipeline state and a way to reapply the HDC stage to it."""
+    """One finished pipeline state and a way to reapply the spectro and HDC
+    stages to it."""
 
     def __init__(self, config_path: Path) -> None:
         resolved = load_config(config_path)
@@ -351,18 +391,40 @@ class TargetRun:
         self.state = result.state
         self.timings = {t.instance_id: t.elapsed_s for t in result.timings}
         self.cache_hits = result.cache_hit_count
-        hdc = next(i for i in build_stage_instances(resolved) if isinstance(i, HdcCcfStage))
+        instances = build_stage_instances(resolved)
+        hdc = next(i for i in instances if isinstance(i, HdcCcfStage))
+        spectro = next(i for i in instances if isinstance(i, SpectroCharacterization))
         self._hdc_params = hdc.params_model.model_dump()
         self._hdc_context = hdc.context
+        self._spectro_params = spectro.params_model.model_dump()
+        self._spectro_context = spectro.context
 
-    def hdc(self, rv_kms: float | None = None, **overrides: Any) -> dict[str, Any]:
-        """Reapply characterization.hdc_ccf with changed params or planet RV."""
+    def hdc(
+        self, rv_kms: float | None = None, state: Any = None, scans: bool = False, **overrides: Any
+    ) -> dict[str, Any]:
+        """Reapply characterization.hdc_ccf with changed params or planet RV,
+        to the run's state or ``state``; ``scans`` keeps the configured SNR vs
+        R and RV scans."""
 
-        state = self.state
+        state = self.state if state is None else state
         if rv_kms is not None:
             state = replace(state, scene=replace(state.scene, planet_radial_velocity_kms=rv_kms))
-        params = {**self._hdc_params, "snr_vs_r_points": 0, "rv_scan_points": 0, **overrides}
+        params = {**self._hdc_params, **overrides}
+        if not scans:
+            params |= {"snr_vs_r_points": 0, "rv_scan_points": 0}
         return _component(HdcCcfStage(params, self._hdc_context).apply(state), "characterization.hdc_ccf")
+
+    def spectro(self, **overrides: Any) -> Any:
+        """Reapply characterization.spectro with changed params to the state
+        it saw in the run: the finished state up to its own result (the
+        stages after it add only results components)."""
+
+        names = list(self.state.results.components)
+        first = next(i for i, n in enumerate(names) if n.startswith("characterization.spectro"))
+        before = {n: self.state.results.components[n] for n in names[:first]}
+        state = replace(self.state, results=replace(self.state.results, components=before))
+        stage = SpectroCharacterization({**self._spectro_params, **overrides}, self._spectro_context)
+        return stage.apply(state)
 
 
 def _ccf_summary(hdc: dict[str, Any], spectro: dict[str, Any]) -> dict[str, Any]:
@@ -392,6 +454,61 @@ def _ccf_summary(hdc: dict[str, Any], spectro: dict[str, Any]) -> dict[str, Any]
     }
 
 
+def _broadband_summary(spectro: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "snr_no_drift": spectro["snr"],
+        # Rates before the spectrograph; S, B, Sky, systematic_var, and
+        # the SNRs carry this throughput on every optical term.
+        "broadband_optical_throughput": optical_throughput(spectro),
+        "planet_signal_rate_hz": spectro["planet_signal_rate_hz"],
+        "leakage_rate_hz": spectro["leakage_rate_hz"],
+        "photon_noise_over_leak": 1.0 / math.sqrt(spectro["B"]),
+        "spectro_leak_fraction": spectro["spectro_leak_fraction"],
+        "spectro_throughput": spectro["spectro_throughput"],
+        "eps_systematic": spectro["eps_systematic"],
+        "awg_total_planet_rate_hz": spectro["awg_total_planet_rate_hz"],
+        "S": spectro["S"],
+        "B": spectro["B"],
+        "D": spectro["D"],
+        "Sky": spectro["Sky"],
+        "systematic_var": spectro["systematic_var"],
+        "spectro_disk_leak": spectro.get("spectro_disk_leak"),
+        "optimization_success": spectro.get("optimization_success"),
+        "candidate_valid": spectro.get("spectro_candidate_valid"),
+    }
+
+
+def _drift_rows(
+    spectro: dict[str, Any], earth: dict[str, Any], gray: dict[str, Any]
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "eps_d": eps_d,
+            "tau_s": tau,
+            "broadband_snr": broadband_snr(spectro, eps_d, tau),
+            "ccf_snr_earth": ccf_snr(earth, eps_d, tau),
+            "ccf_snr_gray": ccf_snr(gray, eps_d, tau),
+        }
+        for tau in DRIFT_TAUS_S
+        for eps_d in DRIFT_FRACTIONS
+    ]
+
+
+def _case_summary(
+    spectro: dict[str, Any], earth: dict[str, Any], gray: dict[str, Any]
+) -> dict[str, Any]:
+    """One tracking and trim case: the target's top-level budgets plus the
+    spectro payload's tracking and trim keys."""
+
+    return {
+        "broadband": _broadband_summary(spectro),
+        "ccf_earth": _ccf_summary(earth, spectro),
+        "ccf_gray": _ccf_summary(gray, spectro),
+        "drift": _drift_rows(spectro, earth, gray),
+        "spectro": {key: spectro.get(key) for key in TRACKING_KEYS},
+    }
+
+
 def analyze_target(target: Target, out_dir: Path, quick: bool) -> dict[str, Any]:
     scene = target_scene(target)
     config_path = write_config(scene, out_dir, quick)
@@ -407,18 +524,24 @@ def analyze_target(target: Target, out_dir: Path, quick: bool) -> dict[str, Any]
     assert math.isclose(broadband_snr(spectro, 0.0, 600.0), spectro["snr"], rel_tol=1e-12)
     assert math.isclose(ccf_snr(earth, 0.0, 600.0), earth["ccf_snr"], rel_tol=1e-12)
 
-    drift = []
-    for tau in DRIFT_TAUS_S:
-        for eps_d in DRIFT_FRACTIONS:
-            drift.append(
-                {
-                    "eps_d": eps_d,
-                    "tau_s": tau,
-                    "broadband_snr": broadband_snr(spectro, eps_d, tau),
-                    "ccf_snr_earth": ccf_snr(earth, eps_d, tau),
-                    "ccf_snr_gray": ccf_snr(gray, eps_d, tau),
-                }
-            )
+    configured = _case_summary(spectro, earth, gray)
+    variants = {"configured": configured}
+    start = time.perf_counter()
+    for case, (overrides, _) in CASES.items():
+        if case == "configured":
+            continue
+        print(f"[{target.name}] case {case}", flush=True)
+        state = target_run.spectro(**overrides)
+        case_spectro = _component(state, "characterization.spectro")
+        assert case_spectro["optimal_chip_params"] == spectro["optimal_chip_params"], (
+            f"{case}: the retune differs from the configured run's"
+        )
+        variants[case] = _case_summary(
+            case_spectro,
+            target_run.hdc(state=state, scans=True),
+            target_run.hdc(state=state, planet_template=str(gray_path)),
+        )
+    variants_time_s = time.perf_counter() - start
 
     rv_scan = []
     for rv in RV_SCAN_KMS:
@@ -460,38 +583,20 @@ def analyze_target(target: Target, out_dir: Path, quick: bool) -> dict[str, Any]
             "disk_null_floor": sens.get("disk_null_floor"),
         },
         "pdi_stage": {k: v for k, v in pdi.items() if k != "source_model"},
-        "broadband": {
-            "snr_no_drift": spectro["snr"],
-            # Rates before the spectrograph; S, B, Sky, systematic_var, and
-            # the SNRs carry this throughput on every optical term.
-            "broadband_optical_throughput": optical_throughput(spectro),
-            "planet_signal_rate_hz": spectro["planet_signal_rate_hz"],
-            "leakage_rate_hz": spectro["leakage_rate_hz"],
-            "photon_noise_over_leak": 1.0 / math.sqrt(spectro["B"]),
-            "spectro_leak_fraction": spectro["spectro_leak_fraction"],
-            "spectro_throughput": spectro["spectro_throughput"],
-            "eps_systematic": spectro["eps_systematic"],
-            "awg_total_planet_rate_hz": spectro["awg_total_planet_rate_hz"],
-            "S": spectro["S"],
-            "B": spectro["B"],
-            "D": spectro["D"],
-            "Sky": spectro["Sky"],
-            "systematic_var": spectro["systematic_var"],
-            "spectro_disk_leak": spectro.get("spectro_disk_leak"),
-            "optimization_success": spectro.get("optimization_success"),
-            "candidate_valid": spectro.get("spectro_candidate_valid"),
-        },
-        "ccf_earth": _ccf_summary(earth, spectro),
-        "ccf_gray": _ccf_summary(gray, spectro),
+        "broadband": configured["broadband"],
+        "ccf_earth": configured["ccf_earth"],
+        "ccf_gray": configured["ccf_gray"],
         "ccf_gray_no_telluric": _ccf_summary(gray_no_telluric, spectro),
         # Share of the gray-template |B_w| that the line-free chromatic leak
         # shape alone produces; the remainder is line overlap (stellar lines in
         # the leak at zero velocity, and tellurics common to leak and planet).
         "gray_smooth_leak_share_of_b_w": abs(smooth_leak_projection(gray)) / b_w,
-        "drift": drift,
+        "drift": configured["drift"],
         "rv_scan_gray": rv_scan,
+        "characterization_variants": variants,
         "stage_timings_s": target_run.timings,
         "stage_cache_hits": target_run.cache_hits,
+        "characterization_variants_time_s": variants_time_s,
     }
 
 
@@ -584,10 +689,14 @@ def main() -> None:
             "and phase factor 1/pi. Star at its catalog angular diameter, chip "
             "objective weights by the survey's diameter rule."
         ),
+        # Every case retunes the same chip (asserted) and differs only in the
+        # tracking and trim its leak is priced with.
+        "characterization_variants": {case: text for case, (_, text) in CASES.items()},
         "targets": results,
     }
     json_path = out_dir / "kilo_hdc_drift.json"
-    json_path.write_text(json.dumps(payload, indent=2, default=float))
+    # Arrays (per-arm trims, tracker residuals) as lists, numpy scalars as numbers.
+    json_path.write_text(json.dumps(payload, indent=2, default=lambda o: o.tolist()))
     plot(results, out_dir / "kilo_hdc_drift.pdf")
     print(f"wrote {json_path}")
 
