@@ -45,7 +45,7 @@ import logging
 import math
 import warnings
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -1628,6 +1628,229 @@ def _inter_telescope_common_mode_covariance_m2(
     return covariance
 
 
+@dataclass(frozen=True)
+class _PistonCovariances:
+    """The realized-null MC's piston OPD covariances (m^2), assembled from the
+    fringe tracker's payload: the total, its split into the part the
+    polarization arms share and their own fiber legs, and the common
+    inter-telescope mode alone."""
+
+    sigma_opd_m: float
+    diagnostics: dict[str, Any]
+    fiber_leg: tuple[float, float] | None
+    fiber_in_covariance: bool
+    shared: NDArray[np.float64] | None
+    arm_local: NDArray[np.float64] | None
+    arm_local_per_arm: tuple[NDArray[np.float64] | None, ...]
+    arm_local_joint: NDArray[np.float64] | None
+    total_joint: NDArray[np.float64] | None
+    total_per_arm: tuple[NDArray[np.float64] | None, ...]
+    total_per_arm_mean: NDArray[np.float64] | None
+    common_only: NDArray[np.float64] | None
+
+
+def _assemble_piston_covariances(
+    *,
+    state: SimulationState,
+    sigma_opd_m: float,
+    piston_covariance_m2: NDArray[np.float64] | None,
+    piston_residual_diagnostics: dict[str, Any],
+    ao_piston_scale: float,
+    n_pol_arms: int,
+    arms_share_chip: bool,
+    n_chip_modes: int,
+    stage_name: str,
+) -> _PistonCovariances:
+    """Split the resolved piston covariance into the realized-null MC's legs.
+
+    The characterization stages call this on their retuned mesh's tracker
+    payload, so both modes assemble the covariances one way.
+    """
+
+    # Split upstream shared AO/atmospheric piston covariance from post-PBS
+    # arm-local fiber covariance so PBS arms share atmospheric piston while
+    # drawing independent (and possibly arm-specific anisotropic) fiber realizations.
+    fiber_leg = _ft_fiber_per_mode_leg(state)
+    fiber_in_covariance = (
+        fiber_leg is not None
+        and piston_covariance_m2 is not None
+        and "opd_budget_iid_per_mode_rms_m" in piston_residual_diagnostics
+    )
+    shared_piston_covariance_m2: NDArray[np.float64] | None = piston_covariance_m2
+    arm_local_fiber_covariance_m2: NDArray[np.float64] | None = None
+    arm_local_fiber_cov_per_arm: tuple[NDArray[np.float64] | None, ...] = (
+        (None,) * n_pol_arms
+    )
+    arm_local_fiber_cov_joint: NDArray[np.float64] | None = None
+    total_piston_opd_cov_joint: NDArray[np.float64] | None = None
+    total_per_arm_piston_covariance_m2: NDArray[np.float64] | None = piston_covariance_m2
+    total_piston_cov_per_arm: tuple[NDArray[np.float64] | None, ...] = (
+        (piston_covariance_m2,) * n_pol_arms
+    )
+    if fiber_in_covariance and piston_covariance_m2 is not None and fiber_leg is not None:
+        scale_sq = float(ao_piston_scale) ** 2
+        fiber_iid_diag_m2 = (fiber_leg[0] ** 2) * scale_sq * np.eye(
+            piston_covariance_m2.shape[0], dtype=np.float64,
+        )
+        shared_piston_covariance_m2 = piston_covariance_m2 - fiber_iid_diag_m2
+        if np.allclose(shared_piston_covariance_m2, 0.0, atol=1.0e-30):
+            shared_piston_covariance_m2 = np.zeros_like(shared_piston_covariance_m2)
+        else:
+            # Guard tiny negative diagonal rounding when sigma_ao == 0.
+            diag_idx = np.diag_indices_from(shared_piston_covariance_m2)
+            shared_piston_covariance_m2[diag_idx] = np.maximum(
+                shared_piston_covariance_m2[diag_idx], 0.0
+            )
+        published_joint = _ft_arm_local_fiber_covariance_m2_joint(
+            state, n_pol_arms, piston_covariance_m2.shape[0],
+        )
+        if published_joint is not None:
+            arm_local_fiber_cov_joint = published_joint * scale_sq
+        published_cross = _ft_common_local_fiber_cross_covariance_m2_joint(
+            state, n_pol_arms, piston_covariance_m2.shape[0],
+        )
+        if (
+            published_cross is not None
+            and arm_local_fiber_cov_joint is not None
+        ):
+            tot_j = (
+                np.tile(shared_piston_covariance_m2, (n_pol_arms, n_pol_arms))
+                + arm_local_fiber_cov_joint
+                + published_cross * scale_sq
+            )
+            total_piston_opd_cov_joint = 0.5 * (tot_j + tot_j.T)
+        published_per_arm = _ft_arm_local_fiber_covariance_m2_per_arm(
+            state, n_pol_arms,
+        )
+        if (
+            published_per_arm is not None
+            and all(c.shape == piston_covariance_m2.shape for c in published_per_arm)
+        ):
+            arm_local_fiber_cov_per_arm = tuple(
+                c * scale_sq for c in published_per_arm
+            )
+            arm_local_fiber_covariance_m2 = np.mean(
+                np.stack(arm_local_fiber_cov_per_arm, axis=0), axis=0,
+            )
+        else:
+            published_fiber_cov = _ft_arm_local_fiber_covariance_m2(state)
+            if (
+                published_fiber_cov is not None
+                and published_fiber_cov.shape == piston_covariance_m2.shape
+            ):
+                arm_local_fiber_covariance_m2 = published_fiber_cov * scale_sq
+            else:
+                arm_local_fiber_covariance_m2 = fiber_iid_diag_m2
+            arm_local_fiber_cov_per_arm = (
+                (arm_local_fiber_covariance_m2,) * n_pol_arms
+            )
+        if arms_share_chip and (
+            published_joint is not None
+            or published_cross is not None
+            or any(
+                not np.array_equal(cov, arm_local_fiber_cov_per_arm[0])
+                for cov in arm_local_fiber_cov_per_arm
+            )
+        ):
+            # A shared chip rides one fiber set, but these payloads describe
+            # per-arm fibers (joint or unequal arm covariances, or a
+            # common-to-local cross term). No single shared-fiber model
+            # follows from them, so refuse rather than mix three.
+            raise ValueError(
+                "sensitivity.detection_curve: chip deployment_mode='shared' "
+                "carries every polarization on one fiber set, but the "
+                "fringe tracker published per-arm fiber covariances (joint, "
+                "unequal per arm, or common-to-local cross). Use "
+                "deployment_mode='per_pol_arm', or a fringe-tracking fiber "
+                "model with one arm-independent covariance."
+            )
+        if total_piston_opd_cov_joint is not None:
+            n_p_blk = piston_covariance_m2.shape[0]
+            total_piston_cov_per_arm = tuple(
+                0.5
+                * (
+                    total_piston_opd_cov_joint[
+                        a * n_p_blk : (a + 1) * n_p_blk,
+                        a * n_p_blk : (a + 1) * n_p_blk,
+                    ]
+                    + total_piston_opd_cov_joint[
+                        a * n_p_blk : (a + 1) * n_p_blk,
+                        a * n_p_blk : (a + 1) * n_p_blk,
+                    ].T
+                )
+                for a in range(n_pol_arms)
+            )
+            total_per_arm_piston_covariance_m2 = np.mean(
+                np.stack(total_piston_cov_per_arm, axis=0), axis=0,
+            )
+        else:
+            total_piston_cov_per_arm = tuple(
+                shared_piston_covariance_m2 + arm_cov
+                for arm_cov in arm_local_fiber_cov_per_arm
+                if arm_cov is not None
+            )
+            total_per_arm_piston_covariance_m2 = (
+                shared_piston_covariance_m2 + arm_local_fiber_covariance_m2
+            )
+    common_only_piston_cov_m2: NDArray[np.float64] | None = None
+    if (
+        shared_piston_covariance_m2 is not None
+        and "opd_budget_common_differential_rms_m" in piston_residual_diagnostics
+    ):
+        common_rms_diag = float(
+            piston_residual_diagnostics["opd_budget_common_differential_rms_m"]
+        )
+        if common_rms_diag > 0.0:
+            common_only_piston_cov_m2 = _inter_telescope_common_mode_covariance_m2(
+                state=state,
+                n_chip_modes=int(n_chip_modes),
+                sigma_iid_m=0.0,
+                sigma_common_m=common_rms_diag,
+                stage_name=stage_name,
+            )
+        else:
+            common_only_piston_cov_m2 = np.zeros_like(shared_piston_covariance_m2)
+    return _PistonCovariances(
+        sigma_opd_m=float(sigma_opd_m),
+        diagnostics=piston_residual_diagnostics,
+        fiber_leg=fiber_leg,
+        fiber_in_covariance=bool(fiber_in_covariance),
+        shared=shared_piston_covariance_m2,
+        arm_local=arm_local_fiber_covariance_m2,
+        arm_local_per_arm=arm_local_fiber_cov_per_arm,
+        arm_local_joint=arm_local_fiber_cov_joint,
+        total_joint=total_piston_opd_cov_joint,
+        total_per_arm=total_piston_cov_per_arm,
+        total_per_arm_mean=total_per_arm_piston_covariance_m2,
+        common_only=common_only_piston_cov_m2,
+    )
+
+
+def _piston_covariance_payload(piston: _PistonCovariances) -> dict[str, Any]:
+    """The payload keys the characterization stages' MCs read the covariances from."""
+
+    def copy(cov: NDArray[np.float64] | None) -> NDArray[np.float64] | None:
+        return None if cov is None else cov.astype(np.float64, copy=True)
+
+    return {
+        "ao_piston_opd_rms_per_sub_m": float(piston.sigma_opd_m),
+        "ao_piston_opd_covariance_m2": copy(piston.total_per_arm_mean),
+        "shared_piston_opd_covariance_m2": copy(piston.shared),
+        "common_piston_opd_covariance_m2": copy(piston.common_only),
+        "arm_local_fiber_opd_covariance_m2": copy(piston.arm_local),
+        "arm_local_fiber_opd_covariance_m2_per_arm": (
+            None
+            if any(c is None for c in piston.arm_local_per_arm)
+            else np.stack(
+                [c.astype(np.float64, copy=True) for c in piston.arm_local_per_arm if c is not None],
+                axis=0,
+            )
+        ),
+        "arm_local_fiber_opd_covariance_m2_joint": copy(piston.arm_local_joint),
+        "total_piston_opd_covariance_m2_joint": copy(piston.total_joint),
+    }
+
+
 def _find_raw_ao_piston_rms_per_sub_m(state: SimulationState) -> float:
     """Return upstream AO residual piston before fringe-tracker replacement."""
 
@@ -1683,6 +1906,57 @@ def _piston_temporal_subaperture_diameter_m(
     )
 
 
+def _opd_budget_piston_residual(
+    *,
+    state: SimulationState,
+    ao_piston_scale: float,
+    n_chip_modes: int,
+    stage_name: str,
+) -> tuple[float, NDArray[np.float64] | None, dict[str, Any]]:
+    """The piston residual of ``ao_piston_residual_source = "opd_budget"``: the
+    newest fringe tracker's per-mode and common split as a covariance, else
+    the closed-loop OPD budget residual as a scalar."""
+
+    closed_loop_m = _find_ao_piston_rms_per_sub_m(state)
+    diagnostics: dict[str, Any] = {
+        "source": "opd_budget",
+        "closed_loop_opd_budget_rms_m": float(closed_loop_m),
+        "ao_piston_scale": ao_piston_scale,
+    }
+    split = _find_fringe_tracking_common_split_nm(state)
+    if split is not None and (
+        split[1] > 0.0 or _ft_fiber_per_mode_leg(state) is not None
+    ):
+        iid_nm, common_nm = split
+        sigma_iid_m = iid_nm * 1.0e-9 * ao_piston_scale
+        sigma_common_m = common_nm * 1.0e-9 * ao_piston_scale
+        covariance = _inter_telescope_common_mode_covariance_m2(
+            state=state,
+            n_chip_modes=int(n_chip_modes),
+            sigma_iid_m=sigma_iid_m,
+            sigma_common_m=sigma_common_m,
+            stage_name=stage_name,
+        )
+        if covariance is not None:
+            resolved_rms_m = _piston_covariance_rms_nm(covariance) * 1.0e-9
+            diagnostics.update(
+                {
+                    "opd_budget_iid_per_mode_rms_m": float(sigma_iid_m),
+                    "opd_budget_common_differential_rms_m": float(sigma_common_m),
+                    "opd_budget_covariance_resolved_rms_m": float(resolved_rms_m),
+                    "opd_budget_common_mode_model": (
+                        "Inter-telescope piston + vibration residual is a "
+                        "rank-1 common differential mode that does not "
+                        "average down across modes; routed through the "
+                        "realized-null covariance MC. The per-mode IID AO "
+                        "residual is the covariance diagonal."
+                    ),
+                }
+            )
+            return float(resolved_rms_m), covariance, diagnostics
+    return closed_loop_m * ao_piston_scale, None, diagnostics
+
+
 def _resolve_piston_rms_per_sub_m(
     *,
     state: SimulationState,
@@ -1693,51 +1967,20 @@ def _resolve_piston_rms_per_sub_m(
 ) -> tuple[float, NDArray[np.float64] | None, dict[str, Any]]:
     """Resolve the piston residual model used by the realized-null Monte Carlo."""
 
-    closed_loop_m = _find_ao_piston_rms_per_sub_m(state)
     source = str(params.ao_piston_residual_source)
-    ao_piston_scale = float(params.ao_piston_scale)
+    if source == "opd_budget":
+        return _opd_budget_piston_residual(
+            state=state,
+            ao_piston_scale=float(params.ao_piston_scale),
+            n_chip_modes=n_chip_modes,
+            stage_name=stage_name,
+        )
+    closed_loop_m = _find_ao_piston_rms_per_sub_m(state)
     diagnostics: dict[str, Any] = {
         "source": source,
         "closed_loop_opd_budget_rms_m": float(closed_loop_m),
-        "ao_piston_scale": ao_piston_scale,
+        "ao_piston_scale": float(params.ao_piston_scale),
     }
-    if source == "opd_budget":
-        split = _find_fringe_tracking_common_split_nm(state)
-        if split is not None and (
-            split[1] > 0.0 or _ft_fiber_per_mode_leg(state) is not None
-        ):
-            iid_nm, common_nm = split
-            sigma_iid_m = iid_nm * 1.0e-9 * ao_piston_scale
-            sigma_common_m = common_nm * 1.0e-9 * ao_piston_scale
-            covariance = _inter_telescope_common_mode_covariance_m2(
-                state=state,
-                n_chip_modes=int(n_chip_modes),
-                sigma_iid_m=sigma_iid_m,
-                sigma_common_m=sigma_common_m,
-                stage_name=stage_name,
-            )
-            if covariance is not None:
-                resolved_rms_m = _piston_covariance_rms_nm(covariance) * 1.0e-9
-                diagnostics.update(
-                    {
-                        "opd_budget_iid_per_mode_rms_m": float(sigma_iid_m),
-                        "opd_budget_common_differential_rms_m": float(
-                            sigma_common_m
-                        ),
-                        "opd_budget_covariance_resolved_rms_m": float(
-                            resolved_rms_m
-                        ),
-                        "opd_budget_common_mode_model": (
-                            "Inter-telescope piston + vibration residual is a "
-                            "rank-1 common differential mode that does not "
-                            "average down across modes; routed through the "
-                            "realized-null covariance MC. The per-mode IID AO "
-                            "residual is the covariance diagonal."
-                        ),
-                    }
-                )
-                return float(resolved_rms_m), covariance, diagnostics
-        return closed_loop_m * ao_piston_scale, None, diagnostics
     if source != "fringe_observability":
         raise ValueError(
             f"{stage_name}: unknown ao_piston_residual_source={source!r}."
@@ -6527,131 +6770,26 @@ class DetectionCurve(BaseStage):
         subaperture_shape = subaperture_shape_from_state(state)
         sector_bisector_angles_rad = sector_bisector_angles_from_state(state, n_modes)
         n_pol_arms = int(unitary_stacks.shape[0])
-        # Split upstream shared AO/atmospheric piston covariance from post-PBS
-        # arm-local fiber covariance so PBS arms share atmospheric piston while
-        # drawing independent (and possibly arm-specific anisotropic) fiber realizations.
-        fiber_leg = _ft_fiber_per_mode_leg(state)
-        fiber_in_covariance = (
-            fiber_leg is not None
-            and piston_covariance_m2 is not None
-            and "opd_budget_iid_per_mode_rms_m" in piston_residual_diagnostics
+        piston = _assemble_piston_covariances(
+            state=state,
+            sigma_opd_m=sigma_OPD_m,
+            piston_covariance_m2=piston_covariance_m2,
+            piston_residual_diagnostics=piston_residual_diagnostics,
+            ao_piston_scale=float(params.ao_piston_scale),
+            n_pol_arms=n_pol_arms,
+            arms_share_chip=arms_share_chip,
+            n_chip_modes=n_modes,
+            stage_name=self.type_name,
         )
-        shared_piston_covariance_m2: NDArray[np.float64] | None = piston_covariance_m2
-        arm_local_fiber_covariance_m2: NDArray[np.float64] | None = None
-        arm_local_fiber_cov_per_arm: tuple[NDArray[np.float64] | None, ...] = (
-            (None,) * n_pol_arms
-        )
-        arm_local_fiber_cov_joint: NDArray[np.float64] | None = None
-        total_piston_opd_cov_joint: NDArray[np.float64] | None = None
-        total_per_arm_piston_covariance_m2: NDArray[np.float64] | None = piston_covariance_m2
-        total_piston_cov_per_arm: tuple[NDArray[np.float64] | None, ...] = (
-            (piston_covariance_m2,) * n_pol_arms
-        )
-        if fiber_in_covariance and piston_covariance_m2 is not None and fiber_leg is not None:
-            scale_sq = float(params.ao_piston_scale) ** 2
-            fiber_iid_diag_m2 = (fiber_leg[0] ** 2) * scale_sq * np.eye(
-                piston_covariance_m2.shape[0], dtype=np.float64,
-            )
-            shared_piston_covariance_m2 = piston_covariance_m2 - fiber_iid_diag_m2
-            if np.allclose(shared_piston_covariance_m2, 0.0, atol=1.0e-30):
-                shared_piston_covariance_m2 = np.zeros_like(shared_piston_covariance_m2)
-            else:
-                # Guard tiny negative diagonal rounding when sigma_ao == 0.
-                diag_idx = np.diag_indices_from(shared_piston_covariance_m2)
-                shared_piston_covariance_m2[diag_idx] = np.maximum(
-                    shared_piston_covariance_m2[diag_idx], 0.0
-                )
-            published_joint = _ft_arm_local_fiber_covariance_m2_joint(
-                state, n_pol_arms, piston_covariance_m2.shape[0],
-            )
-            if published_joint is not None:
-                arm_local_fiber_cov_joint = published_joint * scale_sq
-            published_cross = _ft_common_local_fiber_cross_covariance_m2_joint(
-                state, n_pol_arms, piston_covariance_m2.shape[0],
-            )
-            if (
-                published_cross is not None
-                and arm_local_fiber_cov_joint is not None
-            ):
-                tot_j = (
-                    np.tile(shared_piston_covariance_m2, (n_pol_arms, n_pol_arms))
-                    + arm_local_fiber_cov_joint
-                    + published_cross * scale_sq
-                )
-                total_piston_opd_cov_joint = 0.5 * (tot_j + tot_j.T)
-            published_per_arm = _ft_arm_local_fiber_covariance_m2_per_arm(
-                state, n_pol_arms,
-            )
-            if (
-                published_per_arm is not None
-                and all(c.shape == piston_covariance_m2.shape for c in published_per_arm)
-            ):
-                arm_local_fiber_cov_per_arm = tuple(
-                    c * scale_sq for c in published_per_arm
-                )
-                arm_local_fiber_covariance_m2 = np.mean(
-                    np.stack(arm_local_fiber_cov_per_arm, axis=0), axis=0,
-                )
-            else:
-                published_fiber_cov = _ft_arm_local_fiber_covariance_m2(state)
-                if (
-                    published_fiber_cov is not None
-                    and published_fiber_cov.shape == piston_covariance_m2.shape
-                ):
-                    arm_local_fiber_covariance_m2 = published_fiber_cov * scale_sq
-                else:
-                    arm_local_fiber_covariance_m2 = fiber_iid_diag_m2
-                arm_local_fiber_cov_per_arm = (
-                    (arm_local_fiber_covariance_m2,) * n_pol_arms
-                )
-            if arms_share_chip and (
-                published_joint is not None
-                or published_cross is not None
-                or any(
-                    not np.array_equal(cov, arm_local_fiber_cov_per_arm[0])
-                    for cov in arm_local_fiber_cov_per_arm
-                )
-            ):
-                # A shared chip rides one fiber set, but these payloads describe
-                # per-arm fibers (joint or unequal arm covariances, or a
-                # common-to-local cross term). No single shared-fiber model
-                # follows from them, so refuse rather than mix three.
-                raise ValueError(
-                    "sensitivity.detection_curve: chip deployment_mode='shared' "
-                    "carries every polarization on one fiber set, but the "
-                    "fringe tracker published per-arm fiber covariances (joint, "
-                    "unequal per arm, or common-to-local cross). Use "
-                    "deployment_mode='per_pol_arm', or a fringe-tracking fiber "
-                    "model with one arm-independent covariance."
-                )
-            if total_piston_opd_cov_joint is not None:
-                n_p_blk = piston_covariance_m2.shape[0]
-                total_piston_cov_per_arm = tuple(
-                    0.5
-                    * (
-                        total_piston_opd_cov_joint[
-                            a * n_p_blk : (a + 1) * n_p_blk,
-                            a * n_p_blk : (a + 1) * n_p_blk,
-                        ]
-                        + total_piston_opd_cov_joint[
-                            a * n_p_blk : (a + 1) * n_p_blk,
-                            a * n_p_blk : (a + 1) * n_p_blk,
-                        ].T
-                    )
-                    for a in range(n_pol_arms)
-                )
-                total_per_arm_piston_covariance_m2 = np.mean(
-                    np.stack(total_piston_cov_per_arm, axis=0), axis=0,
-                )
-            else:
-                total_piston_cov_per_arm = tuple(
-                    shared_piston_covariance_m2 + arm_cov
-                    for arm_cov in arm_local_fiber_cov_per_arm
-                    if arm_cov is not None
-                )
-                total_per_arm_piston_covariance_m2 = (
-                    shared_piston_covariance_m2 + arm_local_fiber_covariance_m2
-                )
+        fiber_leg = piston.fiber_leg
+        fiber_in_covariance = piston.fiber_in_covariance
+        shared_piston_covariance_m2 = piston.shared
+        arm_local_fiber_covariance_m2 = piston.arm_local
+        arm_local_fiber_cov_per_arm = piston.arm_local_per_arm
+        arm_local_fiber_cov_joint = piston.arm_local_joint
+        total_piston_opd_cov_joint = piston.total_joint
+        total_piston_cov_per_arm = piston.total_per_arm
+        total_per_arm_piston_covariance_m2 = piston.total_per_arm_mean
 
         # The planet sees the same piston as the star (review 2026-11-07
         # row 36): average its dark power over each arm's piston covariance.
@@ -7503,24 +7641,7 @@ class DetectionCurve(BaseStage):
                 "causal_wiener residual noise-equivalent bandwidth "
                 "(fringe_observability_causal_wiener_bandwidth_hz)"
             )
-        common_only_piston_cov_m2: NDArray[np.float64] | None = None
-        if (
-            shared_piston_covariance_m2 is not None
-            and "opd_budget_common_differential_rms_m" in piston_residual_diagnostics
-        ):
-            common_rms_diag = float(
-                piston_residual_diagnostics["opd_budget_common_differential_rms_m"]
-            )
-            if common_rms_diag > 0.0:
-                common_only_piston_cov_m2 = _inter_telescope_common_mode_covariance_m2(
-                    state=state,
-                    n_chip_modes=int(n_modes),
-                    sigma_iid_m=0.0,
-                    sigma_common_m=common_rms_diag,
-                    stage_name=self.type_name,
-                )
-            else:
-                common_only_piston_cov_m2 = np.zeros_like(shared_piston_covariance_m2)
+        common_only_piston_cov_m2 = piston.common_only
         static_piston_cov_m2: NDArray[np.float64] | None = None
         s_opd_clamped = min(max(float(resolved_piston_opd_static_frac), 0.0), 1.0)
         if s_opd_clamped > 0.0 and shared_piston_covariance_m2 is not None:
@@ -7810,45 +7931,7 @@ class DetectionCurve(BaseStage):
             "n_bright_ports": int(params.n_bright_ports),
             "n_dark_ports": int(params.n_dark_ports),
             "n_spectro_ports": int(params.n_spectro_ports),
-            "ao_piston_opd_rms_per_sub_m": float(sigma_OPD_m),
-            "ao_piston_opd_covariance_m2": (
-                None
-                if total_per_arm_piston_covariance_m2 is None
-                else total_per_arm_piston_covariance_m2.astype(np.float64, copy=True)
-            ),
-            "shared_piston_opd_covariance_m2": (
-                None
-                if shared_piston_covariance_m2 is None
-                else shared_piston_covariance_m2.astype(np.float64, copy=True)
-            ),
-            "common_piston_opd_covariance_m2": (
-                None
-                if common_only_piston_cov_m2 is None
-                else common_only_piston_cov_m2.astype(np.float64, copy=True)
-            ),
-            "arm_local_fiber_opd_covariance_m2": (
-                None
-                if arm_local_fiber_covariance_m2 is None
-                else arm_local_fiber_covariance_m2.astype(np.float64, copy=True)
-            ),
-            "arm_local_fiber_opd_covariance_m2_per_arm": (
-                None
-                if any(c is None for c in arm_local_fiber_cov_per_arm)
-                else np.stack(
-                    [c.astype(np.float64, copy=True) for c in arm_local_fiber_cov_per_arm if c is not None],
-                    axis=0,
-                )
-            ),
-            "arm_local_fiber_opd_covariance_m2_joint": (
-                None
-                if arm_local_fiber_cov_joint is None
-                else arm_local_fiber_cov_joint.astype(np.float64, copy=True)
-            ),
-            "total_piston_opd_covariance_m2_joint": (
-                None
-                if total_piston_opd_cov_joint is None
-                else total_piston_opd_cov_joint.astype(np.float64, copy=True)
-            ),
+            **_piston_covariance_payload(piston),
             "planet_transport_scales": (
                 None
                 if planet_transport_scales is None

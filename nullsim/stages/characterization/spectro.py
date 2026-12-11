@@ -69,6 +69,17 @@ from nullsim.stages._utils import (
     unique_component_name,
     torch_compile_env_enabled,
 )
+from nullsim.stages.characterization.tracking import (
+    MESH_TRACKING_CONSUMES,
+    SPECTRO_TRIM_KEY,
+    TRACKER_PREFIX,
+    MeshTracking,
+    MeshTrackingParams,
+    SpectroTrim,
+    mesh_tracking,
+    spectro_trim,
+    tracker_summary,
+)
 from nullsim.stages.chip_optimization import (
     PhysicalMZIChromaticityParams,
     _disk_coherence_field_stack,
@@ -115,11 +126,14 @@ class SpectroCharacterization(BaseStage):
         # Planet pointing reads the AO residual, actuator pitch, and wind;
         # the chromatic piston reads r0, the outer scale, and the wind.
         p = self.params_model
+        consumes = self.consumes
         if p.pointing == "planet" or p.chromatic_piston:
-            return self.consumes | {"wavefront"}
-        return self.consumes
+            consumes = consumes | {"wavefront"}
+        if p.tracking_mesh == "characterization":
+            consumes = consumes | MESH_TRACKING_CONSUMES
+        return consumes
 
-    class Params(PhysicalMZIChromaticityParams):
+    class Params(PhysicalMZIChromaticityParams, MeshTrackingParams):
         """Validated parameters for spectro-port characterization.
 
         The inherited chip-chromaticity fields must match the detection
@@ -374,6 +388,14 @@ class SpectroCharacterization(BaseStage):
                     "tracker_observability_n_spectral_channels, "
                     "tracker_observability_grouped_channels) is star-centered; it "
                     "is not defined for pointing = 'planet'."
+                )
+            if (self.pointing == "planet" or self.chromatic_piston) and (
+                self.tracking_mesh != "detection" or self.spectro_setpoint_trim
+            ):
+                raise ValueError(
+                    "characterization.spectro: tracking_mesh = 'characterization' "
+                    "and spectro_setpoint_trim are star-centered and leave out the "
+                    "chromatic piston; use pointing = 'star' without chromatic_piston."
                 )
             return self
 
@@ -758,6 +780,23 @@ class SpectroCharacterization(BaseStage):
             wl_design_m=wl_design_m,
             chromaticity=_physical_mzi_chromaticity(params),
         )
+        tracking = (
+            mesh_tracking(
+                state,
+                sensitivity,
+                u_stack,
+                arms_share_chip=_arms_share_chip(
+                    sensitivity, 1 if arms is None else len(arms.weights)
+                ),
+                context=self.context,
+                stage_name=self.type_name,
+            )
+            if params.tracking_mesh == "characterization"
+            else None
+        )
+        detection_sensitivity = sensitivity
+        if tracking is not None:
+            sensitivity = tracking.sensitivity
         planet_contrast = _require_scene_float(
             state.scene.planet_contrast,
             "scene.planet_contrast",
@@ -783,6 +822,7 @@ class SpectroCharacterization(BaseStage):
 
         arm_disk_stacks: dict[int, list[NDArray[np.complex128]]] = {}
         arm_opt_stacks: dict[int, list[NDArray[np.complex128]]] = {}
+        arm_static_leak: dict[int, float] = {}
 
         # The point star's input field over base_amplitudes (coherent star
         # plus static speckle) folds into the stacks that evaluate a point
@@ -1017,6 +1057,7 @@ class SpectroCharacterization(BaseStage):
                 n_arms=len(arms.weights) if arms is not None else 1,
                 stellar_field_factors=mc_stellar_factors,
             )
+            arm_static_leak[arm_index] = float(combined_az["band_metrics"]["static_leak_fraction"])
             return combined_az
 
         arms_for_combine = (
@@ -1042,11 +1083,33 @@ class SpectroCharacterization(BaseStage):
         metrics = _arm_combined_with_index(
             evaluate, u_stack, arms_for_combine, key_weights=key_weights,
         )
+        metrics_without_trim, trim = metrics, None
+        if params.spectro_setpoint_trim:
+            # The lock-in trims the leak it sees: solve it on this pass's
+            # floors, then evaluate again with it in place of the detection
+            # trim's share.
+            trim = _spectro_trim(
+                state=state,
+                sensitivity=sensitivity,
+                metrics=metrics,
+                arm_static_leak=arm_static_leak,
+                detector=detector,
+                u_stack=u_stack,
+                spectro_idx=spectro_idx,
+                params=params,
+                throughput=_per_bin_optical_throughput(params),
+                stage_name=self.type_name,
+            )
+            sensitivity = {**sensitivity, SPECTRO_TRIM_KEY: trim.leakage_per_arm}
+            metrics = _arm_combined_with_index(
+                evaluate, u_stack, arms_for_combine, key_weights=key_weights,
+            )
         disk_leak_per_wl = np.asarray(metrics["disk_leak_per_wl"], dtype=np.float64)
         disk_leak = float(np.mean(disk_leak_per_wl))
         realized_spectro_floor, realized_spectro_floor_model, spectro_leak_rms = (
             metrics["realized_floor"]
         )
+        trim_floor_change = realized_spectro_floor - metrics_without_trim["realized_floor"][0]
         band_disk_leak_per_wl = np.asarray(
             metrics["band_disk_leak_per_wl"], dtype=np.float64
         )
@@ -1178,7 +1241,7 @@ class SpectroCharacterization(BaseStage):
             ),
         )
         bw_split = _retuned_servo_bw_split(
-            state=state,
+            state=state if tracking is None else tracking.state,
             sensitivity=sensitivity,
             params=params,
             u_stack=u_stack,
@@ -1424,6 +1487,24 @@ class SpectroCharacterization(BaseStage):
             "spectro_design_leak_fraction": float(spectro_design_leak_fraction),
             "spectro_static_leak_fraction": static_leak_fraction_for_rates,
             "spectro_leak_fraction": float(spectro_leak_fraction),
+            # Before the spectro port's own trim, which changes only the
+            # realized floor (equal to the above without it).
+            "realized_spectro_floor_without_trim": float(
+                realized_spectro_floor - trim_floor_change
+            ),
+            "spectro_leak_fraction_without_trim": float(
+                spectro_leak_fraction - trim_floor_change
+            ),
+            **_mesh_tracking_payload(
+                state=state,
+                params=params,
+                detection_sensitivity=detection_sensitivity,
+                tracking=tracking,
+                trim=trim,
+                arm_weights=(
+                    np.ones(1) if arms_for_combine is None else arms_for_combine.weights
+                ),
+            ),
             "spectro_band_static_leak_fraction": static_leak_fraction_for_rates,
             # Audit margin against the FULL detector grid, mirroring the
             # curve stage's full_band_constraint_margin_per_anchor: with the
@@ -4815,6 +4896,7 @@ def _realized_spectro_floor_detail_for_stack(
         sensitivity=sensitivity,
         n_dark_ports=n_dark_ports,
         n_spectro_ports=n_spectro_ports,
+        arm_index=arm_index,
     )
     if retuned is not None:
         retuned_floor, var_mc, mc_result, band_samples = retuned
@@ -5346,13 +5428,115 @@ def _spectro_override_extra(
     sensitivity: dict[str, Any],
     n_dark_ports: int,
     n_spectro_ports: int,
+    arm_index: int | None = None,
+    without_setpoint_trim: bool = False,
 ) -> float:
-    override_extra = _detection_floor_override_extra(sensitivity)
+    """The spectro ports' share of the detection floor above its realized
+    null plus disk floor. That excess holds the detection setpoint trim and
+    dither; with the spectro port's own trim (SPECTRO_TRIM_KEY) that trim
+    replaces the detection one's share."""
+
+    trim = sensitivity.get(SPECTRO_TRIM_KEY)
+    override_extra = _detection_floor_override_extra(
+        sensitivity, without_setpoint_trim=without_setpoint_trim or trim is not None
+    )
+    own_trim = 0.0 if trim is None else float(trim[int(arm_index or 0)])
     if override_extra <= 0.0:
-        return 0.0
+        return own_trim
     null_port_count = max(int(n_dark_ports), 1)
     spectro_port_count = max(int(n_spectro_ports), 0)
-    return float(override_extra * spectro_port_count / null_port_count)
+    return float(override_extra * spectro_port_count / null_port_count) + own_trim
+
+
+def _detection_trim_spectro_share(
+    sensitivity: dict[str, Any], n_dark_ports: int, n_spectro_ports: int
+) -> float:
+    """The detection setpoint trim and dither the spectro floor carries."""
+
+    kwargs = {"n_dark_ports": n_dark_ports, "n_spectro_ports": n_spectro_ports}
+    return _spectro_override_extra(sensitivity=sensitivity, **kwargs) - _spectro_override_extra(
+        sensitivity=sensitivity, without_setpoint_trim=True, **kwargs
+    )
+
+
+def _spectro_trim(
+    *,
+    state: SimulationState,
+    sensitivity: dict[str, Any],
+    metrics: Mapping[str, Any],
+    arm_static_leak: Mapping[int, float],
+    detector: Mapping[str, Any],
+    u_stack: NDArray[np.complex128],
+    spectro_idx: NDArray[np.intp],
+    params: Any,
+    throughput: float,
+    stage_name: str,
+) -> SpectroTrim:
+    """The spectro port's own trim, solved on one evaluation's per-arm leak
+    (static plus realized floor, the detection trim's share still in it)."""
+
+    details = metrics["realized_floor_details"]
+    if any("bias_leakage" not in d for d in details):
+        raise ValueError(
+            f"{stage_name}: spectro_setpoint_trim needs the retuned realized-null "
+            "MC; sensitivity published no MC inputs for it."
+        )
+    _, sky_rate_hz_per_spectro_arm, _, _ = _spectro_sky_rate_hz(
+        state, detector, params.n_sky_background_hz, u_stack=u_stack, spectro_idx=spectro_idx,
+    )
+    return spectro_trim(
+        state=state,
+        sensitivity=sensitivity,
+        floor_per_arm=[arm_static_leak[a] + float(d["floor"]) for a, d in enumerate(details)],
+        detection_share=_detection_trim_spectro_share(
+            sensitivity, params.n_dark_ports, params.n_spectro_ports
+        ),
+        sky_rate_hz_per_spectro_arm=float(sky_rate_hz_per_spectro_arm),
+        n_spectro_ports=int(spectro_idx.size),
+        throughput=throughput,
+        n_trim_modes=params.spectro_n_trim_modes,
+        loop_bandwidth_hz=params.spectro_trim_loop_bandwidth_hz,
+        stage_name=stage_name,
+    )
+
+
+def _mesh_tracking_payload(
+    *,
+    state: SimulationState,
+    params: Any,
+    detection_sensitivity: Mapping[str, Any],
+    tracking: MeshTracking | None,
+    trim: SpectroTrim | None,
+    arm_weights: NDArray[np.float64],
+) -> dict[str, Any]:
+    """Which tracking and trim the leak uses, and the tracker on each mesh."""
+
+    detection = next(
+        (
+            tracker_summary(payload, detection_sensitivity)
+            for name, payload in reversed(tuple(state.results.components.items()))
+            if name.startswith(TRACKER_PREFIX) and isinstance(payload, dict)
+        ),
+        None,
+    )
+    used = detection if tracking is None else tracking.summary
+    return {
+        "tracking_mesh": params.tracking_mesh,
+        "tracker_detection_mesh": detection,
+        "tracker_characterization_mesh": None if tracking is None else tracking.summary,
+        "tracker_rate_clipped": None if used is None else used["tracker_rate_clipped"],
+        "spectro_setpoint_trim": bool(params.spectro_setpoint_trim),
+        "spectro_n_trim_modes": None if trim is None else trim.n_trim_modes,
+        "spectro_trim_loop_bandwidth_hz": None if trim is None else trim.loop_bandwidth_hz,
+        "spectro_trim_throughput": None if trim is None else trim.throughput,
+        "spectro_trim_leakage_per_arm": (
+            None if trim is None else np.asarray(trim.leakage_per_arm, dtype=np.float64)
+        ),
+        "spectro_trim_leakage": (
+            None if trim is None else float(np.asarray(arm_weights) @ np.asarray(trim.leakage_per_arm))
+        ),
+        "spectro_detection_trim_share": None if trim is None else trim.detection_share,
+    }
 
 
 def _spectro_bias_leakage(
@@ -5362,8 +5546,12 @@ def _spectro_bias_leakage(
     n_spectro_ports: int,
     arm_index: int | None = None,
 ) -> float:
-    """Spectro ports' share of the setpoint-residual plus dither leakage."""
+    """Spectro ports' share of the setpoint-residual plus dither leakage, or
+    the spectro port's own trim when the stage solved one (SPECTRO_TRIM_KEY)."""
 
+    trim = sensitivity.get(SPECTRO_TRIM_KEY)
+    if trim is not None:
+        return float(trim[int(arm_index or 0)])
     per_arm = sensitivity.get("bias_leakage_per_arm")
     if (
         arm_index is not None
@@ -5378,12 +5566,18 @@ def _spectro_bias_leakage(
     return bias * max(int(n_spectro_ports), 0) / max(int(n_dark_ports), 1)
 
 
-def _detection_floor_override_extra(sensitivity: dict[str, Any]) -> float:
+def _detection_floor_override_extra(
+    sensitivity: dict[str, Any], *, without_setpoint_trim: bool = False
+) -> float:
     realized_null = _optional_float(sensitivity.get("realized_null_depth"))
     disk_floor = _optional_float(sensitivity.get("disk_null_floor")) or 0.0
     effective_null = _optional_float(sensitivity.get("effective_null_with_disk"))
     if effective_null is None or realized_null is None:
         return 0.0
+    if without_setpoint_trim:
+        effective_null -= float(
+            _optional_float(sensitivity.get("null_setpoint_leakage")) or 0.0
+        ) + float(_optional_float(sensitivity.get("setpoint_dither_leakage")) or 0.0)
     return max(effective_null - disk_floor - realized_null, 0.0)
 
 

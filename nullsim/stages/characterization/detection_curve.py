@@ -43,9 +43,18 @@ from nullsim.stages._utils import (
     torch_compile_env_enabled,
     unique_component_name,
 )
+from nullsim.stages.characterization.tracking import (
+    MESH_TRACKING_CONSUMES,
+    SPECTRO_TRIM_KEY,
+    MeshTrackingParams,
+    mesh_tracking,
+)
 from nullsim.stages.characterization.spectro import (
     _RAD_PER_MAS,
     _arm_combined_with_index,
+    _arms_share_chip,
+    _mesh_tracking_payload,
+    _spectro_trim,
     _band_evaluated_spectro_metrics,
     _broadband_optical_throughput,
     _characterization_wavelength_grid,
@@ -112,7 +121,12 @@ class CharacterizationDetectionCurve(BaseStage):
     consumes = frozenset({"results", "geometry", "scene", "throughput", "field"})
     produces = frozenset({"results"})
 
-    class Params(PhysicalMZIChromaticityParams):
+    def required_consumes(self) -> frozenset[str]:
+        if self.params_model.tracking_mesh == "characterization":
+            return self.consumes | MESH_TRACKING_CONSUMES
+        return self.consumes
+
+    class Params(PhysicalMZIChromaticityParams, MeshTrackingParams):
         """Validated parameters for the char-mode detection curve sweep.
 
         The inherited chip-chromaticity fields must match the detection
@@ -458,6 +472,8 @@ class CharacterizationDetectionCurve(BaseStage):
         anchor_opt_stacks: list[list[list[np.ndarray]]] = []
         anchor_opt_arms: list[Any] = []
         candidate_valid_per: list[bool | None] = []
+        anchor_tracking: list[dict[str, Any]] = []
+        anchor_leak_without_trim = np.empty(params.n_anchors, dtype=np.float64)
 
         for index, sep_mas in enumerate(separations_mas):
             separation_rad = float(sep_mas) * _RAD_PER_MAS
@@ -595,6 +611,22 @@ class CharacterizationDetectionCurve(BaseStage):
                 wl_design_m=wl_design_m,
                 chromaticity=_physical_mzi_chromaticity(params),
             )
+            # Each anchor tracks on its own retuned mesh.
+            tracking = (
+                mesh_tracking(
+                    state,
+                    sensitivity,
+                    u_stack,
+                    arms_share_chip=_arms_share_chip(
+                        sensitivity, 1 if arms is None else len(arms.weights)
+                    ),
+                    context=self.context,
+                    stage_name=self.type_name,
+                )
+                if params.tracking_mesh == "characterization"
+                else None
+            )
+            anchor_sensitivity = sensitivity if tracking is None else tracking.sensitivity
             from nullsim.stages.characterization.spectro import _chromatic_arm_rate_split
 
             arm_share_wl_curve, arm_comb_weights_curve, arm_cond_rate_wl_curve = (
@@ -603,18 +635,20 @@ class CharacterizationDetectionCurve(BaseStage):
                 )
             )
             arm_disk_stacks: dict[int, list[np.ndarray]] = {}
+            arm_static_leak: dict[int, float] = {}
 
             def evaluate(
                 u_eval: np.ndarray,
                 arm_index: int = 0,
                 separation_rad: float = separation_rad,
                 arm_disk_stacks: dict[int, list[np.ndarray]] = arm_disk_stacks,
+                arm_static_leak: dict[int, float] = arm_static_leak,
             ) -> dict[str, Any]:
                 """Leak metrics of one chip arm, its static and transport
                 factors folded into per-azimuth stacks."""
 
                 piston_cov_arm = _mc_piston_opd_covariance_m2(
-                    sensitivity, params.n_modes, arm_index=arm_index,
+                    anchor_sensitivity, params.n_modes, arm_index=arm_index,
                     n_arms=len(arms.weights) if arms is not None else 1,
                 )
                 if arms is not None and arms.arm_az_factors is not None:
@@ -690,7 +724,7 @@ class CharacterizationDetectionCurve(BaseStage):
 
                 combined_az["realized_floor_detail"] = (
                     _realized_spectro_floor_detail_for_stack(
-                        sensitivity=sensitivity,
+                        sensitivity=anchor_sensitivity,
                         u_stack=mc_u_stack,
                         base_amplitudes=base_amplitudes,
                         spectro_idx=spectro_idx,
@@ -702,6 +736,9 @@ class CharacterizationDetectionCurve(BaseStage):
                         n_arms=len(arms.weights) if arms is not None else 1,
                         stellar_field_factors=mc_stellar_factors,
                     )
+                )
+                arm_static_leak[arm_index] = float(
+                    combined_az["band_metrics"]["static_leak_fraction"]
                 )
                 return combined_az
 
@@ -715,6 +752,26 @@ class CharacterizationDetectionCurve(BaseStage):
                 )
             )
             metrics = _arm_combined_with_index(evaluate, u_stack, arms_curve_combine)
+            metrics_without_trim, trim = metrics, None
+            if params.spectro_setpoint_trim:
+                # As in characterization.spectro: solve the trim on this
+                # anchor's leak, then evaluate again with it.
+                trim = _spectro_trim(
+                    state=state,
+                    sensitivity=anchor_sensitivity,
+                    metrics=metrics,
+                    arm_static_leak=arm_static_leak,
+                    detector=detector,
+                    u_stack=u_stack,
+                    spectro_idx=spectro_idx,
+                    params=params,
+                    throughput=_broadband_optical_throughput(params),
+                    stage_name=self.type_name,
+                )
+                anchor_sensitivity = {
+                    **anchor_sensitivity, SPECTRO_TRIM_KEY: trim.leakage_per_arm,
+                }
+                metrics = _arm_combined_with_index(evaluate, u_stack, arms_curve_combine)
             anchor_disk_chips.append(
                 (
                     [arm_disk_stacks[a] for a in sorted(arm_disk_stacks)],
@@ -757,6 +814,21 @@ class CharacterizationDetectionCurve(BaseStage):
             else:
                 disk_leak = float(np.mean(band_disk_leak_per_wl))
             leak_fraction = static_leak_fraction + realized_spectro_floor
+            anchor_leak_without_trim[index] = leak_fraction - (
+                realized_spectro_floor - metrics_without_trim["realized_floor"][0]
+            )
+            anchor_tracking.append(
+                _mesh_tracking_payload(
+                    state=state,
+                    params=params,
+                    detection_sensitivity=sensitivity,
+                    tracking=tracking,
+                    trim=trim,
+                    arm_weights=(
+                        np.ones(1) if arms_curve_combine is None else arms_curve_combine.weights
+                    ),
+                )
+            )
             # Sky through this anchor's retuned spectro rows (Issue 11).
             n_pol_arms, sky_rate_hz_per_spectro_arm, sky_rate_hz_per_spectro_port, (
                 sky_rate_source
@@ -770,7 +842,7 @@ class CharacterizationDetectionCurve(BaseStage):
             leakage_rate_hz = leak_fraction * detected_stellar_rate_hz
             # Epsilon is this anchor's retuned spectro-port leakage CV.
             null_instability, null_instability_source = _spectro_null_instability(
-                sensitivity=sensitivity,
+                sensitivity=anchor_sensitivity,
                 leak_rms=leak_rms,
                 leak_fraction=leak_fraction,
             )
@@ -782,8 +854,8 @@ class CharacterizationDetectionCurve(BaseStage):
                 ),
             )
             anchor_bw_split = _retuned_servo_bw_split(
-                state=state,
-                sensitivity=sensitivity,
+                state=state if tracking is None else tracking.state,
+                sensitivity=anchor_sensitivity,
                 params=params,
                 u_stack=u_stack,
                 arms=arms,
@@ -1160,6 +1232,7 @@ class CharacterizationDetectionCurve(BaseStage):
             ),
             "upstream_sensitivity_component": sensitivity_name,
             "upstream_detector_component": detector_name,
+            **_anchor_mesh_tracking_payload(anchor_tracking, anchor_leak_without_trim),
         }
         results = state.results.add_component(component_name, payload)
         return replace(state, results=results)
@@ -1188,3 +1261,41 @@ class CharacterizationDetectionCurve(BaseStage):
             "ensure the upstream sensitivity.detection_curve component "
             "publishes a separations_mas grid."
         )
+
+
+def _anchor_mesh_tracking_payload(
+    per_anchor: list[dict[str, Any]], leak_without_trim: np.ndarray
+) -> dict[str, Any]:
+    """spectro's tracking and trim keys, per anchor: settings once, values as
+    anchor arrays (the characterization-mesh tracker as a dict of them)."""
+
+    first = per_anchor[0]
+    mesh = [a["tracker_characterization_mesh"] for a in per_anchor]
+    return {
+        "tracking_mesh": first["tracking_mesh"],
+        "tracker_detection_mesh": first["tracker_detection_mesh"],
+        "anchor_tracker_characterization_mesh": (
+            None
+            if mesh[0] is None
+            else {key: np.array([m[key] for m in mesh]) for key in mesh[0]}
+        ),
+        "anchor_tracker_rate_clipped": np.array(
+            [bool(a["tracker_rate_clipped"]) for a in per_anchor]
+        ),
+        "spectro_setpoint_trim": first["spectro_setpoint_trim"],
+        **{
+            key: first[key]
+            for key in (
+                "spectro_n_trim_modes",
+                "spectro_trim_loop_bandwidth_hz",
+                "spectro_trim_throughput",
+                "spectro_detection_trim_share",
+            )
+        },
+        "anchor_spectro_trim_leakage": (
+            None
+            if first["spectro_trim_leakage"] is None
+            else np.array([a["spectro_trim_leakage"] for a in per_anchor])
+        ),
+        "anchor_leak_fraction_without_trim": leak_without_trim.astype(np.float64, copy=True),
+    }

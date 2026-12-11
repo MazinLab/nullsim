@@ -1,0 +1,49 @@
+# Characterization: fringe tracking and the setpoint trim on the retuned mesh
+
+The characterization stages priced their leak with the fringe tracker's
+residuals from the detection chip. The retune deploys another mesh, which
+shares the starlight differently among the tracker's bright outputs and
+changes the chip-Fisher bounds on the resolved star. The spectrograph port
+was also charged the detection trim's per-port share in place of a trim of
+its own.
+
+New, on `characterization.spectro` and `characterization.detection_curve`
+(each anchor of the curve tracks on its own mesh):
+
+- `tracking_mesh = "detection" | "characterization"` (default
+  `"detection"`). `"characterization"` runs the upstream
+  `fringe_tracking.closed_loop` itself, from the params it now publishes, on
+  the state with the retuned mesh deployed, and rebuilds sensitivity's piston
+  covariances and the common-piston bandwidths from that payload with
+  sensitivity's own code. Requires a tracker that counts the detector's
+  true-wavelength rates (`photon_kalman` or `tracker_qe`) and
+  `ao_piston_residual_source = "opd_budget"`; star-centered pointing without
+  `chromatic_piston`.
+- `spectro_setpoint_trim` (default false), `spectro_n_trim_modes` and
+  `spectro_trim_loop_bandwidth_hz` (default sensitivity's `n_trim_modes` and
+  `trim_loop_bandwidth_hz`). The spectrograph port's own 1f trim and dither,
+  solved with sensitivity's fixed point on each arm's leak and the port's sky,
+  replace the detection trim's share in the mean and in the bias cross
+  variance. The lock-in counts photons behind the spectrograph. The trim is a
+  static offset: no dither waveform, no time variation of the held setpoint,
+  no planet shot noise in its budget. Per-arm trims only (refused under
+  `trim_shared_arms`).
+- Payload keys: `tracking_mesh`, `tracker_detection_mesh` and
+  `tracker_characterization_mesh` (residuals, CRLBs, bandwidths, bright-port
+  rate, `tracker_rate_clipped`, piston RMS per mode), `tracker_rate_clipped`,
+  `spectro_setpoint_trim` and its resolved settings and throughput,
+  `spectro_trim_leakage_per_arm`, `spectro_trim_leakage`,
+  `spectro_detection_trim_share`, `realized_spectro_floor_without_trim`,
+  `spectro_leak_fraction_without_trim`; on the curve, `anchor_` arrays of the
+  tracker summary, the clipped flag, the trim, and the leak without it.
+  `characterization.hdc_ccf` picks up the corrected leak unchanged.
+- Published for it: `fringe_tracking.closed_loop` publishes `tracker_params`;
+  `detector.mkid` and `detector.snspd` publish their count model,
+  `port_rate_hz_per_unit_power`. Sensitivity's piston covariance assembly is
+  factored (`_opd_budget_piston_residual`, `_assemble_piston_covariances`,
+  `_piston_covariance_payload`) and called by both modes.
+
+Defaults leave results unchanged: Barnard d under
+`kilo_keck_6_upgraded_hdc_targets.toml` reproduces every published
+characterization and `characterization.hdc_ccf` key exactly; the tracker and
+detector payloads gain the two keys above.

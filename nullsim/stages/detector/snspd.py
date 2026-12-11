@@ -209,6 +209,16 @@ class SNSPDDetector(BaseStage):
                 "uncapped_port_rate_hz_per_wavelength": (
                     signal_rate_hz_per_wavelength.astype(np.float64, copy=True)
                 ),
+                # The count model: rate per bin of a port carrying unit
+                # |amplitude|^2, before any energy response and cap. The
+                # characterization stages put a retuned mesh's outputs through it.
+                "port_rate_hz_per_unit_power": _mode_photon_rate_hz(
+                    throughput_fraction=throughput_fraction,
+                    stellar_rate_per_m2_per_bin=stellar_rate_per_m2_per_bin,
+                    collecting_area_m2=collecting_area_m2,
+                    n_modes=int(field_amplitudes.shape[0]),
+                )
+                * float(params.qe),
                 # Per-port signal totals BEFORE the fixed cap, the exact
                 # pre-cap counterpart of ``port_rates``. Same reasoning as
                 # detector.mkid: saturation is a readout limit, so anything
@@ -422,6 +432,19 @@ def _resolve_collecting_area_m2(
     return float(state.geometry.n_apertures) * area_m2
 
 
+def _mode_photon_rate_hz(
+    *,
+    throughput_fraction: NDArray[np.float64],
+    stellar_rate_per_m2_per_bin: NDArray[np.float64],
+    collecting_area_m2: float,
+    n_modes: int,
+) -> NDArray[np.float64]:
+    """Stellar photons per bin a mode carrying unit |amplitude|^2 delivers."""
+
+    area_per_mode_m2 = collecting_area_m2 / float(n_modes)
+    return stellar_rate_per_m2_per_bin * throughput_fraction * area_per_mode_m2
+
+
 def _port_rate_hz_per_wavelength(
     *,
     field_amplitudes: NDArray[np.complex128],
@@ -437,9 +460,11 @@ def _port_rate_hz_per_wavelength(
         copy=False,
     )
     n_modes = power_per_mode_pol.shape[0]
-    area_per_mode_m2 = collecting_area_m2 / float(n_modes)
-    photon_rate = (
-        stellar_rate_per_m2_per_bin * throughput_fraction * area_per_mode_m2
+    photon_rate = _mode_photon_rate_hz(
+        throughput_fraction=throughput_fraction,
+        stellar_rate_per_m2_per_bin=stellar_rate_per_m2_per_bin,
+        collecting_area_m2=collecting_area_m2,
+        n_modes=n_modes,
     )
     power_per_physical_port = np.transpose(power_per_mode_pol, (0, 2, 1)).reshape(
         n_modes * power_per_mode_pol.shape[2],

@@ -104,6 +104,13 @@ _FIVE_THIRDS = 5.0 / 3.0
 # SNSPDs per port for higher capacity via tracker_n_detectors_per_port.
 # Matches the detector.snspd stage's 1e8 Hz device default.
 _SNSPD_MAX_RATE_HZ = 1.0e8
+# Detector payload keys holding the true-wavelength, uncapped port rates the
+# tracker reads (_tracker_true_wavelength_rates), first present wins.
+TRUE_RATE_KEYS = (
+    "pre_energy_response_port_rate_hz_per_wavelength",
+    "true_rates_hz_per_port_wavelength",
+    "uncapped_port_rate_hz_per_wavelength",
+)
 
 
 @dataclass(frozen=True)
@@ -557,6 +564,9 @@ class ClosedLoopFringeTracker(BaseStage):
                     residual_common_differential_nm
                 ),
                 "wavelength_center_m": float(wavelength_center_m),
+                # The validated params, so the characterization stages can
+                # run this tracker on their retuned mesh.
+                "tracker_params": dict(self.params),
                 "upstream_component": upstream_name,
                 "source_model": (
                     "nullsim.stages.fringe_tracking.closed_loop "
@@ -2520,6 +2530,13 @@ def _upstream_detector_qe(state: SimulationState) -> float:
     return 1.0
 
 
+def reads_true_rates(params: ClosedLoopFringeTracker.Params) -> bool:
+    """Whether the tracker counts the detector's true-wavelength, uncapped rates
+    (a dedicated SNSPD tracker) rather than ``state.photon_rates``."""
+
+    return params.control_model == "photon_kalman" or params.tracker_qe is not None
+
+
 def _tracker_true_wavelength_rates(
     state: SimulationState,
     params: ClosedLoopFringeTracker.Params,
@@ -2527,16 +2544,12 @@ def _tracker_true_wavelength_rates(
 ) -> np.ndarray:
     """Return pre-MKID-response, pre-MKID-cap rates when modeling an SNSPD tracker."""
 
-    if params.control_model != "photon_kalman" and params.tracker_qe is None:
+    if not reads_true_rates(params):
         return fallback_rates
     for name, payload in reversed(tuple(state.results.components.items())):
         if not name.startswith("detector.") or not isinstance(payload, dict):
             continue
-        for key in (
-            "pre_energy_response_port_rate_hz_per_wavelength",
-            "true_rates_hz_per_port_wavelength",
-            "uncapped_port_rate_hz_per_wavelength",
-        ):
+        for key in TRUE_RATE_KEYS:
             raw = payload.get(key)
             if raw is not None:
                 arr = np.asarray(raw, dtype=np.float64)
