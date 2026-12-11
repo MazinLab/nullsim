@@ -741,7 +741,10 @@ Reference/instrument configs in the root of `examples/`:
   observability terms and the chip-Fisher CRLB see the resolved star
   (`observability_source`, `fiber_crlb_source = "disk"`). Every
   characterization number is behind the 0.7 AWG (`broadband_through_awg` on
-  both characterization stages). Subapertures stay circular. Sector slicing
+  both characterization stages). Both characterization stages use the
+  detection optimizer's tracker term, track on the retuned mesh
+  (`tracking_mesh = "characterization"`), and hold the spectrograph output
+  with a 12 setpoint loop (`spectro_setpoint_trim`). Subapertures stay circular. Sector slicing
   is documented in the header but off. Fiber metrology is commented out.
 - `examples/kilo_keck_6_honest.toml` — kilo_keck_6 with three conservative
   conventions: chromatic coupling rolloff, segment-gap fill fraction, and

@@ -39,6 +39,13 @@
 #     2026-12-08): the 0.7 AWG throughput on the broadband SNR, the curve,
 #     and the survey's characterization PDI, not only on the cross
 #     correlation.
+#   - Characterization mode tracked on its own mesh (2026-12-10): the retune's
+#     tracker term is the detection optimizer's (resolved star, four grouped
+#     channels, the same 5e-3 per nm floor), the fringe tracker is rerun on
+#     the retuned mesh for every residual the leakage draws from, and a
+#     setpoint loop like detection's holds the spectrograph output, sensed
+#     behind the AWG. The loop's 12 setpoints are inherited from detection
+#     mode and are an assumption, not a design (spectro_n_trim_modes).
 #
 # Subapertures are the baseline's inscribed 3.14 m circles. The 6-sector Keck
 # pupil slicing option (1.43x effective area, 1.37x with a 4% slicer loss) is
@@ -114,12 +121,20 @@ tracker_count_rate_cap_hz_per_channel = 2.0e8
 # (awg_throughput = 0.7, inherited on characterization) is charged to the
 # broadband characterization SNR, the curve, and the survey's PDI, as the
 # cross correlation already charged it. The retune does not see it.
+# Both stages track on the retuned mesh and hold the spectrograph output with
+# a setpoint loop (2026-12-10, header).
 [[pipeline.stages]]
 id = "characterization"
 disk_weighting = "physical"
 disk_n_azimuths = 6
 broadband_through_awg = true
 broadband_n_wavelengths = 24
+observability_source = "disk"
+tracker_observability_n_spectral_channels = 4
+tracker_observability_grouped_channels = true
+tracker_observability_min_singular_per_nm = 5.0e-3
+tracking_mesh = "characterization"
+spectro_setpoint_trim = true
 
 [[pipeline.stages]]
 id = "characterization_curve"
@@ -128,6 +143,12 @@ disk_n_azimuths = 6
 awg_throughput = 0.7
 broadband_through_awg = true
 broadband_n_wavelengths = 24
+observability_source = "disk"
+tracker_observability_n_spectral_channels = 4
+tracker_observability_grouped_channels = true
+tracker_observability_min_singular_per_nm = 5.0e-3
+tracking_mesh = "characterization"
+spectro_setpoint_trim = true
 
 [[pipeline.stages]]
 id = "pdi"
