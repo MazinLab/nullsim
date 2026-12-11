@@ -28,9 +28,10 @@ New:
   from the one `chip_optimization*` component, refusing two as the
   deployment stage does.
 - With a disk source and a hard CRLB bound the candidate verdict depends on
-  the star's diameter. Both stages flag it, and the paper survey counts a
-  host of another diameter as infeasible, with a note, instead of carrying
-  the scene's verdict over.
+  the star's diameter, also for a point-source scene. Both stages flag it,
+  and the paper survey counts a host of any other diameter as infeasible,
+  with a note, instead of carrying the scene's verdict over, whether or not
+  it can move the host's disk leak.
 - `physics.characterization.TrackerSource`, and
   `characterization_torch.tracker_singular_values_per_state` for the
   per-state singular values of any deployed chip on a source.
@@ -55,11 +56,14 @@ value bit for bit). New keys:
   `tracker_min_singular_per_nm_per_anchor` (weakest mode over every state),
   and `tracker_validity_depends_on_diameter`.
 
-`tracker_observability_crlb_loss` on both stages is the objective's
-regularized penalty `(CRLB / target)^2` and is 0 when its weight is 0; it is
-not the detection optimizer's `tracker_observability_crlb_loss_final`, which
-is always computed and unregularized. The worst-state RMS CRLB
-(`tracker_observability_crlb_rms_nm`) is the comparable quantity.
+The spectro stage's `tracker_observability_crlb_loss` is the objective's
+regularized penalty `(CRLB / target)^2`: 0 when its weight is 0 on the torch
+path, computed whenever any tracker term is active on the legacy scipy
+path. It is not the detection optimizer's
+`tracker_observability_crlb_loss_final`, which is always computed and
+unregularized. The worst-state RMS CRLB (`tracker_observability_crlb_rms_nm`,
+and the curve's `tracker_crlb_rms_nm_per_anchor`) is the comparable
+quantity.
 
 Barnard d, retuned with `observability_source = "disk"`, four grouped
 channels, and the detection floor 5e-3 nm^-1 (weights unchanged): the

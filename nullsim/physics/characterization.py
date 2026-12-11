@@ -1074,6 +1074,8 @@ def optimize_characterization(
         )
     else:
         bright_idx = np.asarray(bright_port_indices, dtype=np.intp)
+    if tracker_active and bright_idx.size == 0:
+        raise ValueError("A tracker observability term needs at least one bright port.")
 
     broadband_mode = (
         wl_design_m is not None
@@ -1606,6 +1608,7 @@ def optimize_characterization(
         tracker_crlb_rms_nm,
         tracker_loss,
         tracker_crlb_loss,
+        tracker_per_state,
     ) = _tracker_observability_metrics_numpy(
         best_params,
         n_modes=n_modes,
@@ -1647,6 +1650,7 @@ def optimize_characterization(
         tracker_crlb_rms_nm=tracker_crlb_rms_nm,
         tracker_loss=tracker_loss,
         tracker_crlb_loss=tracker_crlb_loss,
+        tracker_singular_values_per_nm_per_state=tracker_per_state,
     )
 
 
@@ -1997,6 +2001,7 @@ def _optimize_preserving_bright_rows(
         tracker_crlb_rms_nm,
         tracker_loss,
         tracker_crlb_loss,
+        tracker_per_state,
     ) = _tracker_observability_metrics_numpy(
         best_params,
         n_modes=n_modes,
@@ -2045,6 +2050,7 @@ def _optimize_preserving_bright_rows(
         tracker_crlb_loss=tracker_crlb_loss,
         optimal_u_stack=optimal_u_stack,
         optimal_u_stack_wavelengths_m=stack_wavelengths,
+        tracker_singular_values_per_nm_per_state=tracker_per_state,
     )
 
 
@@ -2328,7 +2334,7 @@ def _tracker_observability_penalty_numpy(
 ) -> float:
     if not tracker_active:
         return 0.0
-    _singular, _crlb_rms, tracker_loss, tracker_crlb_loss = (
+    _singular, _crlb_rms, tracker_loss, tracker_crlb_loss, _ = (
         _tracker_observability_metrics_numpy(
             params,
             n_modes=n_modes,
@@ -2473,9 +2479,13 @@ def _tracker_observability_metrics_numpy(
     tracker_observability_min_singular_per_nm: float,
     tracker_observability_crlb_target_nm: float,
     tracker_observability_eps: float,
-) -> tuple[NDArray[np.float64] | None, float | None, float, float]:
+) -> tuple[
+    NDArray[np.float64] | None, float | None, float, float, NDArray[np.float64] | None
+]:
+    """Headline singular values (the state with the largest CRLB), that
+    CRLB, the mean losses, and every state's singular values."""
     if not tracker_active:
-        return None, None, 0.0, 0.0
+        return None, None, 0.0, 0.0, None
     if tracker_piston_basis is None or tracker_wavelength_m is None:
         raise ValueError(
             "tracker_piston_basis and tracker_wavelength_m are required "
@@ -2500,6 +2510,7 @@ def _tracker_observability_metrics_numpy(
     worst_min_sv = float("inf")
     losses: list[float] = []
     crlb_losses: list[float] = []
+    per_state: list[NDArray[np.float64]] = []
     for matrix in matrices:
         singular = np.linalg.svd(matrix, compute_uv=False)
         regularized = _regularized_singular_values_numpy(
@@ -2513,6 +2524,7 @@ def _tracker_observability_metrics_numpy(
         n_dof = int(matrix.shape[1])
         singular_full = np.zeros(n_dof, dtype=np.float64)
         singular_full[: singular.size] = singular
+        per_state.append(singular_full)
         losses.append(float(np.sum(log_deficit**2) / float(n_dof)))
         std_nm = 1.0 / np.maximum(regularized, tiny)
         crlb_losses.append(float(np.mean((std_nm / target_crlb) ** 2)))
@@ -2533,6 +2545,7 @@ def _tracker_observability_metrics_numpy(
         float(worst_crlb),
         float(np.mean(losses)),
         float(np.mean(crlb_losses)),
+        np.array(per_state),
     )
 
 

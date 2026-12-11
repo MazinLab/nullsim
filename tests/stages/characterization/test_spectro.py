@@ -2856,3 +2856,42 @@ def test_auto_optimization_source_refuses_two_chip_optimizers(
     stage = SpectroCharacterization({**char, **_DETECTION_TRACKER}, _context(tmp))
     with pytest.raises(ValueError, match="'auto' is ambiguous"):
         stage.apply(two)
+
+
+def test_disk_tracker_bound_flags_the_verdict_whatever_the_scene_diameter() -> None:
+    """A point-source scene is the disk at zero diameter: its hard bound
+    cannot be carried to a resolved host either. Soft terms and on-axis
+    channels do not depend on the diameter."""
+
+    from nullsim.stages.characterization.spectro import _tracker_validity_depends_on_diameter
+
+    base = dict(n_modes=2, n_bright_ports=1, n_dark_ports=0, tracker_observability_weight=1e-3)
+    flag = lambda **kw: _tracker_validity_depends_on_diameter(  # noqa: E731
+        SpectroCharacterization.Params(**base | kw)
+    )
+    assert flag(observability_source="disk", tracker_observability_crlb_constraint_nm=300.0)
+    assert not flag(observability_source="disk")
+    assert not flag(
+        tracker_observability_n_spectral_channels=4, tracker_observability_crlb_constraint_nm=300.0
+    )
+
+
+def test_grouped_channels_do_not_need_the_broadband_refine_key(
+    _resolved_star_upstream: tuple[SimulationState, dict[str, Any], Path],
+) -> None:
+    """Only one grouped channel depends on the optimizer's broadband
+    refinement; several grouped channels read every bin either way."""
+
+    from nullsim.stages.characterization.spectro import _tracker_source
+
+    state, char, _ = _resolved_star_upstream
+    components = {
+        k: {kk: vv for kk, vv in v.items() if kk != "optimization_broadband_refine"}
+        if k.startswith("chip_optimization") else v
+        for k, v in state.results.components.items()
+    }
+    older = replace(state, results=Results(components=components))
+    params = SpectroCharacterization.Params(**char, **_DETECTION_TRACKER)
+    wavelengths_m = np.asarray(state.field.wavelength_grid_um) * 1.0e-6
+    source = _tracker_source(older, params, wavelengths_m=wavelengths_m, stage="test")
+    assert len(source.channel_groups) == 2

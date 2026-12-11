@@ -179,7 +179,11 @@ class SpectroCharacterization(BaseStage):
         # the design-bin term on this stage's own on-axis field. Any other
         # setting evaluates them as chip_optimization.torch does, with its
         # option names and on its published star fields, so a floor means the
-        # same in both optimizers (_tracker_source). Torch backend only.
+        # same in both optimizers (_tracker_source). Torch backend only. The
+        # contract is equality with the optimizer's published diagnostic on
+        # the deployed chip; one grouped channel without broadband refinement
+        # is that diagnostic's bin, not the design bin its bootstrap tuned
+        # with an unscaled unitary.
         observability_source: Literal["on_axis", "disk"] = "on_axis"
         tracker_observability_n_spectral_channels: int = PydanticField(default=1, ge=0)
         tracker_observability_grouped_channels: bool = False
@@ -4024,7 +4028,7 @@ def _tracker_source(
     n_channels = int(params.tracker_observability_n_spectral_channels)
     groups: tuple[NDArray[np.int64], ...] | None = None
     if params.tracker_observability_grouped_channels and (
-        bool(payload["optimization_broadband_refine"]) or n_channels != 1
+        n_channels != 1 or bool(payload["optimization_broadband_refine"])
     ):
         wave_idx = np.arange(n_wl, dtype=np.int64)
         groups = tuple(
@@ -4108,16 +4112,16 @@ def _chip_optimization_component(
     return source, payload
 
 
-def _tracker_validity_depends_on_diameter(state: SimulationState, params: Any) -> bool:
+def _tracker_validity_depends_on_diameter(params: Any) -> bool:
     """A hard CRLB bound on the star's disk makes the candidate verdict a
     property of the scene star's diameter, which the survey must not carry
-    to another host (``outputs.paper._host_null_verdict``)."""
+    to another host (``outputs.paper._tracker_bound_gate``). A point-source
+    scene is the disk at zero diameter, so it is flagged too."""
 
     return bool(
         _uses_tracker_source(params)
         and params.observability_source == "disk"
         and params.tracker_observability_crlb_constraint_nm is not None
-        and _stellar_radius_rad(state) > 0.0
     )
 
 
@@ -4143,9 +4147,7 @@ def _tracker_source_metadata(
         "tracker_observability_singular_values_per_nm_per_state": (
             None if per_state is None else np.asarray(per_state, dtype=np.float64)
         ),
-        "tracker_validity_depends_on_diameter": _tracker_validity_depends_on_diameter(
-            state, params
-        ),
+        "tracker_validity_depends_on_diameter": _tracker_validity_depends_on_diameter(params),
     }
 
 

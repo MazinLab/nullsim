@@ -2072,7 +2072,7 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
         # it moves with the donor chips at the donor's scene diameter.
         char_statuses: list[str] = []
         curve_scene_mas = _record_scene_disk_mas(char_record)
-        if char_curve is not None and not np.isclose(host_disk_mas, curve_scene_mas):
+        if char_curve is not None and not _same_disk_mas(host_disk_mas, curve_scene_mas):
             char_curve, status = _char_curve_at_host(
                 char_curve, host_disk_mas, curve_scene_mas,
                 constraint_is_physical_disk=_optimizer_constrains_physical_disk(
@@ -2081,7 +2081,7 @@ def _survey_rows(collection: RunCollection) -> list[dict[str, Any]]:
             )
             char_statuses.append(f"characterization curve: {status}")
         meta_scene_mas = _record_scene_disk_mas(char_meta_record)
-        if char is not None and not np.isclose(host_disk_mas, meta_scene_mas):
+        if char is not None and not _same_disk_mas(host_disk_mas, meta_scene_mas):
             char, status = _char_spectro_at_host(
                 char, host_disk_mas, meta_scene_mas,
                 constraint_is_physical_disk=_optimizer_constrains_physical_disk(
@@ -5699,10 +5699,7 @@ def _host_null_verdict(
     the constrained quantity does not follow the physical disk.
     Without ``valid`` (older payloads) a scene failure cannot be split into
     its null and tracker parts and stays rejected; a scene success is judged
-    on the host full-band margin. When the stage's tracker bound was a hard
-    CRLB on the scene star's disk (``tracker_validity_depends_on_diameter``),
-    a host of another diameter has no verdict and counts as infeasible.
-    Returns ``(success, margin, note)``.
+    on the host full-band margin. Returns ``(success, margin, note)``.
     """
 
     enforce = bool(payload.get("enforce_null_constraint", True))
@@ -5737,16 +5734,6 @@ def _host_null_verdict(
     ok = np.asarray(valid, dtype=bool)
     if enforce and margin is not None:
         ok = ok & (margin >= -tol)
-    if payload.get("tracker_validity_depends_on_diameter") and not np.isclose(
-        diameter_mas, scene_mas, rtol=1e-9, atol=0.0
-    ):
-        # A hard tracker CRLB bound on the star's disk was judged for the
-        # scene star only; the stage cannot say whether the chip tracks this
-        # host, so the verdict is unavailable and the host gets no numbers.
-        ok = np.zeros_like(ok)
-        note = "; ".join(
-            n for n in (note, "tracker bound verdict unavailable off the scene diameter") if n
-        )
     return ok, margin, note
 
 
@@ -5779,7 +5766,62 @@ def _host_optimizer_margin(
     return np.asarray(scene_margin, dtype=np.float64) - (host - scene) @ weights
 
 
+def _same_disk_mas(host_mas: float, scene_mas: float) -> bool:
+    """Whether a host is on its cell's scene diameter: the one comparison
+    the survey uses to move a characterization payload, and to gate it."""
+
+    return bool(np.isclose(host_mas, scene_mas))
+
+
+def _tracker_bound_gate(
+    payload: Mapping[str, Any] | None,
+    status: str,
+    diameter_mas: float,
+    scene_mas: float,
+    *,
+    per_anchor: bool,
+) -> tuple[Mapping[str, Any] | None, str]:
+    """A hard tracker CRLB bound on the star's disk was judged for the scene
+    star only (``tracker_validity_depends_on_diameter``). For a host of any
+    other diameter the stage cannot say whether the chip tracks it, so the
+    verdict is unavailable and the host counts as infeasible, whatever the
+    disk-leak adapter could or could not move."""
+
+    if (
+        payload is None
+        or not payload.get("tracker_validity_depends_on_diameter")
+        or _same_disk_mas(diameter_mas, scene_mas)
+    ):
+        return payload, status
+    out = dict(payload)
+    if per_anchor:
+        shape = np.shape(
+            payload.get("optimization_success_per_anchor", payload.get("snr_per_anchor", ()))
+        )
+        out["optimization_success_per_anchor"] = np.zeros(shape, dtype=bool)
+    else:
+        out["optimization_success"] = False
+    return out, f"{status}; tracker bound verdict unavailable off the scene diameter"
+
+
 def _char_spectro_at_host(
+    char: Mapping[str, Any] | None,
+    diameter_mas: float,
+    scene_mas: float,
+    *,
+    constraint_is_physical_disk: bool = True,
+) -> tuple[Mapping[str, Any] | None, str]:
+    """``_char_spectro_disk_at_host``, then the tracker bound gate."""
+
+    out, status = _char_spectro_disk_at_host(
+        char, diameter_mas, scene_mas, constraint_is_physical_disk=constraint_is_physical_disk
+    )
+    return _tracker_bound_gate(
+        char if out is None else out, status, diameter_mas, scene_mas, per_anchor=False
+    )
+
+
+def _char_spectro_disk_at_host(
     char: Mapping[str, Any] | None,
     diameter_mas: float,
     scene_mas: float,
@@ -5913,6 +5955,23 @@ def _char_spectro_at_host(
 
 
 def _char_curve_at_host(
+    curve: Mapping[str, Any] | None,
+    diameter_mas: float,
+    scene_mas: float,
+    *,
+    constraint_is_physical_disk: bool = True,
+) -> tuple[Mapping[str, Any] | None, str]:
+    """``_char_curve_disk_at_host``, then the tracker bound gate."""
+
+    out, status = _char_curve_disk_at_host(
+        curve, diameter_mas, scene_mas, constraint_is_physical_disk=constraint_is_physical_disk
+    )
+    return _tracker_bound_gate(
+        curve if out is None else out, status, diameter_mas, scene_mas, per_anchor=True
+    )
+
+
+def _char_curve_disk_at_host(
     curve: Mapping[str, Any] | None,
     diameter_mas: float,
     scene_mas: float,

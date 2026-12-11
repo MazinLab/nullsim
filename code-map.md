@@ -411,7 +411,11 @@ Contract notes (subtleties that are easy to get wrong):
   the detection rule: grouped (unless one channel is asked of an optimizer
   with `optimization_broadband_refine` false) splits every detector bin into
   `n` contiguous groups; otherwise `n` representative bins of the
-  optimizer's own grid (`optimizer_wavelength_indices`). `optimize_torch`
+  optimizer's own grid (`optimizer_wavelength_indices`). The contract is
+  equality with the optimizer's published diagnostic on the deployed chip,
+  not with what it optimized: under `broadband_refine = false` its bootstrap
+  tunes the bin nearest `wl_design_um` with the unscaled design unitary,
+  which no deployed chromatic chip reproduces. `optimize_torch`
   then evaluates the detection optimizer's reductions on the chromatic chip
   at each source wavelength, one stack shared with the science terms:
   worst state for hinge, CRLB, and the published values, CRLB the largest
@@ -420,13 +424,18 @@ Contract notes (subtleties that are easy to get wrong):
   `characterization_torch.tracker_singular_values_per_state` gives the
   published values for any deployed stack. With the term active, the scipy
   backend (refused at parameter time), `pointing = "planet"`, and no bright
-  port are refused. `tracker_observability_crlb_loss` (both terms) is the
-  objective's eps-regularized penalty `(CRLB / target)^2`, 0 when its weight
-  is 0; the detection optimizer's `tracker_observability_crlb_loss_final` is
-  the unregularized worst-state value, always computed. With a disk source
-  and a hard bound the candidate verdict depends on the star's diameter
+  port are refused. The spectro stage's `tracker_observability_crlb_loss` is
+  the objective's eps-regularized penalty `(CRLB / target)^2`: on the torch
+  path 0 when its weight is 0, on the legacy scipy path computed whenever
+  any tracker term is active. The detection optimizer's
+  `tracker_observability_crlb_loss_final` is the unregularized worst-state
+  value, always computed; the curve publishes the RMS CRLB
+  (`tracker_crlb_rms_nm_per_anchor`), the comparable quantity. With a disk
+  source and a hard bound the candidate verdict depends on the star's
+  diameter, a point-source scene included
   (`tracker_validity_depends_on_diameter`), and the survey counts a host of
-  another diameter as infeasible (`outputs.paper._host_null_verdict`).
+  any other diameter as infeasible whether or not it can move the disk leak
+  (`outputs.paper._tracker_bound_gate`, with the caller's `_same_disk_mas`).
 - `kernel_basis = "disk_coherence"` (both chip optimizers): the stellar rows
   are an exact factor of the scene star's disk coherence matrix at every
   optimizer wavelength and arm (`physics.characterization.disk_coherence_rows`,

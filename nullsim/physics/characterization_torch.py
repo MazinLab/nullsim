@@ -141,24 +141,26 @@ def _tracker_source_tensors(
         or min(fields.shape[:2]) < 1
         or fields.shape[1] != wavelengths.size
         or fields.shape[2] != n_modes
+        or not np.all(np.isfinite(wavelengths) & (wavelengths > 0.0))
     ):
         raise ValueError(
             "tracker_source.fields must be (n_states, n_wavelengths, "
-            f"{n_modes}, n_arms[, n_rows]) on tracker_source.wavelengths_m, with "
-            f"at least one state and wavelength; got {fields.shape} on "
-            f"{wavelengths.shape}."
+            f"{n_modes}, n_arms[, n_rows]) on tracker_source.wavelengths_m (finite, "
+            f"positive), with at least one state and wavelength; got {fields.shape} "
+            f"on {wavelengths.shape}."
         )
     if source.channel_groups is not None:
-        members = np.concatenate([np.asarray(g, dtype=np.int64) for g in source.channel_groups])
-        if (
-            any(np.size(g) == 0 for g in source.channel_groups)
-            or np.unique(members).size != members.size
-            or members.min() < 0
-            or members.max() >= wavelengths.size
+        # The reducer normalizes every channel by the total wavelength count,
+        # so the groups must partition the source's wavelengths.
+        groups = [np.asarray(g) for g in source.channel_groups]
+        if not (
+            all(g.ndim == 1 and g.size > 0 and g.dtype.kind in "iu" for g in groups)
+            and np.array_equal(np.sort(np.concatenate(groups)), np.arange(wavelengths.size))
         ):
             raise ValueError(
-                "tracker_source.channel_groups must be non-empty, disjoint "
-                f"groups of wavelength indices below {wavelengths.size}."
+                "tracker_source.channel_groups must be non-empty one-dimensional "
+                f"integer groups that partition the {wavelengths.size} source "
+                "wavelengths."
             )
     n_states = int(fields.shape[0])
     rows = np.swapaxes(fields, 0, 1).reshape(-1, *fields.shape[2:])
@@ -635,17 +637,14 @@ def optimize_torch(
         # One chromatic stack per point serves the science terms and the
         # tracker: the union of their wavelengths (KILO's science bins are
         # detector bins, so the union is the detector grid).
-        union_wl_np = (
-            np.unique(np.concatenate([src_wl_np, wavelengths_np]))
-            if broadband_mode
-            else src_wl_np
-        )
-        src_idx_t = torch.from_numpy(np.searchsorted(union_wl_np, src_wl_np))
-        sci_idx_t = (
-            torch.from_numpy(np.searchsorted(union_wl_np, wavelengths_np))
-            if broadband_mode
-            else None
-        )
+        if broadband_mode:
+            union_wl_np = np.unique(np.concatenate([src_wl_np, wavelengths_np]))  # sorted
+            src_idx_t = torch.from_numpy(np.searchsorted(union_wl_np, src_wl_np))
+            sci_idx_t = torch.from_numpy(np.searchsorted(union_wl_np, wavelengths_np))
+        else:
+            union_wl_np = src_wl_np  # in the source's own order
+            src_idx_t = torch.arange(src_wl_np.size)
+            sci_idx_t = None
         union_scales_np, union_kappas_np = _chromatic_factors_np(
             union_wl_np, float(wl_design_m), chromaticity
         )

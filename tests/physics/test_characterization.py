@@ -1043,7 +1043,7 @@ def test_tracker_observability_pads_rank_deficient_compact_svd() -> None:
     params = np.zeros(n_modes * (n_modes - 1) + n_modes, dtype=np.float64)
     basis = np.array([[1.0, 0.0], [-1.0, 1.0], [0.0, -1.0]], dtype=np.float64)
     field = np.ones(3, dtype=np.complex128)
-    svals, crlb_nm, _, _ = _tracker_observability_metrics_numpy(
+    svals, crlb_nm, _, _, _ = _tracker_observability_metrics_numpy(
         params,
         n_modes=n_modes,
         bright_idx=np.array([0], dtype=np.intp),
@@ -1362,13 +1362,32 @@ def test_tracker_source_terms_enter_the_objective_and_constraints(monkeypatch) -
             out.append((float(hinge), float(crlb)))
         return out
 
+    def science_leak(x: np.ndarray, science_m: np.ndarray) -> float:
+        """Spectro-port star power over input power, mean over science bins."""
+        star = _tracker_source_problem()["stellar_field"]
+        u = backend._native_u_stack_numpy(
+            x, 4, science_m, wl_design_m=1.25e-6, torch_mod=torch, chromaticity=chromaticity
+        )
+        return float(
+            np.mean([abs(u[3, :, w] @ star) ** 2 for w in range(science_m.size)])
+            / np.sum(abs(star) ** 2)
+        )
+
     with_terms = calls(tracker_observability_weight=w_hinge, tracker_observability_crlb_weight=w_crlb)
     without = calls(tracker_observability_weight=0.0, tracker_observability_crlb_weight=0.0)
     assert len(with_terms) == len(without) == 4
     step = 1.0e-6
-    for (f_a, g_a, c_a), (f_b, g_b, _) in zip(with_terms, without, strict=True):
+    # Each start runs the design-wavelength warm start, then the broadband
+    # objective on science bins 0, 1, 3 of the four-bin union.
+    science = [np.array([1.25e-6]), wavelengths_m[[0, 1, 3]]] * 2
+    for (f_a, g_a, c_a), (f_b, g_b, _), science_m in zip(with_terms, without, science, strict=True):
         assert len(c_a) == 3  # the null floor and one bound per delay state
         for x in rng.uniform(0.0, 2.0 * np.pi, (2, 16)):
+            # The science terms read the right bins of the shared stack.
+            assert 1.0e-4 - c_a[0]["fun"](x) == pytest.approx(science_leak(x, science_m), rel=1e-10)
+            d0 = rng.normal(size=16)
+            fd = (c_a[0]["fun"](x + step * d0) - c_a[0]["fun"](x - step * d0)) / (2.0 * step)
+            assert c_a[0]["jac"](x) @ d0 == pytest.approx(fd, rel=1e-5)
             terms = per_state(x, target)
             assert terms[0] != pytest.approx(terms[1])  # the states differ
             expected = w_hinge * max(h for h, _ in terms) + w_crlb * max(c for _, c in terms)
@@ -1404,3 +1423,103 @@ def test_tracker_source_refuses_malformed_channels() -> None:
         tracker_singular_values_per_state(
             stack[:3], TrackerSource(np.ones((1, 3, 4, 1)), wavelengths), **kwargs
         )
+
+
+def test_tracker_source_in_any_wavelength_order_is_the_same_term(monkeypatch) -> None:
+    """A design-only retune on a source listed out of wavelength order gives
+    the term of the same source sorted: each wavelength keeps its own
+    chromatic chip."""
+
+    torch = pytest.importorskip("torch")
+    import nullsim.physics.characterization_torch as backend
+    from scipy.optimize import OptimizeResult
+
+    from nullsim.physics.characterization import TrackerSource
+
+    rng = np.random.default_rng(41)
+    fields = rng.normal(size=(1, 3, 4, 1)) + 1j * rng.normal(size=(1, 3, 4, 1))
+    wavelengths = np.array([1.30e-6, 1.20e-6, 1.25e-6])
+    order = np.argsort(wavelengths)
+    real_minimize = backend.minimize
+
+    def run(source: TrackerSource) -> tuple:
+        captured = []
+
+        def held(fun, x0, *, jac=None, method=None, constraints=(), options=None):
+            if method != "SLSQP":
+                return real_minimize(fun, x0, jac=jac, method=method, options=options)
+            captured.append(fun)
+            return OptimizeResult(x=np.asarray(x0, dtype=np.float64).copy())
+
+        monkeypatch.setattr(backend, "minimize", held)
+        problem = {
+            k: v for k, v in _tracker_source_problem().items()
+            if k not in ("wavelengths_m", "stellar_fields_per_wl", "planet_fields_per_wl")
+        }
+        return optimize_characterization(**problem, tracker_source=source), captured
+
+    unsorted, f_unsorted = run(TrackerSource(fields, wavelengths))
+    ordered, f_ordered = run(TrackerSource(fields[:, order], wavelengths[order]))
+    np.testing.assert_allclose(
+        unsorted.tracker_singular_values_per_nm_per_state,
+        ordered.tracker_singular_values_per_nm_per_state,
+        rtol=1e-12,
+    )
+    for x in rng.uniform(0.0, 2.0 * np.pi, (3, 16)):
+        assert f_unsorted[0](x) == pytest.approx(f_ordered[0](x), rel=1e-12)
+    del torch
+
+
+def test_tracker_source_boundary_refuses_bad_wavelengths_and_groups() -> None:
+    pytest.importorskip("torch")
+    from nullsim.physics.characterization import TrackerSource
+    from nullsim.physics.characterization_torch import tracker_singular_values_per_state
+
+    stack = np.repeat(np.eye(4, dtype=np.complex128)[:, :, np.newaxis], 3, axis=2)
+    fields = np.ones((1, 3, 4, 1))
+    good = np.array([1.2e-6, 1.25e-6, 1.3e-6])
+    kwargs = dict(piston_basis=differential_piston_basis(4), bright_indices=[0, 1])
+    for bad in (
+        TrackerSource(fields, np.array([1.2e-6, -1.25e-6, 1.3e-6])),
+        TrackerSource(fields, np.array([1.2e-6, np.nan, 1.3e-6])),
+        TrackerSource(fields, good, (np.array([0.9, 1.9]), np.array([2]))),  # fractional
+        TrackerSource(fields, good, (np.array([0, 1]),)),  # omits bin 2
+    ):
+        with pytest.raises(ValueError):
+            tracker_singular_values_per_state(stack, bad, **kwargs)
+
+
+def test_tracker_term_needs_a_bright_port_at_the_physics_entry_point() -> None:
+    problem = _tracker_source_problem() | {"bright_port_indices": np.array([], dtype=np.intp)}
+    with pytest.raises(ValueError, match="bright port"):
+        optimize_characterization(
+            **problem, tracker_field=np.ones(4), tracker_wavelength_m=1.25e-6
+        )
+
+
+def test_scipy_characterization_publishes_every_tracker_state() -> None:
+    """The curve's weakest-mode key reads the per-state spectra, so the scipy
+    path must publish them too."""
+
+    star = np.array([1.0, 1.0], dtype=np.complex128) / np.sqrt(2.0)
+    planet = np.array([1.0, -1.0], dtype=np.complex128) / np.sqrt(2.0)
+    result = optimize_characterization(
+        stellar_field=star,
+        planet_field=planet,
+        n_modes=2,
+        dark_port_indices=np.array([], dtype=np.intp),
+        spectro_port_indices=np.array([1], dtype=np.intp),
+        bright_port_indices=np.array([0], dtype=np.intp),
+        null_floor=1.0e-4,
+        n_restarts=1,
+        seed=3,
+        max_iter=30,
+        backend="scipy",
+        tracker_piston_basis=differential_piston_basis(2),
+        tracker_field=np.stack([star, 0.5 * star])[np.newaxis].transpose(0, 1, 2),
+        tracker_wavelength_m=1.25e-6,
+        tracker_observability_weight=1.0e-3,
+    )
+    per_state = result.tracker_singular_values_per_nm_per_state
+    assert per_state is not None and per_state.shape[1] == 1
+    assert any(np.array_equal(row, result.tracker_singular_values_per_nm) for row in per_state)

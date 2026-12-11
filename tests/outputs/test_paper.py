@@ -2124,6 +2124,28 @@ def test_host_null_verdict_is_unavailable_off_diameter_for_a_disk_tracker_bound(
     assert converged(
         paper._char_spectro_at_host(_verdict_spectro(spectro_candidate_valid=True), 0.5, 1.0)[0]
     )
+    # The gate does not depend on moving the disk leak: an endpoints-only
+    # grid (disk_leak_vs_diameter_n = 0) or no disk arrays at all.
+    scene_ok = passing | {"optimization_success": True}
+    for payload in (
+        scene_ok | {"disk_leak_diameters_mas": np.array([0.0, 1.0]),
+                    "spectro_disk_leak_per_wl_vs_diameter": np.array([[1.0e-7], [1.2e-6]])},
+        {k: v for k, v in scene_ok.items() if "vs_diameter" not in k},
+    ):
+        assert converged(paper._char_spectro_at_host(payload, 1.0, 1.0)[0])
+        host, status = paper._char_spectro_at_host(payload, 0.5, 1.0)
+        assert not converged(host) and "tracker bound verdict unavailable" in status
+    # Per anchor, the same: every anchor of the curve loses its verdict.
+    curve = {
+        "tracker_validity_depends_on_diameter": True,
+        "optimization_success_per_anchor": np.array([True, True, True]),
+        "disk_leak_diameters_mas": np.array([0.0, 1.0]),
+    }
+    host, status = paper._char_curve_at_host(curve, 0.5, 1.0)
+    assert not paper._characterization_curve_feasible_mask(host, (3,)).any()
+    assert paper._characterization_curve_feasible_mask(
+        paper._char_curve_at_host(curve, 1.0, 1.0)[0], (3,)
+    ).all()
 
 
 def test_design_static_leak_interpolates_each_optimizer_bin_first() -> None:

@@ -174,7 +174,8 @@ class CharacterizationDetectionCurve(BaseStage):
         )
         tracker_observability_eps: float = PydanticField(default=1.0e-12, gt=0.0)
         # As on characterization.spectro: any non-default value evaluates the
-        # tracker terms as chip_optimization.torch does (torch only).
+        # tracker terms as chip_optimization.torch does (torch only), equal to
+        # its published diagnostic on the deployed chip.
         observability_source: Literal["on_axis", "disk"] = "on_axis"
         tracker_observability_n_spectral_channels: int = PydanticField(default=1, ge=0)
         tracker_observability_grouped_channels: bool = False
@@ -1068,7 +1069,7 @@ class CharacterizationDetectionCurve(BaseStage):
             ),
             "tracker_min_singular_per_nm_per_anchor": tracker_min_singular_per,
             "tracker_validity_depends_on_diameter": (
-                _tracker_validity_depends_on_diameter(state, params)
+                _tracker_validity_depends_on_diameter(params)
             ),
             "observability_source": params.observability_source,
             "tracker_observability_n_spectral_channels": int(
