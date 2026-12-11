@@ -505,7 +505,7 @@ def test_characterization_curve_reports_full_band_leak_margin(
             optimization_success=True,
             constraint_margin=1.0e-3,
             tracker_crlb_rms_nm=None,
-            tracker_singular_values_per_nm=None,
+            tracker_singular_values_per_nm_per_state=None,
             optimal_u_stack=u_stack,
             optimal_u_stack_wavelengths_m=wavelengths_m,
         )
@@ -2633,14 +2633,13 @@ def test_survey_writer_reproduces_stage_snr_behind_the_awg(tmp_path: Path) -> No
     assert curve_only(attenuated) == pytest.approx((snr, max_r), rel=1e-9)
 
 
-@pytest.fixture(scope="module")
-def _resolved_star_upstream(
-    tmp_path_factory: pytest.TempPathFactory,
-) -> tuple[SimulationState, dict[str, Any], Path]:
+def _smoke_upstream(
+    tmp: Path, **chip_opt_overrides: object
+) -> tuple[SimulationState, dict[str, Any]]:
     """examples/test/hdc_ccf_smoke.toml up to its characterization stage, with
     a 20 mas star and the torch chip optimizer tuning its tracker term on the
-    star's disk in two grouped channels. Returns the state, the config's
-    characterization params, and a run directory."""
+    star's disk (two grouped channels unless overridden). Returns the state
+    and the config's characterization params."""
 
     pytest.importorskip("torch")
     import tomllib
@@ -2649,7 +2648,6 @@ def _resolved_star_upstream(
     from nullsim.config.hashes import canonical_toml_dumps
     from nullsim.pipeline import run
 
-    tmp = tmp_path_factory.mktemp("resolved")
     smoke = Path(__file__).resolve().parents[3] / "examples" / "test" / "hdc_ccf_smoke.toml"
     base = tomllib.loads(smoke.read_text())
     base["scene"]["star"]["angular_diameter_mas"] = 20.0
@@ -2665,7 +2663,7 @@ def _resolved_star_upstream(
         "tracker_observability_n_spectral_channels": 2,
         "tracker_observability_grouped_channels": True,
         "observability_source": "disk",
-    }
+    } | chip_opt_overrides
     cfg = {key: base[key] for key in ("run", "grid", "scene", "observation")}
     cfg["cache"] = {"enabled": False}
     cfg["output"] = {"dir": str(tmp / "{timestamp}"), "plots": [], "tables": []}
@@ -2676,7 +2674,15 @@ def _resolved_star_upstream(
     path.write_text(canonical_toml_dumps(cfg))
     char = {k: v for k, v in stages[cut].items() if k not in ("id", "type")}
     char |= {"max_iter": 60, "n_restarts": 1, "backend": "torch"}
-    return run(load_config(str(path))).state, char, tmp
+    return run(load_config(str(path))).state, char
+
+
+@pytest.fixture(scope="module")
+def _resolved_star_upstream(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[SimulationState, dict[str, Any], Path]:
+    tmp = tmp_path_factory.mktemp("resolved")
+    return (*_smoke_upstream(tmp), tmp)
 
 
 _DETECTION_TRACKER = {
@@ -2696,15 +2702,10 @@ def _tracker_values(state: SimulationState, params: Any, u_stack: np.ndarray) ->
     from nullsim.stages.chip_optimization import _tracker_piston_basis_from_state
 
     wavelengths_m = np.asarray(state.field.wavelength_grid_um) * 1.0e-6
-    source = _tracker_source(
-        state,
-        params,
-        wavelengths_m=wavelengths_m,
-        design_index=int(np.argmin(np.abs(wavelengths_m - 1.25e-6))),
-        stage="test",
-    )
+    source = _tracker_source(state, params, wavelengths_m=wavelengths_m, stage="test")
+    idx = [int(np.argmin(np.abs(wavelengths_m - w))) for w in source.wavelengths_m]
     return tracker_singular_values_per_state(
-        u_stack,
+        np.asarray(u_stack)[:, :, idx],
         source,
         piston_basis=_tracker_piston_basis_from_state(state, 4).chip_basis,
         bright_indices=np.arange(params.n_bright_ports),
@@ -2744,6 +2745,7 @@ def test_characterization_tracker_term_is_the_detection_optimizers(
     )
     assert payload["observability_source"] == "disk"
     assert payload["tracker_observability_field_source"] == "chip_optimization_star_input_fields"
+    assert payload["tracker_validity_depends_on_diameter"] is False  # no hard bound
 
 
 def test_characterization_disk_tracker_term_on_an_unresolved_star_is_the_point_term(
@@ -2771,10 +2773,12 @@ def test_characterization_curve_accepts_the_detection_tracker_term(
     }
     payload = CharacterizationDetectionCurve(
         {**curve, **_DETECTION_TRACKER, "n_anchors": 2, "separation_min_mas": 30.0,
-         "separation_max_mas": 60.0, "seed": 0},
+         "separation_max_mas": 60.0, "seed": 0,
+         "tracker_observability_crlb_constraint_nm": 1.0e6},
         _context(tmp),
     ).apply(state).results.components["characterization.detection_curve"]
     assert payload["observability_source"] == "disk"
+    assert payload["tracker_validity_depends_on_diameter"] is True
     assert np.all(payload["tracker_min_singular_per_nm_per_anchor"] > 0.0)
     assert np.all(np.isfinite(payload["tracker_crlb_rms_nm_per_anchor"]))
 
@@ -2788,9 +2792,67 @@ def test_detection_tracker_term_needs_the_torch_chip_optimizers_star_fields(
         stage.apply(_state())
 
 
-def test_detection_tracker_term_is_refused_for_planet_pointing() -> None:
+def test_detection_tracker_term_refusals_follow_one_activation_rule() -> None:
+    base = dict(n_modes=2, n_bright_ports=1, n_dark_ports=0, observability_source="disk")
+    # An inactive term (no weight, no bound) refuses nothing.
+    SpectroCharacterization.Params(**base, pointing="planet", backend="scipy")
+    active = base | {"tracker_observability_weight": 1.0e-3}
     with pytest.raises(ValidationError, match="pointing = 'planet'"):
-        SpectroCharacterization.Params(
-            n_modes=2, n_bright_ports=1, n_dark_ports=0, pointing="planet",
-            observability_source="disk",
-        )
+        SpectroCharacterization.Params(**active, pointing="planet")
+    for stage in (SpectroCharacterization, CharacterizationDetectionCurve):
+        # Explicit scipy is refused before any star field or disk row is built.
+        with pytest.raises(ValidationError, match="needs backend = 'torch'"):
+            stage.Params(**active, backend="scipy")
+        # As in the detection optimizer, any active tracker term needs a bright port.
+        with pytest.raises(ValidationError, match="needs a bright port"):
+            stage.Params(**active | {"n_bright_ports": 0, "n_dark_ports": 1})
+
+
+def _detection_payload(state: SimulationState) -> dict[str, Any]:
+    return next(
+        v for k, v in state.results.components.items() if k.startswith("chip_optimization")
+    )
+
+
+@pytest.mark.parametrize(
+    "channels",
+    [
+        # Two representative bins of a three-bin optimizer grid: detector bins
+        # 0 and 4, not the detector grid's own representatives 1 and 3.
+        {"tracker_observability_n_spectral_channels": 2,
+         "tracker_observability_grouped_channels": False},
+        # Grouping one channel without broadband refinement falls back to the
+        # optimizer grid's middle bin.
+        {"tracker_observability_n_spectral_channels": 1,
+         "tracker_observability_grouped_channels": True,
+         "broadband_refine": False, "single_lambda_bootstrap": True},
+    ],
+)
+def test_characterization_tracker_channels_are_the_detection_optimizers(
+    tmp_path: Path, channels: dict[str, Any]
+) -> None:
+    state, char = _smoke_upstream(tmp_path, n_wl_optimize=3, **channels)
+    opt = _detection_payload(state)
+    params = SpectroCharacterization.Params(
+        **char,
+        **{**_DETECTION_TRACKER, **{k: v for k, v in channels.items() if k.startswith("tracker")}},
+    )
+    np.testing.assert_allclose(
+        _tracker_values(state, params, opt["optimal_u_stack"]),
+        opt["tracker_observability_singular_values_per_nm_per_state_final"],
+        rtol=1e-10,
+    )
+
+
+def test_auto_optimization_source_refuses_two_chip_optimizers(
+    _resolved_star_upstream: tuple[SimulationState, dict[str, Any], Path],
+) -> None:
+    """The warm start and the star fields come from one component."""
+
+    state, char, tmp = _resolved_star_upstream
+    components = dict(state.results.components)
+    components["chip_optimization.other"] = dict(_detection_payload(state))
+    two = replace(state, results=Results(components=components))
+    stage = SpectroCharacterization({**char, **_DETECTION_TRACKER}, _context(tmp))
+    with pytest.raises(ValueError, match="'auto' is ambiguous"):
+        stage.apply(two)

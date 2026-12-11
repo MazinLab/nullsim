@@ -1282,3 +1282,125 @@ def test_tracker_singular_values_refuse_a_stack_on_other_wavelengths() -> None:
         tracker_singular_values_per_state(
             stack, source, piston_basis=differential_piston_basis(4), bright_indices=[0, 1]
         )
+
+
+def test_tracker_source_terms_enter_the_objective_and_constraints(monkeypatch) -> None:
+    """The source term is in what SLSQP optimizes, not only in the report.
+
+    Two unequal delay states, grouped channels, and incoherent rows, on a
+    chromatic mesh away from the design wavelength. With SLSQP held at its
+    start, the objective with tracker weights minus the objective without
+    them is the weighted worst-state hinge and CRLB penalties, computed state
+    by state with the detection optimizer's helper on the deployed stack; its
+    gradient matches finite differences; and each state's hard bound is
+    ``1 - (CRLB / bound)^2`` of that state.
+    """
+
+    torch = pytest.importorskip("torch")
+    import nullsim.physics.characterization_torch as backend
+    from scipy.optimize import OptimizeResult
+
+    from nullsim.physics.characterization import TrackerSource
+    from nullsim.physics.clements import PhysicalMZIChromaticity
+    from nullsim.stages.chip_optimization.torch import _tracker_observability_losses_torch
+
+    rng = np.random.default_rng(31)
+    wavelengths_m = np.array([1.18e-6, 1.22e-6, 1.26e-6, 1.30e-6])
+    fields = rng.normal(size=(2, 4, 4, 2, 3)) + 1j * rng.normal(size=(2, 4, 4, 2, 3))
+    fields[1] *= np.array([1.0, 0.3, 1.7, 0.6])[np.newaxis, :, np.newaxis, np.newaxis]
+    groups = (np.array([0, 1]), np.array([2, 3]))
+    source = TrackerSource(fields, wavelengths_m, groups)
+    chromaticity = PhysicalMZIChromaticity(coupler_kappa_slope_rad_per_frac=0.3)
+    floor, target, bound, w_hinge, w_crlb = 3.0e-2, 30.0, 300.0, 1.0e-2, 1.0e-3
+    basis = differential_piston_basis(4)
+    real_minimize = backend.minimize
+
+    def calls(**weights: float) -> list:
+        captured = []
+
+        def held(fun, x0, *, jac=None, method=None, constraints=(), options=None):
+            if method != "SLSQP":
+                return real_minimize(fun, x0, jac=jac, method=method, options=options)
+            captured.append((fun, jac, constraints))
+            return OptimizeResult(x=np.asarray(x0, dtype=np.float64).copy())
+
+        monkeypatch.setattr(backend, "minimize", held)
+        optimize_characterization(
+            **_tracker_source_problem()
+            | {
+                "wavelengths_m": wavelengths_m[[0, 1, 3]],
+                "stellar_fields_per_wl": (_tracker_source_problem()["stellar_field"],) * 3,
+                "planet_fields_per_wl": (_tracker_source_problem()["planet_field"],) * 3,
+                "chromaticity": chromaticity,
+                "tracker_observability_min_singular_per_nm": floor,
+                "tracker_observability_crlb_target_nm": target,
+                "tracker_observability_crlb_constraint_nm": bound,
+                **weights,
+            },
+            tracker_source=source,
+        )
+        return captured
+
+    def per_state(x: np.ndarray, target_nm: float) -> list[tuple[float, float]]:
+        u = np.moveaxis(
+            backend._native_u_stack_numpy(
+                x, 4, wavelengths_m, wl_design_m=1.25e-6, torch_mod=torch,
+                chromaticity=chromaticity,
+            ),
+            2, 0,
+        )
+        t = lambda a: torch.from_numpy(np.ascontiguousarray(a))  # noqa: E731
+        out = []
+        for state in fields:
+            hinge, crlb = _tracker_observability_losses_torch(
+                u_r=t(u.real), u_i=t(u.imag), field_r_by_wl=t(state.real),
+                field_i_by_wl=t(state.imag), wavelengths_m=t(wavelengths_m),
+                bright_indices=torch.tensor([0, 1]), piston_basis=t(basis),
+                min_singular_per_nm=floor, target_rms_nm=target_nm, compute_crlb=True,
+                eps=1.0e-12, channel_groups=tuple(t(g) for g in groups), torch_mod=torch,
+            )
+            out.append((float(hinge), float(crlb)))
+        return out
+
+    with_terms = calls(tracker_observability_weight=w_hinge, tracker_observability_crlb_weight=w_crlb)
+    without = calls(tracker_observability_weight=0.0, tracker_observability_crlb_weight=0.0)
+    assert len(with_terms) == len(without) == 4
+    step = 1.0e-6
+    for (f_a, g_a, c_a), (f_b, g_b, _) in zip(with_terms, without, strict=True):
+        assert len(c_a) == 3  # the null floor and one bound per delay state
+        for x in rng.uniform(0.0, 2.0 * np.pi, (2, 16)):
+            terms = per_state(x, target)
+            assert terms[0] != pytest.approx(terms[1])  # the states differ
+            expected = w_hinge * max(h for h, _ in terms) + w_crlb * max(c for _, c in terms)
+            assert expected > 1.0e-3 * abs(f_b(x))  # a term SLSQP would notice
+            assert f_a(x) - f_b(x) == pytest.approx(expected, rel=1e-9)
+            d = rng.normal(size=16)
+            fd = (
+                (f_a(x + step * d) - f_b(x + step * d)) - (f_a(x - step * d) - f_b(x - step * d))
+            ) / (2.0 * step)
+            assert (g_a(x) - g_b(x)) @ d == pytest.approx(fd, rel=1e-5)
+            for (_, crlb), constraint in zip(per_state(x, bound), c_a[1:], strict=True):
+                assert constraint["fun"](x) == pytest.approx(1.0 - crlb, rel=1e-10)
+                fd = (constraint["fun"](x + step * d) - constraint["fun"](x - step * d)) / (2.0 * step)
+                assert constraint["jac"](x) @ d == pytest.approx(fd, rel=1e-5)
+
+
+def test_tracker_source_refuses_malformed_channels() -> None:
+    pytest.importorskip("torch")
+    from nullsim.physics.characterization import TrackerSource
+    from nullsim.physics.characterization_torch import tracker_singular_values_per_state
+
+    stack = np.repeat(np.eye(4, dtype=np.complex128)[:, :, np.newaxis], 3, axis=2)
+    wavelengths = np.array([1.2e-6, 1.25e-6, 1.3e-6])
+    kwargs = dict(piston_basis=differential_piston_basis(4), bright_indices=[0, 1])
+    for bad in (
+        TrackerSource(np.ones((0, 3, 4, 1)), wavelengths),
+        TrackerSource(np.ones((1, 3, 4, 1)), wavelengths, (np.array([0, 1]), np.array([1, 2]))),
+        TrackerSource(np.ones((1, 3, 4, 1)), wavelengths, (np.array([0, 3]),)),
+    ):
+        with pytest.raises(ValueError):
+            tracker_singular_values_per_state(stack, bad, **kwargs)
+    with pytest.raises(ValueError, match="M, M, W"):
+        tracker_singular_values_per_state(
+            stack[:3], TrackerSource(np.ones((1, 3, 4, 1)), wavelengths), **kwargs
+        )

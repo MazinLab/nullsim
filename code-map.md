@@ -393,26 +393,40 @@ Contract notes (subtleties that are easy to get wrong):
 - Tracker term of the characterization retune. Both characterization stages
   take `observability_source`, `tracker_observability_n_spectral_channels`
   (default 1), and `tracker_observability_grouped_channels` with the torch
-  chip optimizer's names. The defaults keep the legacy term: the design bin,
-  the stage's own on-axis field (`_tracker_field`, power-normalized arms,
-  not the optimizer's units), delay states averaged. Any other value builds a
-  `physics.characterization.TrackerSource` (`spectro._tracker_source`) from
-  the star fields `chip_optimization.torch` publishes
-  (`optimization_star_input_fields`, `(S, M, W, P)` on the detector grid,
-  with `optimization_star_input_wavelengths_um`), because the chip stage has
-  already replaced `state.field` with its outputs. Under `"disk"` those
-  fields become disk-coherence rows on the optimizer's published
-  `optimization_disk_coherence_grid`. Grouped channels split every detector
-  bin into `n` contiguous groups; ungrouped, `n` representative bins, or
-  the design bin for `n = 1` (the detection optimizer takes its optimizer
-  grid's middle bin there). `optimize_torch` then evaluates the detection
-  optimizer's own helpers (`_tracker_worst_state_losses_torch`,
-  `_tracker_per_state_singular_values_torch`) on the chromatic chip at each
-  source wavelength: worst state for hinge, CRLB, and the published values,
-  CRLB the largest over states, so a floor in nm^-1 means the same in both
-  optimizers. `characterization_torch.tracker_singular_values_per_state`
-  gives those values for any deployed stack. The scipy backend and
-  `pointing = "planet"` refuse the options.
+  chip optimizer's names. One rule (`spectro._uses_tracker_source`: a
+  tracker weight or bound is set and one of these is off its default)
+  selects the new term, and every refusal and the provenance key follow it.
+  Otherwise the legacy term applies: the design bin and the stage's own
+  on-axis field (`_tracker_field`, power-normalized arms, not the optimizer's
+  units); its soft losses average over delay states, its hard bound holds
+  per state, and its headline values are the state with the largest CRLB.
+  The new term builds a `physics.characterization.TrackerSource`
+  (`spectro._tracker_source`) from the star fields `chip_optimization.torch`
+  publishes (`optimization_star_input_fields`, `(S, M, W, P)` on the
+  detector grid, with `optimization_star_input_wavelengths_um`), because the
+  chip stage has already replaced `state.field` with its outputs. Warm start
+  and fields come from one component (`_chip_optimization_component`; `auto`
+  refuses two). Under `"disk"` the fields become disk-coherence rows on the
+  optimizer's published `optimization_disk_coherence_grid`. Channels follow
+  the detection rule: grouped (unless one channel is asked of an optimizer
+  with `optimization_broadband_refine` false) splits every detector bin into
+  `n` contiguous groups; otherwise `n` representative bins of the
+  optimizer's own grid (`optimizer_wavelength_indices`). `optimize_torch`
+  then evaluates the detection optimizer's reductions on the chromatic chip
+  at each source wavelength, one stack shared with the science terms:
+  worst state for hinge, CRLB, and the published values, CRLB the largest
+  over states, so a floor in nm^-1 means the same in both optimizers. Each
+  state's hard bound is an extra output of the memoized SLSQP forward.
+  `characterization_torch.tracker_singular_values_per_state` gives the
+  published values for any deployed stack. With the term active, the scipy
+  backend (refused at parameter time), `pointing = "planet"`, and no bright
+  port are refused. `tracker_observability_crlb_loss` (both terms) is the
+  objective's eps-regularized penalty `(CRLB / target)^2`, 0 when its weight
+  is 0; the detection optimizer's `tracker_observability_crlb_loss_final` is
+  the unregularized worst-state value, always computed. With a disk source
+  and a hard bound the candidate verdict depends on the star's diameter
+  (`tracker_validity_depends_on_diameter`), and the survey counts a host of
+  another diameter as infeasible (`outputs.paper._host_null_verdict`).
 - `kernel_basis = "disk_coherence"` (both chip optimizers): the stellar rows
   are an exact factor of the scene star's disk coherence matrix at every
   optimizer wavelength and arm (`physics.characterization.disk_coherence_rows`,

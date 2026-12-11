@@ -5699,7 +5699,10 @@ def _host_null_verdict(
     the constrained quantity does not follow the physical disk.
     Without ``valid`` (older payloads) a scene failure cannot be split into
     its null and tracker parts and stays rejected; a scene success is judged
-    on the host full-band margin. Returns ``(success, margin, note)``.
+    on the host full-band margin. When the stage's tracker bound was a hard
+    CRLB on the scene star's disk (``tracker_validity_depends_on_diameter``),
+    a host of another diameter has no verdict and counts as infeasible.
+    Returns ``(success, margin, note)``.
     """
 
     enforce = bool(payload.get("enforce_null_constraint", True))
@@ -5734,6 +5737,16 @@ def _host_null_verdict(
     ok = np.asarray(valid, dtype=bool)
     if enforce and margin is not None:
         ok = ok & (margin >= -tol)
+    if payload.get("tracker_validity_depends_on_diameter") and not np.isclose(
+        diameter_mas, scene_mas, rtol=1e-9, atol=0.0
+    ):
+        # A hard tracker CRLB bound on the star's disk was judged for the
+        # scene star only; the stage cannot say whether the chip tracks this
+        # host, so the verdict is unavailable and the host gets no numbers.
+        ok = np.zeros_like(ok)
+        note = "; ".join(
+            n for n in (note, "tracker bound verdict unavailable off the scene diameter") if n
+        )
     return ok, margin, note
 
 

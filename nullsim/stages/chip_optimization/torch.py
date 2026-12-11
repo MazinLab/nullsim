@@ -3382,6 +3382,9 @@ class ChipOptimizationTorch(BaseStage):
                     full_source_fields, dtype=np.complex128
                 ),
                 "optimization_star_input_wavelengths_um": full_wavelength_grid_um,
+                # With optimizer_wavelength_indices, what the characterization
+                # stages need to pick this optimizer's tracker channels.
+                "optimization_broadband_refine": bool(params.broadband_refine),
             },
         )
 

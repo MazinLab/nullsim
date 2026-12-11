@@ -2101,6 +2101,31 @@ def test_host_null_verdict_follows_the_stage_rule() -> None:
     assert not converged(paper._char_spectro_at_host(legacy_ok, 2.0, 1.0)[0])
 
 
+def test_host_null_verdict_is_unavailable_off_diameter_for_a_disk_tracker_bound() -> None:
+    """A hard tracker CRLB on the scene star's disk says nothing about a host
+    of another diameter: the verdict holds on the scene diameter only."""
+
+    import nullsim.outputs.paper as paper
+
+    converged = paper._characterization_component_converged
+    bound = _verdict_spectro(
+        spectro_candidate_valid=True, tracker_validity_depends_on_diameter=True
+    )
+    passing = bound | {
+        "spectro_band_static_leak_fraction": 0.9e-6,
+        "spectro_band_leak_fraction": 0.9e-6,
+        "full_band_constraint_margin": 0.1e-6,
+        "optimization_constraint_margin": 0.1e-6,
+    }
+    assert converged(paper._char_spectro_at_host(passing, 1.0, 1.0)[0])
+    smaller, status = paper._char_spectro_at_host(bound, 0.5, 1.0)
+    assert not converged(smaller) and "tracker bound verdict unavailable" in status
+    # Without the flag the same smaller host passes (first test above).
+    assert converged(
+        paper._char_spectro_at_host(_verdict_spectro(spectro_candidate_valid=True), 0.5, 1.0)[0]
+    )
+
+
 def test_design_static_leak_interpolates_each_optimizer_bin_first() -> None:
     """Two optimizer bins with point leaks 1e-6 and 9e-6: a 0.01 mas host's
     design static leak is their mean, not a pull toward the design bin's

@@ -75,8 +75,12 @@ from nullsim.stages.characterization.spectro import (
     _spectro_null_instability,
     _spectro_sky_rate_hz,
     _static_arm_factors,
+    _check_tracker_params,
+    _initial_params,
+    _tracker_active,
     _tracker_field,
     _tracker_source,
+    _tracker_validity_depends_on_diameter,
     _uses_tracker_source,
     _wavelength_indices,
     _weighted_combine,
@@ -95,8 +99,6 @@ from nullsim.stages.performance.standard import (
     _contrast_curve,
     _find_detector_component,
 )
-
-_CHIP_OPT_PREFIX = "chip_optimization"
 
 __all__ = ["CharacterizationDetectionCurve"]
 
@@ -259,6 +261,7 @@ class CharacterizationDetectionCurve(BaseStage):
                     "disk_leak_vs_diameter_min_mas must be <= "
                     "disk_leak_vs_diameter_max_mas."
                 )
+            _check_tracker_params(self, "characterization.detection_curve")
             return self
 
     def apply(self, state: SimulationState) -> SimulationState:
@@ -375,20 +378,12 @@ class CharacterizationDetectionCurve(BaseStage):
 
         bright_idx, dark_idx, spectro_idx = _port_indices(params)
         tracker_basis = _tracker_piston_basis_from_state(state, params.n_modes)
-        tracker_active = (
-            params.tracker_observability_weight > 0.0
-            or params.tracker_observability_crlb_weight > 0.0
-            or params.tracker_observability_crlb_constraint_nm is not None
-        )
+        tracker_active = _tracker_active(params)
         tracker_source = (
             _tracker_source(
-                state,
-                params,
-                wavelengths_m=wavelengths_m,
-                design_index=design_index,
-                stage=self.type_name,
+                state, params, wavelengths_m=wavelengths_m, stage=self.type_name
             )
-            if tracker_active and _uses_tracker_source(params)
+            if _uses_tracker_source(params)
             else None
         )
         legacy_tracker = tracker_active and tracker_source is None
@@ -890,9 +885,11 @@ class CharacterizationDetectionCurve(BaseStage):
             full_band_constraint_margin_per[index] = band_constraint_margin
             if result.tracker_crlb_rms_nm is not None:
                 tracker_crlb_rms_nm_per[index] = float(result.tracker_crlb_rms_nm)
-            if result.tracker_singular_values_per_nm is not None:
+            if result.tracker_singular_values_per_nm_per_state is not None:
+                # The weakest mode over every state, not over the headline
+                # state (which the legacy term picks by largest CRLB).
                 tracker_min_singular_per[index] = float(
-                    np.min(result.tracker_singular_values_per_nm)
+                    np.min(result.tracker_singular_values_per_nm_per_state)
                 )
             if result.optimization_success and np.all(np.isfinite(result.params)):
                 anchor_initial_params = (np.asarray(result.params, dtype=np.float64),)
@@ -1070,6 +1067,9 @@ class CharacterizationDetectionCurve(BaseStage):
                 copy=True,
             ),
             "tracker_min_singular_per_nm_per_anchor": tracker_min_singular_per,
+            "tracker_validity_depends_on_diameter": (
+                _tracker_validity_depends_on_diameter(state, params)
+            ),
             "observability_source": params.observability_source,
             "tracker_observability_n_spectral_channels": int(
                 params.tracker_observability_n_spectral_channels
@@ -1187,33 +1187,3 @@ class CharacterizationDetectionCurve(BaseStage):
             "ensure the upstream sensitivity.detection_curve component "
             "publishes a separations_mas grid."
         )
-
-
-def _initial_params(
-    state: SimulationState,
-    params: CharacterizationDetectionCurve.Params,
-) -> tuple[np.ndarray, ...]:
-    if not params.use_upstream_chip_params_start:
-        return ()
-    components = state.results.components
-    if params.optimization_source.lower() == "auto":
-        candidates = [
-            payload
-            for name, payload in components.items()
-            if name.startswith(_CHIP_OPT_PREFIX)
-            and isinstance(payload, dict)
-            and "optimal_chip_params" in payload
-        ]
-        if not candidates:
-            return ()
-        raw = candidates[0]["optimal_chip_params"]
-    else:
-        payload = components.get(params.optimization_source)
-        if not isinstance(payload, dict) or "optimal_chip_params" not in payload:
-            raise KeyError(
-                "characterization.detection_curve optimization_source "
-                f"{params.optimization_source!r} did not resolve to a "
-                "chip_optimization component with optimal_chip_params."
-            )
-        raw = payload["optimal_chip_params"]
-    return (np.asarray(raw, dtype=np.float64),)

@@ -23,16 +23,18 @@ from nullsim.physics.characterization import TrackerSource
 from nullsim.physics.clements import PhysicalMZIChromaticity, decompose_clements
 from nullsim.stages.chip_optimization import _canonicalize_clements_params
 from nullsim.stages.chip_optimization.torch import (
-    _CHANNEL_AXIS_KWARGS,
     _clements_unitary_ri,
     _clements_unitary_ri_batched,
+    _per_delay_state_torch,
+    _regularized_singular_values_torch,
+    _tracker_crlb_loss_from_singular_torch,
     _tracker_crlb_rms_nm_from_singular_values,
+    _tracker_hinge_loss_from_singular_torch,
     _tracker_observability_crlb_loss_torch,
     _tracker_observability_loss_torch,
-    _tracker_observability_losses_torch,
+    _tracker_observability_matrix_torch,
     _tracker_observability_singular_values_torch,
     _tracker_per_state_singular_values_torch,
-    _tracker_worst_state_losses_torch,
     _lazy_import_torch,
     _torch_compile_enabled,
     _worst_state_singular_summary,
@@ -44,8 +46,10 @@ _TWO_PI = 2.0 * np.pi
 class _ObjectiveAndLeak:
     """SLSQP objective, null constraint, and both Jacobians from one forward.
 
-    ``fn(params_t)`` returns ``(objective, stellar_leak)`` and the constraint
-    is ``null_floor - stellar_leak``. SLSQP asks for these four quantities
+    ``fn(params_t)`` returns ``(objective, stellar_leak, *extra)`` and the
+    constraint is ``null_floor - stellar_leak``; each extra output is itself
+    an inequality constraint (``output``, ``output_grad``), the per-state
+    tracker CRLB bounds on a ``TrackerSource``. SLSQP asks for these four quantities
     through separate callbacks, mostly at the same point, so the last forward
     is memoized on ``x``: values are read from it, and the first Jacobian
     request for each output runs one backward pass on its graph, so a solver
@@ -67,10 +71,10 @@ class _ObjectiveAndLeak:
         if self._x is not None and np.array_equal(x, self._x):
             return
         p = self._torch.from_numpy(x.copy()).requires_grad_(True)
-        objective, leak = self._fn(p)
+        outputs = tuple(self._fn(p))
         # Publish the key only with a successful forward's tensors.
-        self._x, self._p, self._outputs = x.copy(), p, (objective, leak)
-        self._grads: list[NDArray[np.float64] | None] = [None, None]
+        self._x, self._p, self._outputs = x.copy(), p, outputs
+        self._grads: list[NDArray[np.float64] | None] = [None] * len(outputs)
 
     def objective(self, x: NDArray[np.float64]) -> float:
         self._forward(x)
@@ -94,6 +98,13 @@ class _ObjectiveAndLeak:
 
     def constraint_grad(self, x: NDArray[np.float64]) -> NDArray[np.float64]:
         return -self._gradient(x, 1)
+
+    def output(self, x: NDArray[np.float64], index: int) -> float:
+        self._forward(x)
+        return float(self._outputs[index].detach())
+
+    def output_grad(self, x: NDArray[np.float64], index: int) -> NDArray[np.float64]:
+        return self._gradient(x, index)
 
 
 class _Candidate(NamedTuple):
@@ -127,14 +138,28 @@ def _tracker_source_tensors(
     if (
         fields.ndim not in (4, 5)
         or wavelengths.ndim != 1
+        or min(fields.shape[:2]) < 1
         or fields.shape[1] != wavelengths.size
         or fields.shape[2] != n_modes
     ):
         raise ValueError(
             "tracker_source.fields must be (n_states, n_wavelengths, "
-            f"{n_modes}, n_arms[, n_rows]) on tracker_source.wavelengths_m; got "
-            f"{fields.shape} on {wavelengths.shape}."
+            f"{n_modes}, n_arms[, n_rows]) on tracker_source.wavelengths_m, with "
+            f"at least one state and wavelength; got {fields.shape} on "
+            f"{wavelengths.shape}."
         )
+    if source.channel_groups is not None:
+        members = np.concatenate([np.asarray(g, dtype=np.int64) for g in source.channel_groups])
+        if (
+            any(np.size(g) == 0 for g in source.channel_groups)
+            or np.unique(members).size != members.size
+            or members.min() < 0
+            or members.max() >= wavelengths.size
+        ):
+            raise ValueError(
+                "tracker_source.channel_groups must be non-empty, disjoint "
+                f"groups of wavelength indices below {wavelengths.size}."
+            )
     n_states = int(fields.shape[0])
     rows = np.swapaxes(fields, 0, 1).reshape(-1, *fields.shape[2:])
 
@@ -203,6 +228,8 @@ def tracker_singular_values_per_state(
 
     torch = _lazy_import_torch()
     u = np.moveaxis(np.asarray(u_stack, dtype=np.complex128), 2, 0)
+    if u.ndim != 3 or u.shape[1] != u.shape[2]:
+        raise ValueError(f"u_stack must be (M, M, W); got {np.shape(u_stack)}.")
     if u.shape[0] != np.asarray(source.wavelengths_m).size:
         # torch.einsum would broadcast a one-wavelength source over the stack.
         raise ValueError(
@@ -604,13 +631,30 @@ def optimize_torch(
                 "tracker_source."
             )
         tracker_src = _tracker_source_tensors(tracker_source, n_modes, torch)
-        src_scales_np, src_kappas_np = _chromatic_factors_np(
-            np.asarray(tracker_source.wavelengths_m, dtype=np.float64),
-            float(wl_design_m),
-            chromaticity,
+        src_wl_np = np.asarray(tracker_source.wavelengths_m, dtype=np.float64)
+        # One chromatic stack per point serves the science terms and the
+        # tracker: the union of their wavelengths (KILO's science bins are
+        # detector bins, so the union is the detector grid).
+        union_wl_np = (
+            np.unique(np.concatenate([src_wl_np, wavelengths_np]))
+            if broadband_mode
+            else src_wl_np
         )
-        src_scales_t = torch.from_numpy(src_scales_np.astype(np.float64))
-        src_kappas_t = _optional_tensor(src_kappas_np, torch)
+        src_idx_t = torch.from_numpy(np.searchsorted(union_wl_np, src_wl_np))
+        sci_idx_t = (
+            torch.from_numpy(np.searchsorted(union_wl_np, wavelengths_np))
+            if broadband_mode
+            else None
+        )
+        union_scales_np, union_kappas_np = _chromatic_factors_np(
+            union_wl_np, float(wl_design_m), chromaticity
+        )
+        union_scales_t = torch.from_numpy(union_scales_np.astype(np.float64))
+        union_kappas_t = _optional_tensor(union_kappas_np, torch)
+        src_scales_t = union_scales_t.index_select(0, src_idx_t)
+        src_kappas_t = (
+            None if union_kappas_t is None else union_kappas_t.index_select(0, src_idx_t)
+        )
         src_basis_t = torch.from_numpy(
             np.ascontiguousarray(tracker_piston_basis, dtype=np.float64)
         )
@@ -687,12 +731,25 @@ def optimize_torch(
         tracker_src.n_states if source_mode else len(tracker_field_r_by_az)
     )
 
-    def _source_kwargs(params_t):
-        # The chip at every source wavelength, as deployed (optimal_u_stack).
-        u_r, u_i = _native_clements_unitary_stack_ri(
+    def _union_stack(params_t: Any) -> tuple[Any, Any]:
+        """The chip at every science and source wavelength, as deployed."""
+        return _native_clements_unitary_stack_ri(
+            params_t, n_modes, union_scales_t, torch_mod=torch, kappa_t=union_kappas_t
+        )
+
+    def _source_stack(params_t: Any) -> tuple[Any, Any]:
+        return _native_clements_unitary_stack_ri(
             params_t, n_modes, src_scales_t, torch_mod=torch, kappa_t=src_kappas_t
         )
-        return _tracker_source_kwargs(
+
+    def _source_terms_t(u_r: Any, u_i: Any) -> tuple[Any, Any, list[Any]]:
+        """Tracker terms on the source for the chip ``(W, M, M)`` at its
+        wavelengths: the worst-state hinge and CRLB penalties, as
+        ``_tracker_worst_state_losses_torch`` forms them, and each state's
+        hard bound ``1 - (CRLB / bound)^2``, all from one set of per-state
+        response matrices (the bright-output piston response on the source,
+        whitened by its power, ``_tracker_observability_matrix_torch``)."""
+        kwargs = _tracker_source_kwargs(
             u_r,
             u_i,
             tracker_src,
@@ -701,15 +758,53 @@ def optimize_torch(
             eps=tracker_observability_eps,
             torch_mod=torch,
         )
-
-    def _source_losses_t(params_t):
-        """Worst-state tracker hinge and CRLB penalties on the source."""
-        return _tracker_worst_state_losses_torch(
-            **_source_kwargs(params_t),
-            min_singular_per_nm=float(tracker_observability_min_singular_per_nm),
-            target_rms_nm=float(tracker_observability_crlb_target_nm),
-            compute_crlb=tracker_observability_crlb_weight > 0.0,
+        n_states = kwargs.pop("n_states")
+        matrices = _per_delay_state_torch(
+            _tracker_observability_matrix_torch, n_states, **kwargs
         )
+        singular = [
+            _regularized_singular_values_torch(
+                m, eps=float(tracker_observability_eps), torch_mod=torch
+            )
+            for m in matrices
+        ]
+        n_dof = int(src_basis_t.shape[1])
+
+        def crlb(values: Any, target_nm: float) -> Any:
+            return _tracker_crlb_loss_from_singular_torch(
+                values,
+                n_modes=n_dof,
+                target_rms_nm=float(target_nm),
+                eps=float(tracker_observability_eps),
+                torch_mod=torch,
+            )
+
+        hinge = torch.stack([
+            _tracker_hinge_loss_from_singular_torch(
+                values,
+                n_modes=n_dof,
+                min_singular_per_nm=float(tracker_observability_min_singular_per_nm),
+                eps=float(tracker_observability_eps),
+                torch_mod=torch,
+            )
+            for values in singular
+        ]).max()
+        crlb_loss = (
+            torch.stack([
+                crlb(values, tracker_observability_crlb_target_nm) for values in singular
+            ]).max()
+            if tracker_observability_crlb_weight > 0.0
+            else torch.zeros((), dtype=torch.float64)
+        )
+        bounds = (
+            []
+            if tracker_observability_crlb_constraint_nm is None
+            else [
+                1.0 - crlb(values, tracker_observability_crlb_constraint_nm)
+                for values in singular
+            ]
+        )
+        return hinge, crlb_loss, bounds
 
     def _t_throughput(U_r, U_i, F_r, F_i, idx, total):
         # output = F @ U.T (rows of F dot rows of U); complex split:
@@ -722,14 +817,20 @@ def optimize_torch(
         return (sel_r * sel_r + sel_i * sel_i).sum() / total
 
     def _objective_t(params_t):
+        if source_mode:
+            u_r_all, u_i_all = _union_stack(params_t)
         if broadband_mode:
-            u_r_wl, u_i_wl = _native_clements_unitary_stack_ri(
-                params_t,
-                n_modes,
-                wl_scales_t,
-                torch_mod=torch,
-                kappa_t=wl_kappas_t,
-            )
+            if source_mode:
+                u_r_wl = u_r_all.index_select(0, sci_idx_t)
+                u_i_wl = u_i_all.index_select(0, sci_idx_t)
+            else:
+                u_r_wl, u_i_wl = _native_clements_unitary_stack_ri(
+                    params_t,
+                    n_modes,
+                    wl_scales_t,
+                    torch_mod=torch,
+                    kappa_t=wl_kappas_t,
+                )
             t_planet = _t_weighted_throughput_stack(
                 u_r_wl,
                 u_i_wl,
@@ -774,8 +875,11 @@ def optimize_torch(
             )
         tracker_loss = torch.zeros((), dtype=torch.float64)
         tracker_crlb_loss = torch.zeros((), dtype=torch.float64)
+        bounds: list[Any] = []
         if source_mode:
-            tracker_loss, tracker_crlb_loss = _source_losses_t(params_t)
+            tracker_loss, tracker_crlb_loss, bounds = _source_terms_t(
+                u_r_all.index_select(0, src_idx_t), u_i_all.index_select(0, src_idx_t)
+            )
         elif tracker_active:
             u_r_design, u_i_design = _clements_unitary_ri(
                 params_t,
@@ -827,7 +931,7 @@ def optimize_torch(
             + float(tracker_observability_weight) * tracker_loss
             + float(tracker_observability_crlb_weight) * tracker_crlb_loss
         )
-        return objective, stellar_leak
+        return (objective, stellar_leak, *bounds)
 
     def _objective_design_t(params_t):
         U_r, U_i = _clements_unitary_ri(
@@ -846,8 +950,11 @@ def optimize_torch(
         )
         tracker_loss = torch.zeros((), dtype=torch.float64)
         tracker_crlb_loss = torch.zeros((), dtype=torch.float64)
+        bounds: list[Any] = []
         if source_mode:
-            tracker_loss, tracker_crlb_loss = _source_losses_t(params_t)
+            tracker_loss, tracker_crlb_loss, bounds = _source_terms_t(
+                *_source_stack(params_t)
+            )
         elif tracker_active:
             u_r_tracker = U_r.unsqueeze(0).expand(n_tracker_arms, -1, -1)
             u_i_tracker = U_i.unsqueeze(0).expand(n_tracker_arms, -1, -1)
@@ -893,7 +1000,7 @@ def optimize_torch(
             + float(tracker_observability_weight) * tracker_loss
             + float(tracker_observability_crlb_weight) * tracker_crlb_loss
         )
-        return objective, stellar_leak
+        return (objective, stellar_leak, *bounds)
 
     def _tracker_constraint_state_t(params_t, az_idx: int):
         if tracker_observability_crlb_constraint_nm is None:
@@ -903,19 +1010,6 @@ def optimize_torch(
                 "tracker_observability_crlb_constraint_nm requires tracker "
                 "observability inputs."
             )
-        if source_mode:
-            kwargs = _source_kwargs(params_t)
-            n_states = kwargs.pop("n_states")
-            _, crlb_loss = _tracker_observability_losses_torch(
-                **{
-                    key: value[az_idx::n_states] if key in _CHANNEL_AXIS_KWARGS else value
-                    for key, value in kwargs.items()
-                },
-                min_singular_per_nm=float(tracker_observability_min_singular_per_nm),
-                target_rms_nm=float(tracker_observability_crlb_constraint_nm),
-                compute_crlb=True,
-            )
-            return 1.0 - crlb_loss
         u_r, u_i = _clements_unitary_ri(
             params_t,
             n_modes,
@@ -974,6 +1068,27 @@ def optimize_torch(
 
         return _fun, _jac
 
+    def _tracker_bound_constraints(evaluator: _ObjectiveAndLeak) -> list[dict[str, Any]]:
+        """One SLSQP inequality per state for the hard CRLB bound. On a
+        tracker source the bounds are extra outputs of the memoized objective
+        forward, so every state's value and Jacobian share its evaluation."""
+        if tracker_observability_crlb_constraint_nm is None:
+            return []
+        if source_mode:
+            return [
+                {
+                    "type": "ineq",
+                    "fun": lambda x, i=2 + s: evaluator.output(x, i),
+                    "jac": lambda x, i=2 + s: evaluator.output_grad(x, i),
+                }
+                for s in range(n_tracker_states)
+            ]
+        constraints = []
+        for az_idx in range(n_tracker_states):
+            _t_fun, _t_jac = _make_tracker_state_constraint_pair(az_idx)
+            constraints.append({"type": "ineq", "fun": _t_fun, "jac": _t_jac})
+        return constraints
+
     def _tracker_cons_np(x: NDArray[np.float64]) -> float:
         if tracker_observability_crlb_constraint_nm is None:
             return 1.0
@@ -1018,8 +1133,8 @@ def optimize_torch(
                 int(per_state.shape[1]),
             )
             with torch.no_grad():
-                hinge_t, crlb_loss_t = _source_losses_t(
-                    torch.from_numpy(np.asarray(p_np, dtype=np.float64))
+                hinge_t, crlb_loss_t, _ = _source_terms_t(
+                    *_source_stack(torch.from_numpy(np.asarray(p_np, dtype=np.float64)))
                 )
             return (
                 np.asarray(worst["singular_values"], dtype=np.float64),
@@ -1047,6 +1162,7 @@ def optimize_torch(
             worst_min_sv = float("inf")
             losses: list[float] = []
             crlb_losses: list[float] = []
+            per_state: list[NDArray[np.float64]] = []
             for field_r_az, field_i_az in zip(
                 tracker_field_r_by_az, tracker_field_i_by_az, strict=True
             ):
@@ -1090,6 +1206,7 @@ def optimize_torch(
                         torch_mod=torch,
                     )
                 singular = singular_t.detach().numpy().astype(np.float64, copy=False)
+                per_state.append(singular)
                 state_crlb = _tracker_crlb_rms_nm_from_singular_values(
                     singular,
                     eps=float(tracker_observability_eps),
@@ -1109,7 +1226,7 @@ def optimize_torch(
             float(worst_crlb),
             float(np.mean(losses)),
             float(np.mean(crlb_losses)),
-            None,
+            np.array(per_state),
         )
 
     def _science_metrics_np(p_np: NDArray[np.float64]) -> tuple[float, float]:
@@ -1267,12 +1384,7 @@ def optimize_torch(
         constraints_list.append(
             {"type": "ineq", "fun": _cons_np, "jac": full_eval.constraint_grad}
         )
-    if tracker_observability_crlb_constraint_nm is not None:
-        for az_idx in range(n_tracker_states):
-            _t_fun, _t_jac = _make_tracker_state_constraint_pair(az_idx)
-            constraints_list.append(
-                {"type": "ineq", "fun": _t_fun, "jac": _t_jac}
-            )
+    constraints_list.extend(_tracker_bound_constraints(full_eval))
     design_constraints_list = []
     if enforce_null_constraint:
         design_constraints_list.append(
@@ -1282,12 +1394,7 @@ def optimize_torch(
                 "jac": design_eval.constraint_grad,
             }
         )
-    if tracker_observability_crlb_constraint_nm is not None:
-        for az_idx in range(n_tracker_states):
-            _t_fun, _t_jac = _make_tracker_state_constraint_pair(az_idx)
-            design_constraints_list.append(
-                {"type": "ineq", "fun": _t_fun, "jac": _t_jac}
-            )
+    design_constraints_list.extend(_tracker_bound_constraints(design_eval))
     continuation_max_iter = min(max_iter, max(40, max_iter // 2))
 
     def _run_start(x0: NDArray[np.float64]) -> _Candidate | None:

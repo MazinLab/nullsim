@@ -362,6 +362,7 @@ class SpectroCharacterization(BaseStage):
                     "disk_leak_vs_diameter_min_mas must be <= "
                     "disk_leak_vs_diameter_max_mas."
                 )
+            _check_tracker_params(self, "characterization.spectro")
             if self.pointing == "planet" and _uses_tracker_source(self):
                 raise ValueError(
                     "characterization.spectro: the tracker term on the detection "
@@ -682,20 +683,12 @@ class SpectroCharacterization(BaseStage):
         bright_idx, dark_idx, spectro_idx = _port_indices(params)
         initial_params = _initial_params(state, params)
         tracker_basis = _tracker_piston_basis_from_state(state, params.n_modes)
-        tracker_active = (
-            params.tracker_observability_weight > 0.0
-            or params.tracker_observability_crlb_weight > 0.0
-            or params.tracker_observability_crlb_constraint_nm is not None
-        )
+        tracker_active = _tracker_active(params)
         tracker_source = (
             _tracker_source(
-                state,
-                params,
-                wavelengths_m=wavelengths_m,
-                design_index=design_index,
-                stage=self.type_name,
+                state, params, wavelengths_m=wavelengths_m, stage=self.type_name
             )
-            if tracker_active and _uses_tracker_source(params)
+            if _uses_tracker_source(params)
             else None
         )
         legacy_tracker = tracker_active and tracker_source is None
@@ -1363,7 +1356,7 @@ class SpectroCharacterization(BaseStage):
             ),
             "tracker_observability_loss": float(result.tracker_loss),
             "tracker_observability_crlb_loss": float(result.tracker_crlb_loss),
-            **_tracker_source_metadata(params, result),
+            **_tracker_source_metadata(state, params, result),
             "spectro_disk_leak": float(disk_leak),
             "spectro_disk_leak_per_wavelength": disk_leak_per_wl.astype(
                 np.float64, copy=True,
@@ -3949,14 +3942,39 @@ def _resolved_disk_weighting(
     return "equalized" if int(disk_kernel_order) >= 2 else "physical"
 
 
-def _uses_tracker_source(params: Any) -> bool:
-    """Whether the tracker terms leave the legacy design-bin, on-axis term."""
+def _tracker_active(params: Any) -> bool:
+    """Whether the retune carries a tracker observability term at all."""
 
     return (
+        params.tracker_observability_weight > 0.0
+        or params.tracker_observability_crlb_weight > 0.0
+        or params.tracker_observability_crlb_constraint_nm is not None
+    )
+
+
+def _uses_tracker_source(params: Any) -> bool:
+    """Whether the active tracker term is the detection optimizer's (on its
+    star fields) rather than the legacy design-bin, on-axis term. The one
+    rule behind every refusal, the field read, and the provenance key."""
+
+    return _tracker_active(params) and (
         params.observability_source != "on_axis"
         or params.tracker_observability_n_spectral_channels != 1
         or params.tracker_observability_grouped_channels
     )
+
+
+def _check_tracker_params(params: Any, stage: str) -> None:
+    """Parameter-time refusals shared by both characterization stages."""
+
+    if _tracker_active(params) and params.n_bright_ports <= 0:
+        raise ValueError(f"{stage}: a tracker observability term needs a bright port.")
+    if _uses_tracker_source(params) and params.backend == "scipy":
+        raise ValueError(
+            f"{stage}: the tracker term on the detection optimizer's star fields "
+            "(observability_source, tracker_observability_n_spectral_channels, "
+            "tracker_observability_grouped_channels) needs backend = 'torch'."
+        )
 
 
 _STAR_FIELDS_KEY = "optimization_star_input_fields"
@@ -3967,7 +3985,6 @@ def _tracker_source(
     params: Any,
     *,
     wavelengths_m: NDArray[np.float64],
-    design_index: int,
     stage: str,
 ) -> TrackerSource:
     """The star as chip_optimization.torch's tracker terms see it.
@@ -3976,16 +3993,24 @@ def _tracker_source(
     chip-input fields come from the detection optimizer's payload (its
     delay-state fields on the detector grid, ``_STAR_FIELDS_KEY``), not from
     this stage's own normalization: a floor in nm^-1 then means the same in
-    both optimizers. Channels follow that optimizer's rule on the detector
-    grid: grouped, ``n`` contiguous groups of every bin summed before
-    whitening (``0``: one per bin); otherwise ``n`` representative bins, or
-    the design bin for ``n = 1``. Under ``observability_source = "disk"``
-    each field becomes the scene star's disk-coherence rows on the
+    both optimizers. Channels follow that optimizer's rule: grouped (unless
+    one channel is asked of an optimizer without broadband refinement), ``n``
+    contiguous groups of every detector bin summed before whitening (``0``:
+    one per bin); otherwise ``n`` representative bins of its optimizer grid
+    (``optimizer_wavelength_indices``). Under ``observability_source =
+    "disk"`` each field becomes the scene star's disk-coherence rows on the
     optimizer's converged quadrature grid; a star of zero diameter stays the
     on-axis field, as there.
     """
 
-    payload = _chip_optimization_payload(state, params.optimization_source, stage)
+    _, payload = _chip_optimization_component(state, params.optimization_source, stage)
+    if payload is None or _STAR_FIELDS_KEY not in payload:
+        raise ValueError(
+            f"{stage}: the tracker term on observability_source = 'disk' or in "
+            "several spectral channels reads the star fields chip_optimization."
+            f"torch publishes ({_STAR_FIELDS_KEY}); optimization_source = "
+            f"{params.optimization_source!r} found none."
+        )
     fields = np.asarray(payload[_STAR_FIELDS_KEY], dtype=np.complex128)  # (S, M, W, P)
     grid_um = np.asarray(payload["optimization_star_input_wavelengths_um"], dtype=np.float64)
     if grid_um.shape != wavelengths_m.shape or not np.allclose(
@@ -3998,21 +4023,27 @@ def _tracker_source(
     n_wl = grid_um.size
     n_channels = int(params.tracker_observability_n_spectral_channels)
     groups: tuple[NDArray[np.int64], ...] | None = None
-    if params.tracker_observability_grouped_channels:
+    if params.tracker_observability_grouped_channels and (
+        bool(payload["optimization_broadband_refine"]) or n_channels != 1
+    ):
         wave_idx = np.arange(n_wl, dtype=np.int64)
         groups = tuple(
             np.array_split(wave_idx, min(n_channels, n_wl) if n_channels > 0 else n_wl)
         )
-    elif n_channels == 1:
-        wave_idx = np.array([design_index], dtype=np.int64)
     else:
-        wave_idx = _tracker_observability_wavelength_indices(n_wl, n_channels)
+        optimizer_idx = np.asarray(payload["optimizer_wavelength_indices"], dtype=np.int64)
+        wave_idx = optimizer_idx[
+            _tracker_observability_wavelength_indices(optimizer_idx.size, n_channels)
+        ]
     fields = fields[:, :, wave_idx]
     grid_um = grid_um[wave_idx]
+    # This stage's own wavelengths, so the retune's science and tracker
+    # grids share bins exactly (one chip stack serves both).
+    source_wavelengths_m = np.asarray(wavelengths_m, dtype=np.float64)[wave_idx]
 
     radius_rad = _stellar_radius_rad(state)
     if params.observability_source == "on_axis" or radius_rad <= 0.0:
-        return TrackerSource(np.transpose(fields, (0, 2, 1, 3)), grid_um * 1.0e-6, groups)
+        return TrackerSource(np.transpose(fields, (0, 2, 1, 3)), source_wavelengths_m, groups)
     disk_grid = payload.get("optimization_disk_coherence_grid")
     if disk_grid is None:
         raise ValueError(
@@ -4043,37 +4074,56 @@ def _tracker_source(
     )
     for index, r in enumerate(rows):
         stack[index, : r.shape[0]] = r
-    return TrackerSource(np.transpose(stack, (0, 3, 2, 4, 1)), grid_um * 1.0e-6, groups)
+    return TrackerSource(np.transpose(stack, (0, 3, 2, 4, 1)), source_wavelengths_m, groups)
 
 
-def _chip_optimization_payload(
+def _chip_optimization_component(
     state: SimulationState, source: str, stage: str
-) -> Mapping[str, Any]:
+) -> tuple[str | None, Mapping[str, Any] | None]:
+    """The one chip optimizer component a retune reads, for its warm start
+    and its star fields alike. ``auto`` takes the only ``chip_optimization*``
+    component and raises when there are several, as the deployment stage
+    does; an explicit key must exist. ``(None, None)`` when ``auto`` finds
+    none."""
+
     components = state.results.components
     if source.lower() == "auto":
-        payload = next(
-            (
-                value
-                for name, value in components.items()
-                if name.startswith(_CHIP_OPT_PREFIX)
-                and isinstance(value, dict)
-                and _STAR_FIELDS_KEY in value
-            ),
-            None,
+        matching = [
+            name for name, value in components.items()
+            if name.startswith(_CHIP_OPT_PREFIX) and isinstance(value, dict)
+        ]
+        if len(matching) > 1:
+            raise ValueError(
+                f"{stage}: optimization_source = 'auto' is ambiguous; matching "
+                f"components: {matching}. Set optimization_source to the exact "
+                "component key."
+            )
+        return (matching[0], components[matching[0]]) if matching else (None, None)
+    payload = components.get(source)
+    if not isinstance(payload, dict):
+        raise KeyError(
+            f"{stage}: optimization_source {source!r} did not resolve to a "
+            "chip_optimization component."
         )
-    else:
-        payload = components.get(source)
-    if not isinstance(payload, dict) or _STAR_FIELDS_KEY not in payload:
-        raise ValueError(
-            f"{stage}: the tracker term on observability_source = 'disk' or in "
-            "several spectral channels reads the star fields chip_optimization."
-            f"torch publishes ({_STAR_FIELDS_KEY}); optimization_source = "
-            f"{source!r} found none."
-        )
-    return payload
+    return source, payload
 
 
-def _tracker_source_metadata(params: Any, result: Any) -> dict[str, Any]:
+def _tracker_validity_depends_on_diameter(state: SimulationState, params: Any) -> bool:
+    """A hard CRLB bound on the star's disk makes the candidate verdict a
+    property of the scene star's diameter, which the survey must not carry
+    to another host (``outputs.paper._host_null_verdict``)."""
+
+    return bool(
+        _uses_tracker_source(params)
+        and params.observability_source == "disk"
+        and params.tracker_observability_crlb_constraint_nm is not None
+        and _stellar_radius_rad(state) > 0.0
+    )
+
+
+def _tracker_source_metadata(
+    state: SimulationState, params: Any, result: Any
+) -> dict[str, Any]:
     per_state = result.tracker_singular_values_per_nm_per_state
     return {
         "observability_source": params.observability_source,
@@ -4087,9 +4137,14 @@ def _tracker_source_metadata(params: Any, result: Any) -> dict[str, Any]:
             "chip_optimization_star_input_fields"
             if _uses_tracker_source(params)
             else "characterization_design_bin_field"
+            if _tracker_active(params)
+            else None
         ),
         "tracker_observability_singular_values_per_nm_per_state": (
             None if per_state is None else np.asarray(per_state, dtype=np.float64)
+        ),
+        "tracker_validity_depends_on_diameter": _tracker_validity_depends_on_diameter(
+            state, params
         ),
     }
 
@@ -5686,31 +5741,23 @@ def _awg_payload(awg: AWGSpectrum) -> dict[str, Any]:
 
 def _initial_params(
     state: SimulationState,
-    params: SpectroCharacterization.Params,
+    params: Any,
 ) -> tuple[NDArray[np.float64], ...]:
+    """The upstream chip as a warm start, from the component the tracker
+    term also reads (``_chip_optimization_component``)."""
+
     if not params.use_upstream_chip_params_start:
         return ()
-    components = state.results.components
-    if params.optimization_source.lower() == "auto":
-        candidates = [
-            payload for name, payload in components.items()
-            if name.startswith(_CHIP_OPT_PREFIX)
-            and isinstance(payload, dict)
-            and "optimal_chip_params" in payload
-        ]
-        if not candidates:
-            return ()
-        raw = candidates[0]["optimal_chip_params"]
-    else:
-        payload = components.get(params.optimization_source)
-        if not isinstance(payload, dict) or "optimal_chip_params" not in payload:
-            raise KeyError(
-                "characterization.spectro optimization_source "
-                f"{params.optimization_source!r} did not resolve to a "
-                "chip_optimization component with optimal_chip_params."
-            )
-        raw = payload["optimal_chip_params"]
-    return (np.asarray(raw, dtype=np.float64),)
+    name, payload = _chip_optimization_component(
+        state, params.optimization_source, "characterization"
+    )
+    if payload is None:
+        return ()
+    if "optimal_chip_params" not in payload:
+        raise KeyError(
+            f"characterization optimization_source {name!r} has no optimal_chip_params."
+        )
+    return (np.asarray(payload["optimal_chip_params"], dtype=np.float64),)
 
 
 def _detected_stellar_rate_by_wavelength_hz(
