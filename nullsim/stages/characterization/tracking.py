@@ -39,18 +39,18 @@ from pydantic import Field as PydanticField
 
 from nullsim.pipeline import SimulationState
 from nullsim.pipeline.context import RunContext
+from nullsim.physics.mkid import apply_energy_response
 from nullsim.stages.chip.kernel_mzi_mesh import _per_arm_unitary_stack
 from nullsim.stages.fringe_tracking.closed_loop import (
-    TRUE_RATE_KEYS,
     ClosedLoopFringeTracker,
     reads_true_rates,
 )
 from nullsim.stages.sensitivity.detection_curve import (
     _assemble_piston_covariances,
-    _detector_stellar_and_static_leakage_rates_hz,
     _ft_published_common_bw_split,
     _opd_budget_piston_residual,
     _piston_covariance_payload,
+    _piston_only_fast_bandwidth_hz,
     _solve_trim_fixed_point,
 )
 
@@ -72,6 +72,7 @@ TRACKER_SUMMARY_KEYS = (
     "fiber_crlb_m_sqrt_s",
     "tracker_rate_per_port_hz",
     "tracker_rate_clipped",
+    "tracker_rate_source",
 )
 
 
@@ -79,10 +80,15 @@ class MeshTrackingParams(BaseModel):
     """The options of this module, on both characterization stages.
 
     ``tracking_mesh = "characterization"`` tracks fringes on the retuned mesh
-    (each anchor's own on the curve stage). ``spectro_setpoint_trim`` gives the
-    spectrograph port its own trim; ``spectro_n_trim_modes`` and
-    ``spectro_trim_loop_bandwidth_hz`` default to sensitivity's ``n_trim_modes``
-    and ``trim_loop_bandwidth_hz``.
+    (each anchor's own on the curve stage). It replays the field at the chip's
+    outputs as the detector saw it, so it assumes no stage between the chip
+    and the detector changes the field port by port; the pipeline cannot
+    check that. It needs the realized-null MC, a square chip, and the same
+    port partition as the detection chip. ``spectro_setpoint_trim`` gives the
+    spectrograph port its own trim (star-centered pointing without the
+    chromatic piston, per-arm trims, the realized-null MC);
+    ``spectro_n_trim_modes`` and ``spectro_trim_loop_bandwidth_hz`` default to
+    sensitivity's ``n_trim_modes`` and ``trim_loop_bandwidth_hz``.
     """
 
     tracking_mesh: Literal["detection", "characterization"] = "detection"
@@ -124,6 +130,7 @@ class SpectroTrim:
     """The spectrograph port's setpoint trim and dither leak, per chip arm."""
 
     leakage_per_arm: tuple[float, ...]
+    arm_weights: tuple[float, ...]
     detection_share: float
     n_trim_modes: int
     loop_bandwidth_hz: float
@@ -141,22 +148,31 @@ def tracker_summary(tracker: Mapping[str, Any], sensitivity: Mapping[str, Any]) 
     """A tracker payload's residuals and bounds, with the piston RMS per mode
     sensitivity's MC draws from them."""
 
+    rms = sensitivity.get("ao_piston_opd_rms_per_sub_m")
     return {
         **{key: tracker.get(key) for key in TRACKER_SUMMARY_KEYS},
-        "piston_rms_per_mode_m": float(sensitivity["ao_piston_opd_rms_per_sub_m"]),
+        "piston_rms_per_mode_m": None if rms is None else float(rms),
     }
 
 
 def deployed_state(
-    state: SimulationState, u_stack: NDArray[np.complex128], stage_name: str
+    state: SimulationState,
+    u_stack: NDArray[np.complex128],
+    port_counts: tuple[int, int, int],
+    stage_name: str,
 ) -> SimulationState:
     """The state as the fringe tracker sees it with ``u_stack`` deployed.
 
     The chip payload carries the new stack (each arm with the chip's own input
     phase trim), the field is the new mesh's output, ``U_new U_old^H E_out``
-    (the chip's input field and insertion loss unchanged), and the detector's
-    true-wavelength rates are those outputs through its count model. The
-    tracker reads nothing else that depends on the mesh.
+    (the chip's input field and insertion loss unchanged; exact for a square
+    chip whose outputs reach the detector unchanged), and the detector's
+    true-wavelength rates are those outputs through its count model, before
+    and (``uncapped_port_rate_hz_per_wavelength``) after any MKID energy
+    response. Capped rates, saturation flags, and ``state.photon_rates`` stay
+    the detection run's: a true-rate tracker reads only their port labels.
+    ``port_counts`` is the stage's (bright, dark, spectro) partition, which
+    must be the detection chip's and detector's.
     """
 
     chip_name, chip = next(
@@ -171,15 +187,31 @@ def deployed_state(
             "(port_rate_hz_per_unit_power), so the retuned mesh's tracker "
             "rates cannot be formed."
         )
+    u_stack = np.asarray(u_stack, dtype=np.complex128)
+    old_stack = np.asarray(chip["u_stack"])
+    if old_stack.shape[0] != old_stack.shape[1] or old_stack.shape != u_stack.shape:
+        raise ValueError(
+            f"{stage_name}: tracking on the retuned mesh replays a square chip "
+            f"of the retune's shape {u_stack.shape}; the deployed chip "
+            f"{chip_name} has {old_stack.shape}."
+        )
     field = np.asarray(state.field.amplitudes, dtype=np.complex128)  # (P, W, arms)
     n_arms = field.shape[2]
-    u_stack = np.asarray(u_stack, dtype=np.complex128)
+    kinds = ("bright",) * port_counts[0] + ("dark",) * port_counts[1] + ("spectro",) * port_counts[2]
+    chip_counts = tuple(int(chip.get(f"n_{k}_ports") or 0) for k in ("bright", "dark", "spectro"))
+    labels = tuple(str(label).split("_")[0] for label in detector["port_labels"])
+    if chip_counts != tuple(port_counts) or labels != tuple(k for k in kinds for _ in range(n_arms)):
+        raise ValueError(
+            f"{stage_name}: tracking on the retuned mesh keeps the detection "
+            "chip's and detector's port partition, which differs from this "
+            f"stage's (bright, dark, spectro) = {tuple(port_counts)}."
+        )
     if "u_stack_per_arm" in chip:
         old = np.asarray(chip["u_stack_per_arm"], dtype=np.complex128)
         new = _per_arm_unitary_stack(u_stack, np.asarray(chip["input_phase_correction"]))
         new_chip = {**chip, "u_stack": u_stack, "u_stack_per_arm": new}
     else:
-        old = np.broadcast_to(np.asarray(chip["u_stack"], dtype=np.complex128), (n_arms, *u_stack.shape))
+        old = np.broadcast_to(old_stack.astype(np.complex128), (n_arms, *u_stack.shape))
         new = np.broadcast_to(u_stack, (n_arms, *u_stack.shape))
         new_chip = {**chip, "u_stack": u_stack}
     out = np.stack(
@@ -192,10 +224,19 @@ def deployed_state(
     # Physical ports mode-major with the arms interleaved, as the detectors lay them out.
     power = np.transpose(np.abs(out) ** 2, (0, 2, 1)).reshape(-1, out.shape[1])
     rates = power * np.asarray(detector["port_rate_hz_per_unit_power"], dtype=np.float64)
-    rate_key = next(key for key in TRUE_RATE_KEYS if key in detector)
+    response = detector.get("energy_response_matrix")
+    true_rates = {
+        "pre_energy_response_port_rate_hz_per_wavelength": rates,
+        "true_rates_hz_per_port_wavelength": rates,
+        "uncapped_port_rate_hz_per_wavelength": (
+            rates if response is None else apply_energy_response(rates, np.asarray(response))
+        ),
+    }
     components = dict(state.results.components)
     components[chip_name] = new_chip
-    components[detector_name] = {**detector, rate_key: rates}
+    components[detector_name] = {
+        **detector, **{k: v for k, v in true_rates.items() if k in detector}
+    }
     return replace(
         state,
         field=replace(state.field, amplitudes=out),
@@ -208,6 +249,7 @@ def mesh_tracking(
     sensitivity: Mapping[str, Any],
     u_stack: NDArray[np.complex128],
     *,
+    port_counts: tuple[int, int, int],
     arms_share_chip: bool,
     context: RunContext,
     stage_name: str,
@@ -233,7 +275,7 @@ def mesh_tracking(
             "fringe tracker's payload, which needs sensitivity's "
             "ao_piston_residual_source = 'opd_budget'."
         )
-    tracked = stage.apply(deployed_state(state, u_stack, stage_name))
+    tracked = stage.apply(deployed_state(state, u_stack, port_counts, stage_name))
     _, new_tracker = _newest(tracked, TRACKER_PREFIX, stage_name)
 
     n_chip_modes = int(np.asarray(u_stack).shape[1])
@@ -254,8 +296,10 @@ def mesh_tracking(
         n_chip_modes=n_chip_modes,
         stage_name=stage_name,
     )
-    # The common-piston bandwidths sensitivity copies from the tracker; the
-    # rest of its diagnostics were measured on the detection chip.
+    # Every tracker bandwidth sensitivity copies, now the rerun tracker's: the
+    # common-piston split, the fiber bandwidth (the fallback when the tracker
+    # publishes no fiber eigenmodes), and, without a leakage-variance blend,
+    # the piston-only fast bandwidth. An explicit override stays.
     f_piston_hz, f_piston_fast_hz, piston_opd_static_fraction = _ft_published_common_bw_split(tracked)
     bandwidths = dict(sensitivity["effective_systematic_bandwidth_diagnostics"])
     if f_piston_hz is not None:
@@ -266,11 +310,19 @@ def mesh_tracking(
         )
     if "piston_opd_static_variance_fraction" in bandwidths:
         bandwidths["piston_opd_static_variance_fraction"] = float(piston_opd_static_fraction)
+    if "f_fiber_hz" in bandwidths and new_tracker.get("fiber_per_mode_bandwidth_hz") is not None:
+        bandwidths["f_fiber_hz"] = float(new_tracker["fiber_per_mode_bandwidth_hz"])
+    rebuilt_bandwidths: dict[str, Any] = {}
+    if bandwidths.get("source") == "performance.default_servo_bw_hz":
+        rebuilt_bandwidths["systematic_fast_bandwidth_hz"] = _piston_only_fast_bandwidth_hz(
+            f_piston_fast_hz, min(max(float(piston_opd_static_fraction), 0.0), 1.0)
+        )
     mesh_sensitivity = {
         **sensitivity,
         **_piston_covariance_payload(piston),
         "ao_piston_residual": diagnostics,
         "effective_systematic_bandwidth_diagnostics": bandwidths,
+        **rebuilt_bandwidths,
     }
     components = dict(state.results.components)
     components[tracker_name] = new_tracker
@@ -283,11 +335,13 @@ def mesh_tracking(
 
 def spectro_trim(
     *,
-    state: SimulationState,
     sensitivity: Mapping[str, Any],
+    stellar_rate_hz: float,
+    arm_weights: Sequence[float],
     floor_per_arm: Sequence[float],
     detection_share: float,
-    sky_rate_hz_per_spectro_arm: float,
+    sky_rate_hz_per_spectro_arm: Sequence[float],
+    dark_rate_hz_per_spectro_arm: float,
     n_spectro_ports: int,
     throughput: float,
     n_trim_modes: int | None,
@@ -296,17 +350,19 @@ def spectro_trim(
 ) -> SpectroTrim:
     """The spectrograph port's trim and dither leak per arm.
 
-    ``floor_per_arm`` is each arm's static plus dynamic spectro leak with the
-    detection trim's share (``detection_share``) still in it; the lock-in sees
-    the leak without any trim and the fixed point adds its own. Each arm is
-    solved with its share of the stellar rate, as sensitivity solves
-    independent arm trims; the sky of the sensed ports enters as
-    sensitivity's background term. ``n_trim_modes`` and ``loop_bandwidth_hz``
-    default to sensitivity's.
+    The lock-in counts at the spectrograph's detector: ``throughput`` (the
+    spectrograph's, times its dispersed fraction) scales the port's stellar
+    and sky photons, and the detector's dark counts there add to the
+    background unscaled. ``stellar_rate_hz`` is the detected stellar total,
+    ``arm_weights`` each arm's photon share of it. ``floor_per_arm`` is each
+    arm's static plus dynamic spectro leak with the detection trim's share
+    (``detection_share``) still in it; the lock-in sees the leak without any
+    trim and the fixed point adds its own. Each arm is solved on its own
+    stellar share and sky, as sensitivity solves independent arm trims.
+    ``n_trim_modes`` and ``loop_bandwidth_hz`` default to sensitivity's.
     """
 
-    weights = np.asarray(sensitivity["unitary_arm_weights"], dtype=np.float64)
-    if weights.size > 1 and bool(sensitivity.get("trim_shared_arms", False)):
+    if len(arm_weights) > 1 and bool(sensitivity.get("trim_shared_arms", False)):
         raise ValueError(
             f"{stage_name}: spectro_setpoint_trim solves one trim per chip arm; "
             "sensitivity pools the arms' trim photons (trim_shared_arms), which "
@@ -319,16 +375,22 @@ def spectro_trim(
             "sensitivity solved no trim to take it from."
         )
     f_hz = float(loop_bandwidth_hz if loop_bandwidth_hz is not None else sensitivity["trim_loop_bandwidth_hz"])
-    stellar_rate_hz, _ = _detector_stellar_and_static_leakage_rates_hz(state)
-    if stellar_rate_hz is None or stellar_rate_hz <= 0.0:
-        raise ValueError(f"{stage_name}: spectro_setpoint_trim needs the detector's stellar rate.")
     wavelengths_m = np.asarray(sensitivity["wavelengths_m"], dtype=np.float64)
     leakage = []
-    for weight, floor in zip(weights, floor_per_arm, strict=True):
+    for weight, floor, sky_hz in zip(arm_weights, floor_per_arm, sky_rate_hz_per_spectro_arm, strict=True):
+        sensed_hz = float(stellar_rate_hz) * throughput * float(weight)
+        if not sensed_hz > 0.0:
+            raise ValueError(
+                f"{stage_name}: the spectrograph trim's lock-in sees no starlight "
+                f"(stellar rate {stellar_rate_hz:.3g} Hz, spectrograph throughput "
+                f"{throughput:.3g}, arm share {float(weight):.3g})."
+            )
         budget = _solve_trim_fixed_point(
-            stellar_rate_hz=stellar_rate_hz * throughput * float(weight),
+            stellar_rate_hz=sensed_hz,
             base_floor_null=float(floor) - detection_share,
-            bg_trim_hz=throughput * sky_rate_hz_per_spectro_arm * n_spectro_ports / int(n),
+            bg_trim_hz=(throughput * float(sky_hz) + dark_rate_hz_per_spectro_arm)
+            * n_spectro_ports
+            / int(n),
             n_trim_modes=int(n),
             trim_loop_bandwidth_hz=f_hz,
             # Sensitivity's; it sets only the nm conversion, not the leak.
@@ -337,6 +399,7 @@ def spectro_trim(
         leakage.append(float(budget.bias_leakage) + float(budget.dither_leakage))
     return SpectroTrim(
         leakage_per_arm=tuple(leakage),
+        arm_weights=tuple(float(w) for w in arm_weights),
         detection_share=float(detection_share),
         n_trim_modes=int(n),
         loop_bandwidth_hz=f_hz,

@@ -5445,6 +5445,22 @@ def _recompute_matched_filter_with_background(
     }
 
 
+def _piston_only_fast_bandwidth_hz(
+    f_piston_fast_hz: float | None, piston_opd_static_fraction: float
+) -> float | None:
+    """The published fast bandwidth without a leakage-variance blend: the
+    tracker's fast common-piston bandwidth when part of the piston is static."""
+
+    if (
+        f_piston_fast_hz is not None
+        and math.isfinite(float(f_piston_fast_hz))
+        and float(f_piston_fast_hz) > 0.0
+        and piston_opd_static_fraction > 0.0
+    ):
+        return float(f_piston_fast_hz)
+    return None
+
+
 def _resolve_effective_bandwidth_split(
     *,
     params: Any,
@@ -6109,6 +6125,14 @@ def _detector_stellar_and_static_leakage_rates_hz(
     detector = _find_detector_component(state)
     if detector is None:
         return None, None
+    return _detector_payload_stellar_and_static_leakage_rates_hz(detector)
+
+
+def _detector_payload_stellar_and_static_leakage_rates_hz(
+    detector: Mapping[str, Any],
+) -> tuple[float | None, float | None]:
+    """``_detector_stellar_and_static_leakage_rates_hz`` of one detector payload."""
+
     # Physical (pre-saturation) rates: saturation is a readout limit, not a
     # statement about the stellar flux (review 2026-11-07 Issue 9).
     port_rates_hz = np.asarray(
@@ -7413,6 +7437,10 @@ class DetectionCurve(BaseStage):
                 separations_mas=separations_mas,
                 sigma_mas=pointing_jitter_rms_mas,
             ).T
+        # The effective floor the setpoint trim and dither are not in, under
+        # the same residual-starlight rule: what the characterization stages
+        # remove when the spectrograph port solves a trim of its own.
+        effective_null_without_setpoint_trim = float(base_effective_null)
         if residual_starlight_diagnostics["applied"]:
             effective_null_by_separation = _apply_residual_starlight_to_effective_null(
                 base_effective_null=effective_null_before_residual_starlight,
@@ -7425,6 +7453,15 @@ class DetectionCurve(BaseStage):
                     separations_mas=separations_mas,
                     scene_planet_separation_mas=state.scene.planet_separation_mas,
                 )
+            )
+            effective_null_without_setpoint_trim, _ = _effective_null_scalar_from_curve(
+                effective_null_curve=_apply_residual_starlight_to_effective_null(
+                    base_effective_null=float(base_effective_null),
+                    residual_profile=residual_starlight_profile,
+                    combine_mode=params.residual_starlight_combine_mode,
+                ),
+                separations_mas=separations_mas,
+                scene_planet_separation_mas=state.scene.planet_separation_mas,
             )
         else:
             effective_null_by_separation = np.full_like(
@@ -8055,6 +8092,9 @@ class DetectionCurve(BaseStage):
             # (~9e-5 at J=4 Keck).
             "realized_null_depth_kilo": float(mc.mean_null_depth_kilo),
             "effective_null_with_disk": float(effective_null),
+            "effective_null_with_disk_without_setpoint_trim": float(
+                effective_null_without_setpoint_trim
+            ),
             "effective_null_before_residual_starlight": (
                 float(effective_null_before_residual_starlight)
             ),
@@ -8141,15 +8181,8 @@ class DetectionCurve(BaseStage):
             "systematic_fast_bandwidth_hz": (
                 float(effective_bandwidth_split.fast_bandwidth_hz)
                 if effective_bandwidth_split is not None
-                else (
-                    float(resolved_f_piston_fast_hz)
-                    if (
-                        resolved_f_piston_fast_hz is not None
-                        and math.isfinite(float(resolved_f_piston_fast_hz))
-                        and float(resolved_f_piston_fast_hz) > 0.0
-                        and s_opd_clamped > 0.0
-                    )
-                    else None
+                else _piston_only_fast_bandwidth_hz(
+                    resolved_f_piston_fast_hz, s_opd_clamped
                 )
             ),
             "systematic_static_variance_fraction": float(

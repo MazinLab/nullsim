@@ -56,6 +56,7 @@ from nullsim.stages._static_field import power_normalized_factors
 from nullsim.stages.background.nayra_sky import _diffuse_port_routing
 from nullsim.stages.injection.grating_coupler import JITTER_TERMS
 from nullsim.stages.sensitivity.detection_curve import (
+    _detector_payload_stellar_and_static_leakage_rates_hz,
     _fiber_effective_bandwidths_from_chip,
     _piston_dc_leakage_static_fraction,
 )
@@ -403,6 +404,7 @@ class SpectroCharacterization(BaseStage):
         params = self.params_model
 
         sensitivity_name, sensitivity = _find_sensitivity_component(state)
+        detection_sensitivity = sensitivity
         if params.spectrograph == "mkid":
             detector_name, detector = _find_mkid_detector_component(state)
         else:
@@ -785,6 +787,7 @@ class SpectroCharacterization(BaseStage):
                 state,
                 sensitivity,
                 u_stack,
+                port_counts=(params.n_bright_ports, params.n_dark_ports, params.n_spectro_ports),
                 arms_share_chip=_arms_share_chip(
                     sensitivity, 1 if arms is None else len(arms.weights)
                 ),
@@ -794,7 +797,6 @@ class SpectroCharacterization(BaseStage):
             if params.tracking_mesh == "characterization"
             else None
         )
-        detection_sensitivity = sensitivity
         if tracking is not None:
             sensitivity = tracking.sensitivity
         planet_contrast = _require_scene_float(
@@ -1084,6 +1086,7 @@ class SpectroCharacterization(BaseStage):
             evaluate, u_stack, arms_for_combine, key_weights=key_weights,
         )
         metrics_without_trim, trim = metrics, None
+        _require_retuned_mc(params, metrics, self.type_name)
         if params.spectro_setpoint_trim:
             # The lock-in trims the leak it sees: solve it on this pass's
             # floors, then evaluate again with it in place of the detection
@@ -1093,11 +1096,24 @@ class SpectroCharacterization(BaseStage):
                 sensitivity=sensitivity,
                 metrics=metrics,
                 arm_static_leak=arm_static_leak,
+                arm_weights=np.ones(1) if arms_for_combine is None else arms_for_combine.weights,
                 detector=detector,
                 u_stack=u_stack,
                 spectro_idx=spectro_idx,
                 params=params,
-                throughput=_per_bin_optical_throughput(params),
+                throughput=_lockin_throughput(
+                    params,
+                    _awg_window(
+                        params,
+                        wl_design_m=wl_design_m,
+                        band_bandwidth_m=_resolve_band_bandwidth_m(
+                            wavelengths_m, params.band_bandwidth_um,
+                        ),
+                        wavelengths_m=wavelengths_m,
+                    )[2]
+                    if params.spectrograph == "awg"
+                    else 1.0,
+                ),
                 stage_name=self.type_name,
             )
             sensitivity = {**sensitivity, SPECTRO_TRIM_KEY: trim.leakage_per_arm}
@@ -1501,9 +1517,6 @@ class SpectroCharacterization(BaseStage):
                 detection_sensitivity=detection_sensitivity,
                 tracking=tracking,
                 trim=trim,
-                arm_weights=(
-                    np.ones(1) if arms_for_combine is None else arms_for_combine.weights
-                ),
             ),
             "spectro_band_static_leak_fraction": static_leak_fraction_for_rates,
             # Audit margin against the FULL detector grid, mirroring the
@@ -3289,9 +3302,18 @@ def _retuned_spectro_sky_per_arm_hz(
     stack as the newest chip.
     """
 
+    n_bins = int(u_stack.shape[2])
+    routing = _diffuse_port_routing(_with_retuned_chip(state, u_stack), n_bins)[0]
+    spectro_share = np.mean(routing[spectro_idx], axis=0)
+    return float(spectro_share @ _sky_per_input_per_bin_hz(background, n_bins))
+
+
+def _with_retuned_chip(state: SimulationState, u_stack: NDArray[np.complex128]) -> SimulationState:
+    """The state with the retuned stack as the newest chip, every PBS arm
+    deploying it, for the background stages' diffuse routing."""
+
     from nullsim.stages.background.nayra_sky import _latest_chip_transfer
 
-    n_bins = int(u_stack.shape[2])
     retuned_payload: dict[str, Any] = {"u_stack": u_stack}
     prev_chip = _latest_chip_transfer(state)
     if prev_chip is not None:
@@ -3311,15 +3333,12 @@ def _retuned_spectro_sky_per_arm_hz(
             retuned_payload["u_stack_per_arm"] = np.broadcast_to(
                 u_stack[np.newaxis], (int(amp_arr.shape[2]), *u_stack.shape)
             )
-    retuned = replace(
+    return replace(
         state,
         results=state.results.add_component(
             "chip.characterization_retune", retuned_payload,
         ),
     )
-    routing = _diffuse_port_routing(retuned, n_bins)[0]
-    spectro_share = np.mean(routing[spectro_idx], axis=0)
-    return float(spectro_share @ _sky_per_input_per_bin_hz(background, n_bins))
 
 
 def _sky_per_input_per_bin_hz(
@@ -4540,6 +4559,55 @@ def _mkid_spectrograph_payload(
     }
 
 
+def _awg_window(
+    params: Any,
+    *,
+    wl_design_m: float,
+    band_bandwidth_m: float,
+    wavelengths_m: NDArray[np.float64] | None,
+) -> tuple[float, float, float]:
+    """``(centre, band width, dispersed fraction)`` of the AWG: a window
+    disperses its own span, its centre and its share of the band. The share
+    scales the band-total rates as a flat spectrum would;
+    characterization.hdc_ccf redistributes them with the real shapes."""
+
+    band_lambda_m = wl_design_m
+    dispersed_fraction = params.awg_free_spectral_range_fraction
+    if params.awg_window_um is not None:
+        lo_m, hi_m = (float(v) * 1.0e-6 for v in params.awg_window_um)
+        # One set of detector edges gives both the validation span and the
+        # share's denominator.
+        if wavelengths_m is not None and np.size(wavelengths_m) > 1:
+            widths_m = _bandwidth_per_bin_um(tuple(float(w) for w in wavelengths_m))
+            band_lo_m = float(wavelengths_m[0] - 0.5 * widths_m[0])
+            band_hi_m = float(wavelengths_m[-1] + 0.5 * widths_m[-1])
+        else:
+            center_m = wl_design_m if wavelengths_m is None else float(np.ravel(wavelengths_m)[0])
+            band_lo_m = center_m - 0.5 * band_bandwidth_m
+            band_hi_m = center_m + 0.5 * band_bandwidth_m
+        if lo_m < band_lo_m * (1.0 - 1.0e-9) or hi_m > band_hi_m * (1.0 + 1.0e-9):
+            raise ValueError(
+                f"characterization.spectro awg_window_um {params.awg_window_um} "
+                f"lies outside the detector band [{band_lo_m * 1e6:.5g}, "
+                f"{band_hi_m * 1e6:.5g}] um."
+            )
+        band_lambda_m = 0.5 * (lo_m + hi_m)
+        band_bandwidth_m = band_hi_m - band_lo_m
+        # A full-grid window passes the tolerance above but can exceed 1 by
+        # roundoff, which the AWG model rejects.
+        dispersed_fraction = min((hi_m - lo_m) / band_bandwidth_m, 1.0)
+    return band_lambda_m, band_bandwidth_m, dispersed_fraction
+
+
+def _lockin_throughput(params: Any, dispersed_fraction: float = 1.0) -> float:
+    """Share of the spectro port's photons the spectrograph trim's lock-in
+    counts: those at the spectrograph's detector, behind its throughput and
+    its dispersed fraction (``broadband_through_awg`` only prices the
+    broadband SNR)."""
+
+    return float(params.awg_throughput) * float(dispersed_fraction)
+
+
 def _awg_spectrograph_payload(
     *,
     params: SpectroCharacterization.Params,
@@ -4567,34 +4635,12 @@ def _awg_spectrograph_payload(
         else _DEFAULT_AWG_RESOLVING_POWER
     )
     n_arms = max(int(n_pol_arms), 1)
-    # A window disperses its own span: its centre and its share of the band.
-    # The share scales the band-total rates as a flat spectrum would;
-    # characterization.hdc_ccf redistributes them with the real shapes.
-    band_lambda_m = wl_design_m
-    dispersed_fraction = params.awg_free_spectral_range_fraction
-    if params.awg_window_um is not None:
-        lo_m, hi_m = (float(v) * 1.0e-6 for v in params.awg_window_um)
-        # One set of detector edges gives both the validation span and the
-        # share's denominator.
-        if wavelengths_m is not None and np.size(wavelengths_m) > 1:
-            widths_m = _bandwidth_per_bin_um(tuple(float(w) for w in wavelengths_m))
-            band_lo_m = float(wavelengths_m[0] - 0.5 * widths_m[0])
-            band_hi_m = float(wavelengths_m[-1] + 0.5 * widths_m[-1])
-        else:
-            center_m = wl_design_m if wavelengths_m is None else float(np.ravel(wavelengths_m)[0])
-            band_lo_m = center_m - 0.5 * band_bandwidth_m
-            band_hi_m = center_m + 0.5 * band_bandwidth_m
-        if lo_m < band_lo_m * (1.0 - 1.0e-9) or hi_m > band_hi_m * (1.0 + 1.0e-9):
-            raise ValueError(
-                f"characterization.spectro awg_window_um {params.awg_window_um} "
-                f"lies outside the detector band [{band_lo_m * 1e6:.5g}, "
-                f"{band_hi_m * 1e6:.5g}] um."
-            )
-        band_lambda_m = 0.5 * (lo_m + hi_m)
-        band_bandwidth_m = band_hi_m - band_lo_m
-        # A full-grid window passes the tolerance above but can exceed 1 by
-        # roundoff, which the AWG model rejects.
-        dispersed_fraction = min((hi_m - lo_m) / band_bandwidth_m, 1.0)
+    band_lambda_m, band_bandwidth_m, dispersed_fraction = _awg_window(
+        params,
+        wl_design_m=wl_design_m,
+        band_bandwidth_m=band_bandwidth_m,
+        wavelengths_m=wavelengths_m,
+    )
     awg = awg_spectrum(
         planet_rate_total_hz=planet_signal_rate_hz,
         leakage_rate_total_hz=leakage_rate_hz,
@@ -5459,12 +5505,27 @@ def _detection_trim_spectro_share(
     )
 
 
+def _require_retuned_mc(params: Any, metrics: Mapping[str, Any], stage_name: str) -> None:
+    """Both options act through the retuned realized-null MC: its covariances,
+    its bandwidth legs, and its bias cross variance."""
+
+    if (params.tracking_mesh == "characterization" or params.spectro_setpoint_trim) and any(
+        d.get("mc_result") is None for d in metrics["realized_floor_details"]
+    ):
+        raise ValueError(
+            f"{stage_name}: tracking_mesh = 'characterization' and "
+            "spectro_setpoint_trim need the retuned realized-null MC, which did "
+            "not run (sensitivity's n_realizations_per_azimuth, or no MC inputs)."
+        )
+
+
 def _spectro_trim(
     *,
     state: SimulationState,
     sensitivity: dict[str, Any],
     metrics: Mapping[str, Any],
     arm_static_leak: Mapping[int, float],
+    arm_weights: NDArray[np.float64],
     detector: Mapping[str, Any],
     u_stack: NDArray[np.complex128],
     spectro_idx: NDArray[np.intp],
@@ -5473,30 +5534,69 @@ def _spectro_trim(
     stage_name: str,
 ) -> SpectroTrim:
     """The spectro port's own trim, solved on one evaluation's per-arm leak
-    (static plus realized floor, the detection trim's share still in it)."""
+    (static plus realized floor, the detection trim's share still in it), on
+    the stellar total of the stage's own detector, the arms' photon shares
+    (``arm_weights``), and each arm's sky through the retuned rows."""
 
     details = metrics["realized_floor_details"]
-    if any("bias_leakage" not in d for d in details):
-        raise ValueError(
-            f"{stage_name}: spectro_setpoint_trim needs the retuned realized-null "
-            "MC; sensitivity published no MC inputs for it."
-        )
-    _, sky_rate_hz_per_spectro_arm, _, _ = _spectro_sky_rate_hz(
-        state, detector, params.n_sky_background_hz, u_stack=u_stack, spectro_idx=spectro_idx,
-    )
+    stellar_rate_hz, _ = _detector_payload_stellar_and_static_leakage_rates_hz(detector)
+    if stellar_rate_hz is None:
+        raise ValueError(f"{stage_name}: spectro_setpoint_trim needs the detector's port rates.")
     return spectro_trim(
-        state=state,
         sensitivity=sensitivity,
+        stellar_rate_hz=stellar_rate_hz,
+        arm_weights=[float(w) for w in arm_weights],
         floor_per_arm=[arm_static_leak[a] + float(d["floor"]) for a, d in enumerate(details)],
         detection_share=_detection_trim_spectro_share(
             sensitivity, params.n_dark_ports, params.n_spectro_ports
         ),
-        sky_rate_hz_per_spectro_arm=float(sky_rate_hz_per_spectro_arm),
+        sky_rate_hz_per_spectro_arm=_spectro_sky_rate_hz_by_arm(
+            state, params.n_sky_background_hz, len(details),
+            u_stack=u_stack, spectro_idx=spectro_idx,
+        ),
+        dark_rate_hz_per_spectro_arm=float(params.n_dark_count_hz),
         n_spectro_ports=int(spectro_idx.size),
         throughput=throughput,
         n_trim_modes=params.spectro_n_trim_modes,
         loop_bandwidth_hz=params.spectro_trim_loop_bandwidth_hz,
         stage_name=stage_name,
+    )
+
+
+def _spectro_sky_rate_hz_by_arm(
+    state: SimulationState,
+    configured_rate_hz_per_port: float,
+    n_arms: int,
+    *,
+    u_stack: NDArray[np.complex128],
+    spectro_idx: NDArray[np.intp],
+) -> NDArray[np.float64]:
+    """``_spectro_sky_rate_hz``'s sky per arm, arm by arm: a background
+    routed through the retuned rows gives each PBS arm its own routing."""
+
+    sky_hz, source = _resolve_background_rate_hz_per_port(
+        state=state,
+        configured_rate_hz_per_port=configured_rate_hz_per_port,
+        port_kind="spectro",
+    )
+    background = state.results.components.get(source)
+    if not (isinstance(background, dict) and "sky_rate_hz_per_input_mode" in background):
+        return np.full(n_arms, float(sky_hz))
+    from nullsim.stages.background.nayra_sky import _diffuse_port_routing_with_arms
+
+    n_bins = int(u_stack.shape[2])
+    published_sky = float(background["sky_rate_hz_per_spectro_port"])
+    additive_hz = float(
+        background.get("background_rate_hz_per_spectro_port", published_sky)
+    ) - published_sky
+    routing = _diffuse_port_routing_with_arms(
+        _with_retuned_chip(state, u_stack), n_bins
+    )[3]  # (arms, outputs, bins)
+    if routing.shape[0] != n_arms:
+        routing = np.broadcast_to(routing.mean(axis=0), (n_arms, *routing.shape[1:]))
+    per_input = _sky_per_input_per_bin_hz(background, n_bins)
+    return np.array(
+        [float(np.mean(r[spectro_idx], axis=0) @ per_input) + additive_hz for r in routing]
     )
 
 
@@ -5507,7 +5607,6 @@ def _mesh_tracking_payload(
     detection_sensitivity: Mapping[str, Any],
     tracking: MeshTracking | None,
     trim: SpectroTrim | None,
-    arm_weights: NDArray[np.float64],
 ) -> dict[str, Any]:
     """Which tracking and trim the leak uses, and the tracker on each mesh."""
 
@@ -5533,7 +5632,9 @@ def _mesh_tracking_payload(
             None if trim is None else np.asarray(trim.leakage_per_arm, dtype=np.float64)
         ),
         "spectro_trim_leakage": (
-            None if trim is None else float(np.asarray(arm_weights) @ np.asarray(trim.leakage_per_arm))
+            None
+            if trim is None
+            else float(np.asarray(trim.arm_weights) @ np.asarray(trim.leakage_per_arm))
         ),
         "spectro_detection_trim_share": None if trim is None else trim.detection_share,
     }
@@ -5575,9 +5676,14 @@ def _detection_floor_override_extra(
     if effective_null is None or realized_null is None:
         return 0.0
     if without_setpoint_trim:
-        effective_null -= float(
-            _optional_float(sensitivity.get("null_setpoint_leakage")) or 0.0
-        ) + float(_optional_float(sensitivity.get("setpoint_dither_leakage")) or 0.0)
+        # The floor sensitivity would publish without its trim, under its
+        # residual-starlight rule (which can hide or replace the trim).
+        if "effective_null_with_disk_without_setpoint_trim" not in sensitivity:
+            raise ValueError(
+                "spectro_setpoint_trim needs sensitivity's "
+                "effective_null_with_disk_without_setpoint_trim."
+            )
+        effective_null = float(sensitivity["effective_null_with_disk_without_setpoint_trim"])
     return max(effective_null - disk_floor - realized_null, 0.0)
 
 

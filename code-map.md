@@ -144,7 +144,7 @@ Tests: `tests/config/test_loader.py`, `test_sweeps.py`, `test_hashes.py`.
   dotted-path `consumes`/`produces` validation, declared-order execution,
   timings/diagnostics/cache-hit tracking.
 - `nullsim/pipeline/cache.py` — content-addressed stage cache. Keys fold in
-  validated stage params, consumed state digest, a per-stage-family source
+  validated stage params, the full input-state digest, a per-stage-family source
   digest (shared core + the family's import closure; output and CLI code
   excluded), class/instance identity, RNG identity, package version, external
   dependencies, and cache version. Entries are pickles under
@@ -283,20 +283,32 @@ Contract notes (subtleties that are easy to get wrong):
   on the original state. Sensitivity's detection trim, MC seeds, and the
   amplitude servo stay the detection run's. Needs a true-rate tracker
   (`photon_kalman` or `tracker_qe`) and `ao_piston_residual_source =
-  "opd_budget"`. The chip-Fisher bounds amplify last-bit field differences
+  "opd_budget"`, the retuned realized-null MC, a square chip, and the
+  detection chip's and detector's port partition. Every tracker bandwidth the
+  blend falls back on is the rerun tracker's (the fiber `f_fiber_hz`, and the
+  piston-only fast bandwidth without a variance blend); an explicit override
+  stays. The replay assumes no stage between the chip and the detector
+  changes the field port by port, which published state cannot show. The
+  view's capped rates, saturation flags, and `photon_rates` stay the
+  detection run's. The chip-Fisher bounds amplify last-bit field differences
   about 1e5 times, so the path reproduces the detection tracker on the
   detection mesh to about 1e-10.
 - The spectro floor carries the detection setpoint trim and dither as the
   spectro share (`n_spectro / n_dark`) of `effective_null_with_disk` above
   the realized null plus disk floor (`_spectro_override_extra`), and the
-  detection bias in the cross variance (`_spectro_bias_leakage`).
+  detection bias in the cross variance (`_spectro_bias_leakage`). With the
+  port's own trim the share is taken of sensitivity's floor without its trim
+  instead (`effective_null_with_disk_without_setpoint_trim`, under its
+  residual-starlight rule, which can hide or replace the trim).
   `spectro_setpoint_trim` replaces both with the port's own trim per arm
   (`SPECTRO_TRIM_KEY` on the stage-local sensitivity copy), solved by
   `_solve_trim_fixed_point` on a first evaluation's static plus dynamic leak
-  less that share, the port's sky, and the stellar rate times the
-  spectrograph throughput (`_per_bin_optical_throughput` on spectro,
-  `_broadband_optical_throughput` on the curve); the stage then evaluates
-  again. Per-arm trims only.
+  less that share, each arm's sky through the retuned rows plus the dark
+  counts, and the stage detector's stellar total times the arm's photon
+  share and the lock-in throughput (`_lockin_throughput`: `awg_throughput`
+  times the AWG's dispersed fraction, on both stages, whatever
+  `broadband_through_awg`); the stage then evaluates again. Per-arm trims
+  only, and the realized-null MC is required.
 - Every stage or output that rebuilds input fields carries the product of
   the upstream `static_field_factor` components (`stages/_static_field.py`).
   The chip optimizers' `_require_field` multiplies them in relative to the

@@ -53,7 +53,9 @@ from nullsim.stages.characterization.spectro import (
     _RAD_PER_MAS,
     _arm_combined_with_index,
     _arms_share_chip,
+    _lockin_throughput,
     _mesh_tracking_payload,
+    _require_retuned_mc,
     _spectro_trim,
     _band_evaluated_spectro_metrics,
     _broadband_optical_throughput,
@@ -617,6 +619,7 @@ class CharacterizationDetectionCurve(BaseStage):
                     state,
                     sensitivity,
                     u_stack,
+                    port_counts=(params.n_bright_ports, params.n_dark_ports, params.n_spectro_ports),
                     arms_share_chip=_arms_share_chip(
                         sensitivity, 1 if arms is None else len(arms.weights)
                     ),
@@ -753,6 +756,7 @@ class CharacterizationDetectionCurve(BaseStage):
             )
             metrics = _arm_combined_with_index(evaluate, u_stack, arms_curve_combine)
             metrics_without_trim, trim = metrics, None
+            _require_retuned_mc(params, metrics, self.type_name)
             if params.spectro_setpoint_trim:
                 # As in characterization.spectro: solve the trim on this
                 # anchor's leak, then evaluate again with it.
@@ -761,11 +765,14 @@ class CharacterizationDetectionCurve(BaseStage):
                     sensitivity=anchor_sensitivity,
                     metrics=metrics,
                     arm_static_leak=arm_static_leak,
+                    arm_weights=(
+                        np.ones(1) if arms_curve_combine is None else arms_curve_combine.weights
+                    ),
                     detector=detector,
                     u_stack=u_stack,
                     spectro_idx=spectro_idx,
                     params=params,
-                    throughput=_broadband_optical_throughput(params),
+                    throughput=_lockin_throughput(params),
                     stage_name=self.type_name,
                 )
                 anchor_sensitivity = {
@@ -824,9 +831,6 @@ class CharacterizationDetectionCurve(BaseStage):
                     detection_sensitivity=sensitivity,
                     tracking=tracking,
                     trim=trim,
-                    arm_weights=(
-                        np.ones(1) if arms_curve_combine is None else arms_curve_combine.weights
-                    ),
                 )
             )
             # Sky through this anchor's retuned spectro rows (Issue 11).
@@ -1267,20 +1271,28 @@ def _anchor_mesh_tracking_payload(
     per_anchor: list[dict[str, Any]], leak_without_trim: np.ndarray
 ) -> dict[str, Any]:
     """spectro's tracking and trim keys, per anchor: settings once, values as
-    anchor arrays (the characterization-mesh tracker as a dict of them)."""
+    anchor arrays (the characterization-mesh tracker as a dict of them).
+    Missing numbers are NaN, never object arrays, which hash by address."""
 
     first = per_anchor[0]
     mesh = [a["tracker_characterization_mesh"] for a in per_anchor]
+
+    def column(values: list[Any]) -> Any:
+        if all(isinstance(v, str) for v in values):
+            return tuple(values)
+        if all(isinstance(v, (bool, np.bool_)) for v in values):
+            return np.array(values, dtype=bool)
+        return np.array([np.nan if v is None else float(v) for v in values], dtype=np.float64)
+
+    clipped = [a["tracker_rate_clipped"] for a in per_anchor]
     return {
         "tracking_mesh": first["tracking_mesh"],
         "tracker_detection_mesh": first["tracker_detection_mesh"],
         "anchor_tracker_characterization_mesh": (
-            None
-            if mesh[0] is None
-            else {key: np.array([m[key] for m in mesh]) for key in mesh[0]}
+            None if mesh[0] is None else {key: column([m[key] for m in mesh]) for key in mesh[0]}
         ),
-        "anchor_tracker_rate_clipped": np.array(
-            [bool(a["tracker_rate_clipped"]) for a in per_anchor]
+        "anchor_tracker_rate_clipped": (
+            None if any(c is None for c in clipped) else np.array(clipped, dtype=bool)
         ),
         "spectro_setpoint_trim": first["spectro_setpoint_trim"],
         **{
@@ -1295,7 +1307,12 @@ def _anchor_mesh_tracking_payload(
         "anchor_spectro_trim_leakage": (
             None
             if first["spectro_trim_leakage"] is None
-            else np.array([a["spectro_trim_leakage"] for a in per_anchor])
+            else np.array([a["spectro_trim_leakage"] for a in per_anchor], dtype=np.float64)
+        ),
+        "anchor_spectro_trim_leakage_per_arm": (
+            None
+            if first["spectro_trim_leakage_per_arm"] is None
+            else np.stack([a["spectro_trim_leakage_per_arm"] for a in per_anchor])
         ),
         "anchor_leak_fraction_without_trim": leak_without_trim.astype(np.float64, copy=True),
     }
