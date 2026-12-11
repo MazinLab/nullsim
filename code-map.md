@@ -287,9 +287,9 @@ Contract notes (subtleties that are easy to get wrong):
   detection chip's and detector's port partition. Every tracker bandwidth the
   blend falls back on is the rerun tracker's (the fiber `f_fiber_hz`, and the
   piston-only fast bandwidth without a variance blend); an explicit override
-  stays. The replay assumes no stage between the chip and the detector
-  changes the field port by port, which published state cannot show. The
-  view's capped rates, saturation flags, and `photon_rates` stay the
+  stays. The replay assumes no stage after the chip, up to this characterization stage, changes the field port by port, which published state cannot show. The
+  view's capped rates, per-port totals (`port_rates`,
+  `uncapped_port_rates`), saturation flags, and `photon_rates` stay the
   detection run's. The chip-Fisher bounds amplify last-bit field differences
   about 1e5 times, so the path reproduces the detection tracker on the
   detection mesh to about 1e-10.
@@ -303,12 +303,18 @@ Contract notes (subtleties that are easy to get wrong):
   `spectro_setpoint_trim` replaces both with the port's own trim per arm
   (`SPECTRO_TRIM_KEY` on the stage-local sensitivity copy), solved by
   `_solve_trim_fixed_point` on a first evaluation's static plus dynamic leak
-  less that share, each arm's sky through the retuned rows plus the dark
-  counts, and the stage detector's stellar total times the arm's photon
-  share and the lock-in throughput (`_lockin_throughput`: `awg_throughput`
-  times the AWG's dispersed fraction, on both stages, whatever
-  `broadband_through_awg`); the stage then evaluates again. Per-arm trims
-  only, and the realized-null MC is required.
+  less that share, each arm's sky through the retuned rows (one averaged
+  scalar per arm under `background.space_zodi`, an approximation) plus the
+  readout's dark counts (`_readout_dark_rate_hz_per_arm_port`: every read
+  pixel in every AWG bin, or the MKID `n_spectro_pixels`; one rate per arm
+  and port on the curve), and the stage detector's stellar counts per arm
+  (`_detector_arm_stellar_rates_hz`) times the lock-in throughput
+  (`_lockin_throughput`: `awg_throughput` times, on spectro, the AWG's
+  dispersed fraction; whatever `broadband_through_awg`). The curve has no
+  window settings, so the two stages agree for a full-band AWG and the
+  upgraded KILO configuration, not behind a windowed AWG. The stage then
+  evaluates again. Per-arm trims only, and the realized-null MC is
+  required.
 - Every stage or output that rebuilds input fields carries the product of
   the upstream `static_field_factor` components (`stages/_static_field.py`).
   The chip optimizers' `_require_field` multiplies them in relative to the

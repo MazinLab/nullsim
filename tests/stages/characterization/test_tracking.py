@@ -334,10 +334,19 @@ def test_curve_tracks_and_trims_each_anchor_on_its_own_mesh(_upstream, monkeypat
             state
         ).results.components["characterization.detection_curve"]
 
+    results: list[Any] = []
+    optimize = detection_curve_module.optimize_characterization
+
+    def keep(**kwargs: Any) -> Any:
+        results.append(optimize(**kwargs))
+        return results[-1]
+
+    monkeypatch.setattr(detection_curve_module, "optimize_characterization", keep)
     default = curve()
     tracked = curve(tracking_mesh="characterization")
     stacks_tracked = list(stacks)
     trimmed = curve(tracking_mesh="characterization", spectro_setpoint_trim=True)
+    retunes = results[-2:]
 
     assert len(stacks_tracked) == 2 and not np.allclose(stacks_tracked[0], stacks_tracked[1])
     published = tracked["anchor_tracker_characterization_mesh"]
@@ -362,6 +371,16 @@ def test_curve_tracks_and_trims_each_anchor_on_its_own_mesh(_upstream, monkeypat
         trimmed["anchor_spectro_trim_leakage"] - trimmed["spectro_detection_trim_share"],
         rtol=1e-9,
     )
+    # Each anchor alone, its retune frozen, gives the same science result: no
+    # anchor's tracking or trim drives another's.
+    for index, (separation, retune) in enumerate(zip(trimmed["separations_mas"], retunes, strict=True)):
+        monkeypatch.setattr(detection_curve_module, "optimize_characterization", lambda retune=retune, **_: retune)
+        alone = curve(
+            tracking_mesh="characterization", spectro_setpoint_trim=True, n_anchors=1,
+            separation_min_mas=float(separation), separation_max_mas=float(separation),
+        )
+        for key in ("spectro_leak_fraction_per_anchor", "snr_per_anchor", "anchor_spectro_trim_leakage"):
+            assert alone[key][0] == pytest.approx(trimmed[key][index], rel=1e-12), key
 
 
 def test_sensitivity_publishes_its_floor_without_the_trim_under_every_combine_rule(_upstream) -> None:
@@ -454,3 +473,91 @@ def test_tracking_refuses_a_detector_without_a_count_model(_upstream) -> None:
             _PORT_COUNTS,
             "test",
         )
+
+
+def test_detection_summary_takes_a_piston_rms_per_mode_with_both_options_off(_upstream) -> None:
+    state, char, _, tmp = _upstream
+    sensitivity = dict(state.results.components["sensitivity.detection_curve"])
+    vector = _with_component(
+        state,
+        "sensitivity.detection_curve",
+        {**sensitivity, "ao_piston_opd_rms_per_sub_m": np.full(4, float(sensitivity["ao_piston_opd_rms_per_sub_m"]))},
+    )
+    spectro = _spectro(vector, char, tmp)
+    assert spectro["tracker_detection_mesh"]["piston_rms_per_mode_m"].shape == (4,)
+    params = {k: v for k, v in char.items() if k in CharacterizationDetectionCurve.Params.model_fields}
+    CharacterizationDetectionCurve(
+        params | {"n_anchors": 1, "separation_min_mas": 50.0, "separation_max_mas": 50.0}, _context(tmp)
+    ).apply(vector)
+
+
+def test_spectro_trim_is_wired_to_the_stage_detector_sky_and_readout(_upstream, monkeypatch) -> None:
+    state, char, _, tmp = _upstream
+    seen: list[dict[str, Any]] = []
+    solve = spectro_module.spectro_trim
+
+    def recording(**kwargs: Any) -> Any:
+        seen.append(kwargs)
+        return solve(**kwargs)
+
+    monkeypatch.setattr(spectro_module, "spectro_trim", recording)
+    options = {"spectro_setpoint_trim": True, "n_dark_count_hz": 1.0e3, "n_spectro_pixels": 4}
+    out = _spectro(state, char, tmp, **options)
+    wiring = seen[-1]
+    detector = state.results.components["detector.mkid"]
+    per_arm = np.asarray(detector["uncapped_port_rates"]).reshape(-1, 2).sum(axis=0)
+    assert wiring["stellar_rate_hz"] == pytest.approx(per_arm.sum(), rel=1e-12)
+    np.testing.assert_allclose(wiring["arm_weights"], per_arm / per_arm.sum(), rtol=1e-12)
+    np.testing.assert_allclose(out["spectro_trim_arm_stellar_shares"], per_arm / per_arm.sum(), rtol=1e-12)
+    # Every read pixel in every AWG bin, as the AWG payload charges it.
+    assert wiring["dark_rate_hz_per_spectro_arm"] == 1.0e3 * 4 * out["awg_n_bins"]
+    assert out["awg"]["total_dark_rate_hz_across_bins"] == pytest.approx(
+        2 * wiring["dark_rate_hz_per_spectro_arm"], rel=1e-12
+    )
+    assert np.mean(wiring["sky_rate_hz_per_spectro_arm"]) == pytest.approx(
+        out["sky_rate_hz_per_spectro_arm"], rel=1e-12
+    )
+    assert wiring["throughput"] == char["awg_throughput"]
+    darker = _spectro(state, char, tmp, **{**options, "n_spectro_pixels": 16})
+    assert np.all(darker["spectro_trim_leakage_per_arm"] > out["spectro_trim_leakage_per_arm"])
+
+
+def test_spectro_trim_refuses_a_legacy_sensitivity_payload(_upstream) -> None:
+    state, char, _, tmp = _upstream
+    sensitivity = {
+        k: v
+        for k, v in state.results.components["sensitivity.detection_curve"].items()
+        if k not in ("effective_null_with_disk_without_setpoint_trim", "realized_null_depth")
+    }
+    legacy = _with_component(state, "sensitivity.detection_curve", sensitivity)
+    with pytest.raises(ValueError, match="effective_null_with_disk_without_setpoint_trim"):
+        _spectro(legacy, char, tmp, spectro_setpoint_trim=True)
+
+
+def test_curve_tracker_columns_hash_alike_without_a_fiber_crlb() -> None:
+    from nullsim.pipeline._canonical import canonical_digest
+
+    def anchor(crlb: float | None) -> dict[str, Any]:
+        summary = {key: 1.0 for key in TRACKER_SUMMARY_KEYS} | {
+            "fiber_crlb_m_sqrt_s": crlb, "tracker_rate_clipped": False,
+            "tracker_rate_source": "on_axis", "piston_rms_per_mode_m": 1.0e-9,
+        }
+        return {
+            "tracking_mesh": "characterization", "tracker_detection_mesh": None,
+            "tracker_characterization_mesh": summary, "tracker_rate_clipped": False,
+            "spectro_setpoint_trim": False, "spectro_n_trim_modes": None,
+            "spectro_trim_loop_bandwidth_hz": None, "spectro_trim_throughput": None,
+            "spectro_detection_trim_share": None, "spectro_trim_leakage": None,
+            "spectro_trim_leakage_per_arm": None,
+        }
+
+    def build() -> dict[str, Any]:
+        return detection_curve_module._anchor_mesh_tracking_payload(
+            [anchor(None), anchor(2.0e-11)], np.zeros(2)
+        )
+
+    first, second = build(), build()
+    column = first["anchor_tracker_characterization_mesh"]["fiber_crlb_m_sqrt_s"]
+    assert column.dtype == np.float64 and np.isnan(column[0])
+    assert first["anchor_tracker_characterization_mesh"]["tracker_rate_source"] == ("on_axis", "on_axis")
+    assert canonical_digest(first) == canonical_digest(second)

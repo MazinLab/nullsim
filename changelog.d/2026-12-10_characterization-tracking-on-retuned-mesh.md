@@ -21,19 +21,26 @@ New, on `characterization.spectro` and `characterization.detection_curve`
   (`photon_kalman` or `tracker_qe`), `ao_piston_residual_source =
   "opd_budget"`, the realized-null MC, a square chip, the detection chip's
   port partition, and star-centered pointing without `chromatic_piston`. It
-  replays the field at the chip outputs as the detector saw it, so it
-  assumes no stage between the chip and the detector changes the field port
-  by port.
+  replays the field the characterization stage sees as the chip's outputs,
+  so it assumes no stage after the chip, up to this characterization stage, changes the field port by port.
 - `spectro_setpoint_trim` (default false), `spectro_n_trim_modes` and
   `spectro_trim_loop_bandwidth_hz` (default sensitivity's `n_trim_modes` and
   `trim_loop_bandwidth_hz`). The spectrograph port's own 1f trim and dither,
-  solved with sensitivity's fixed point on each arm's leak, photon share of
-  the stage's detector total, and sky, replace the detection trim's share in
-  the mean and in the bias cross variance. The lock-in counts at the
-  spectrograph's detector: the port's stellar and sky photons behind
-  `awg_throughput` and the AWG's dispersed fraction (`awg_window_um`,
-  `awg_free_spectral_range_fraction`), the same rule on both stages and
-  independent of `broadband_through_awg`, plus the detector's dark counts.
+  solved with sensitivity's fixed point on each arm's leak, share of the
+  stage detector's stellar counts, and sky, replace the detection trim's
+  share in the mean and in the bias cross variance. The lock-in counts at
+  the spectrograph's detector, independent of `broadband_through_awg`: the
+  port's stellar and sky photons behind `awg_throughput` and, on
+  `characterization.spectro`, the AWG's dispersed fraction (`awg_window_um`,
+  `awg_free_spectral_range_fraction`), plus the dark counts of every pixel
+  its readout reads (every read pixel in every AWG bin, or the MKID
+  readout's `n_spectro_pixels`). The curve has no window settings: it counts
+  the whole band behind `awg_throughput` with the broadband readout's dark
+  rate, so the two stages agree for a full-band AWG (and the upgraded KILO
+  configuration) but count different photons behind a windowed one. Under
+  `background.space_zodi`, which publishes one spectro background averaged
+  over arms and outputs, the independent arm trims get equal backgrounds, an
+  approximation.
   The trim is a static offset: no dither waveform, no time variation of the
   held setpoint, no planet shot noise in its budget. It is refused without
   the realized-null MC, under `trim_shared_arms`, with planet pointing, and

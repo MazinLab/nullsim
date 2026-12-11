@@ -40,6 +40,7 @@ from nullsim.physics.realized_null import (
 from nullsim.physics.ruilier_cassaing import angular_coupling_factor
 from nullsim.physics.spectroscopy import (
     AWGSpectrum,
+    awg_bin_count,
     awg_spectrum,
     max_spectral_resolution,
     per_bin_snr,
@@ -56,7 +57,6 @@ from nullsim.stages._static_field import power_normalized_factors
 from nullsim.stages.background.nayra_sky import _diffuse_port_routing
 from nullsim.stages.injection.grating_coupler import JITTER_TERMS
 from nullsim.stages.sensitivity.detection_curve import (
-    _detector_payload_stellar_and_static_leakage_rates_hz,
     _fiber_effective_bandwidths_from_chip,
     _piston_dc_leakage_static_fraction,
 )
@@ -1096,7 +1096,6 @@ class SpectroCharacterization(BaseStage):
                 sensitivity=sensitivity,
                 metrics=metrics,
                 arm_static_leak=arm_static_leak,
-                arm_weights=np.ones(1) if arms_for_combine is None else arms_for_combine.weights,
                 detector=detector,
                 u_stack=u_stack,
                 spectro_idx=spectro_idx,
@@ -1113,6 +1112,9 @@ class SpectroCharacterization(BaseStage):
                     )[2]
                     if params.spectrograph == "awg"
                     else 1.0,
+                ),
+                dark_rate_hz_per_arm_port=_readout_dark_rate_hz_per_arm_port(
+                    params, wl_design_m=wl_design_m, wavelengths_m=wavelengths_m,
                 ),
                 stage_name=self.type_name,
             )
@@ -1517,6 +1519,9 @@ class SpectroCharacterization(BaseStage):
                 detection_sensitivity=detection_sensitivity,
                 tracking=tracking,
                 trim=trim,
+                combine_weights=(
+                    np.ones(1) if arms_for_combine is None else arms_for_combine.weights
+                ),
             ),
             "spectro_band_static_leak_fraction": static_leak_fraction_for_rates,
             # Audit margin against the FULL detector grid, mirroring the
@@ -5525,27 +5530,27 @@ def _spectro_trim(
     sensitivity: dict[str, Any],
     metrics: Mapping[str, Any],
     arm_static_leak: Mapping[int, float],
-    arm_weights: NDArray[np.float64],
     detector: Mapping[str, Any],
     u_stack: NDArray[np.complex128],
     spectro_idx: NDArray[np.intp],
     params: Any,
     throughput: float,
+    dark_rate_hz_per_arm_port: float,
     stage_name: str,
 ) -> SpectroTrim:
     """The spectro port's own trim, solved on one evaluation's per-arm leak
     (static plus realized floor, the detection trim's share still in it), on
-    the stellar total of the stage's own detector, the arms' photon shares
-    (``arm_weights``), and each arm's sky through the retuned rows."""
+    the stellar counts of the stage's own detector (its total and each arm's
+    share), each arm's sky through the retuned rows, and the readout's dark
+    counts."""
 
     details = metrics["realized_floor_details"]
-    stellar_rate_hz, _ = _detector_payload_stellar_and_static_leakage_rates_hz(detector)
-    if stellar_rate_hz is None:
-        raise ValueError(f"{stage_name}: spectro_setpoint_trim needs the detector's port rates.")
+    arm_rates_hz = _detector_arm_stellar_rates_hz(detector, len(details), stage_name)
+    stellar_rate_hz = float(np.sum(arm_rates_hz))
     return spectro_trim(
         sensitivity=sensitivity,
         stellar_rate_hz=stellar_rate_hz,
-        arm_weights=[float(w) for w in arm_weights],
+        arm_weights=[float(r) / stellar_rate_hz if stellar_rate_hz > 0.0 else 0.0 for r in arm_rates_hz],
         floor_per_arm=[arm_static_leak[a] + float(d["floor"]) for a, d in enumerate(details)],
         detection_share=_detection_trim_spectro_share(
             sensitivity, params.n_dark_ports, params.n_spectro_ports
@@ -5554,12 +5559,58 @@ def _spectro_trim(
             state, params.n_sky_background_hz, len(details),
             u_stack=u_stack, spectro_idx=spectro_idx,
         ),
-        dark_rate_hz_per_spectro_arm=float(params.n_dark_count_hz),
+        dark_rate_hz_per_spectro_arm=float(dark_rate_hz_per_arm_port),
         n_spectro_ports=int(spectro_idx.size),
         throughput=throughput,
         n_trim_modes=params.spectro_n_trim_modes,
         loop_bandwidth_hz=params.spectro_trim_loop_bandwidth_hz,
         stage_name=stage_name,
+    )
+
+
+def _detector_arm_stellar_rates_hz(
+    detector: Mapping[str, Any], n_arms: int, stage_name: str
+) -> NDArray[np.float64]:
+    """The detected stellar rate per chip arm on one detector payload: its
+    uncapped (else its, unsaturated) port rates summed over every port of the
+    arm, the ports being mode-major with the arms interleaved."""
+
+    rates = np.asarray(detector.get("uncapped_port_rates", detector["port_rates"]), dtype=np.float64)
+    n_detector_arms = max(int(detector.get("n_pol_arms") or 1), 1)
+    if n_detector_arms != int(n_arms) or rates.size % n_detector_arms:
+        raise ValueError(
+            f"{stage_name}: the detector resolves {n_detector_arms} arms; the "
+            f"chip deploys {n_arms}."
+        )
+    return rates.reshape(-1, n_detector_arms).sum(axis=0)
+
+
+def _readout_dark_rate_hz_per_arm_port(
+    params: Any, *, wl_design_m: float, wavelengths_m: NDArray[np.float64]
+) -> float:
+    """Dark counts of the pixels that read one spectro port in one arm: every
+    read pixel in every collected AWG bin, or the MKID readout's
+    ``n_spectro_pixels``."""
+
+    pixels = float(params.n_dark_count_hz) * int(params.n_spectro_pixels)
+    if params.spectrograph != "awg":
+        return pixels
+    band_lambda_m, band_bandwidth_m, fraction = _awg_window(
+        params,
+        wl_design_m=wl_design_m,
+        band_bandwidth_m=_resolve_band_bandwidth_m(wavelengths_m, params.band_bandwidth_um),
+        wavelengths_m=wavelengths_m,
+    )
+    return pixels * awg_bin_count(
+        resolving_power=(
+            float(params.awg_resolving_power)
+            if params.awg_resolving_power is not None
+            else _DEFAULT_AWG_RESOLVING_POWER
+        ),
+        band_lambda_m=band_lambda_m,
+        band_bandwidth_m=band_bandwidth_m,
+        free_spectral_range_fraction=fraction,
+        pixels_per_resolution_element=params.awg_pixels_per_resolution_element,
     )
 
 
@@ -5607,8 +5658,10 @@ def _mesh_tracking_payload(
     detection_sensitivity: Mapping[str, Any],
     tracking: MeshTracking | None,
     trim: SpectroTrim | None,
+    combine_weights: NDArray[np.float64],
 ) -> dict[str, Any]:
-    """Which tracking and trim the leak uses, and the tracker on each mesh."""
+    """Which tracking and trim the leak uses, and the tracker on each mesh.
+    The combined trim is weighted as the arms' floors are combined."""
 
     detection = next(
         (
@@ -5634,7 +5687,10 @@ def _mesh_tracking_payload(
         "spectro_trim_leakage": (
             None
             if trim is None
-            else float(np.asarray(trim.arm_weights) @ np.asarray(trim.leakage_per_arm))
+            else float(np.asarray(combine_weights) @ np.asarray(trim.leakage_per_arm))
+        ),
+        "spectro_trim_arm_stellar_shares": (
+            None if trim is None else np.asarray(trim.arm_weights, dtype=np.float64)
         ),
         "spectro_detection_trim_share": None if trim is None else trim.detection_share,
     }
@@ -5670,6 +5726,12 @@ def _spectro_bias_leakage(
 def _detection_floor_override_extra(
     sensitivity: dict[str, Any], *, without_setpoint_trim: bool = False
 ) -> float:
+    if without_setpoint_trim and "effective_null_with_disk_without_setpoint_trim" not in sensitivity:
+        # Checked first: a legacy payload must not run with a zero share.
+        raise ValueError(
+            "spectro_setpoint_trim needs sensitivity's "
+            "effective_null_with_disk_without_setpoint_trim."
+        )
     realized_null = _optional_float(sensitivity.get("realized_null_depth"))
     disk_floor = _optional_float(sensitivity.get("disk_null_floor")) or 0.0
     effective_null = _optional_float(sensitivity.get("effective_null_with_disk"))
@@ -5678,11 +5740,6 @@ def _detection_floor_override_extra(
     if without_setpoint_trim:
         # The floor sensitivity would publish without its trim, under its
         # residual-starlight rule (which can hide or replace the trim).
-        if "effective_null_with_disk_without_setpoint_trim" not in sensitivity:
-            raise ValueError(
-                "spectro_setpoint_trim needs sensitivity's "
-                "effective_null_with_disk_without_setpoint_trim."
-            )
         effective_null = float(sensitivity["effective_null_with_disk_without_setpoint_trim"])
     return max(effective_null - disk_floor - realized_null, 0.0)
 

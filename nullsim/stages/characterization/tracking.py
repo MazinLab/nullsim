@@ -80,10 +80,9 @@ class MeshTrackingParams(BaseModel):
     """The options of this module, on both characterization stages.
 
     ``tracking_mesh = "characterization"`` tracks fringes on the retuned mesh
-    (each anchor's own on the curve stage). It replays the field at the chip's
-    outputs as the detector saw it, so it assumes no stage between the chip
-    and the detector changes the field port by port; the pipeline cannot
-    check that. It needs the realized-null MC, a square chip, and the same
+    (each anchor's own on the curve stage). It replays the field the
+    characterization stage sees as the chip's outputs, so it assumes
+    no stage after the chip, up to this characterization stage, changes the field port by port; the pipeline cannot check that. It needs the realized-null MC, a square chip, and the same
     port partition as the detection chip. ``spectro_setpoint_trim`` gives the
     spectrograph port its own trim (star-centered pointing without the
     chromatic piston, per-arm trims, the realized-null MC);
@@ -149,9 +148,13 @@ def tracker_summary(tracker: Mapping[str, Any], sensitivity: Mapping[str, Any]) 
     sensitivity's MC draws from them."""
 
     rms = sensitivity.get("ao_piston_opd_rms_per_sub_m")
+    if rms is not None:
+        # A scalar or one RMS per mode, as the realized-null MC reads it.
+        rms = np.asarray(rms, dtype=np.float64)
+        rms = float(rms) if rms.ndim == 0 else rms.copy()
     return {
         **{key: tracker.get(key) for key in TRACKER_SUMMARY_KEYS},
-        "piston_rms_per_mode_m": None if rms is None else float(rms),
+        "piston_rms_per_mode_m": rms,
     }
 
 
@@ -169,8 +172,10 @@ def deployed_state(
     chip whose outputs reach the detector unchanged), and the detector's
     true-wavelength rates are those outputs through its count model, before
     and (``uncapped_port_rate_hz_per_wavelength``) after any MKID energy
-    response. Capped rates, saturation flags, and ``state.photon_rates`` stay
-    the detection run's: a true-rate tracker reads only their port labels.
+    response. Capped rates, the per-port totals (``port_rates``,
+    ``uncapped_port_rates``), saturation flags, and ``state.photon_rates``
+    stay the detection run's: a true-rate tracker reads only their port
+    labels.
     ``port_counts`` is the stage's (bright, dark, spectro) partition, which
     must be the detection chip's and detector's.
     """
@@ -352,9 +357,10 @@ def spectro_trim(
 
     The lock-in counts at the spectrograph's detector: ``throughput`` (the
     spectrograph's, times its dispersed fraction) scales the port's stellar
-    and sky photons, and the detector's dark counts there add to the
-    background unscaled. ``stellar_rate_hz`` is the detected stellar total,
-    ``arm_weights`` each arm's photon share of it. ``floor_per_arm`` is each
+    and sky photons, and the dark counts of the pixels the readout reads for
+    one port and arm (``dark_rate_hz_per_spectro_arm``) add to the background
+    unscaled. ``stellar_rate_hz`` is the detected stellar total,
+    ``arm_weights`` each arm's share of it. ``floor_per_arm`` is each
     arm's static plus dynamic spectro leak with the detection trim's share
     (``detection_share``) still in it; the lock-in sees the leak without any
     trim and the fixed point adds its own. Each arm is solved on its own

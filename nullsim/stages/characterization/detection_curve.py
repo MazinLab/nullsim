@@ -228,6 +228,11 @@ class CharacterizationDetectionCurve(BaseStage):
         # As in characterization.spectro: with broadband_through_awg every
         # optical term of each anchor's SNR and contrast carries
         # awg_throughput; dark counts do not. Set both as on that stage.
+        # The curve has no AWG window settings, so its spectro_setpoint_trim
+        # lock-in counts the whole band behind awg_throughput, with the
+        # broadband readout's one dark rate per arm and port. It agrees with
+        # characterization.spectro's for a full-band AWG (and the upgraded
+        # KILO configuration), not for a windowed one.
         awg_throughput: float = PydanticField(default=1.0, ge=0.0, le=1.0)
         broadband_through_awg: bool = False
 
@@ -765,14 +770,15 @@ class CharacterizationDetectionCurve(BaseStage):
                     sensitivity=anchor_sensitivity,
                     metrics=metrics,
                     arm_static_leak=arm_static_leak,
-                    arm_weights=(
-                        np.ones(1) if arms_curve_combine is None else arms_curve_combine.weights
-                    ),
                     detector=detector,
                     u_stack=u_stack,
                     spectro_idx=spectro_idx,
                     params=params,
+                    # The curve has no AWG window settings: its lock-in
+                    # counts the whole band behind awg_throughput, on the
+                    # broadband readout's one dark rate per arm and port.
                     throughput=_lockin_throughput(params),
+                    dark_rate_hz_per_arm_port=float(params.n_dark_count_hz),
                     stage_name=self.type_name,
                 )
                 anchor_sensitivity = {
@@ -831,6 +837,9 @@ class CharacterizationDetectionCurve(BaseStage):
                     detection_sensitivity=sensitivity,
                     tracking=tracking,
                     trim=trim,
+                    combine_weights=(
+                        np.ones(1) if arms_curve_combine is None else arms_curve_combine.weights
+                    ),
                 )
             )
             # Sky through this anchor's retuned spectro rows (Issue 11).
