@@ -76,6 +76,8 @@ from nullsim.stages.characterization.spectro import (
     _spectro_sky_rate_hz,
     _static_arm_factors,
     _tracker_field,
+    _tracker_source,
+    _uses_tracker_source,
     _wavelength_indices,
     _weighted_combine,
     _with_static_factor,
@@ -169,6 +171,11 @@ class CharacterizationDetectionCurve(BaseStage):
             gt=0.0,
         )
         tracker_observability_eps: float = PydanticField(default=1.0e-12, gt=0.0)
+        # As on characterization.spectro: any non-default value evaluates the
+        # tracker terms as chip_optimization.torch does (torch only).
+        observability_source: Literal["on_axis", "disk"] = "on_axis"
+        tracker_observability_n_spectral_channels: int = PydanticField(default=1, ge=0)
+        tracker_observability_grouped_channels: bool = False
         target_snr: float = PydanticField(default=5.0, gt=0.0)
         band: str = "J"
         band_bandwidth_um: float | None = PydanticField(default=None, gt=0.0)
@@ -373,6 +380,18 @@ class CharacterizationDetectionCurve(BaseStage):
             or params.tracker_observability_crlb_weight > 0.0
             or params.tracker_observability_crlb_constraint_nm is not None
         )
+        tracker_source = (
+            _tracker_source(
+                state,
+                params,
+                wavelengths_m=wavelengths_m,
+                design_index=design_index,
+                stage=self.type_name,
+            )
+            if tracker_active and _uses_tracker_source(params)
+            else None
+        )
+        legacy_tracker = tracker_active and tracker_source is None
         initial_params = _initial_params(state, params)
         anchor_initial_params = initial_params
 
@@ -427,6 +446,7 @@ class CharacterizationDetectionCurve(BaseStage):
             np.nan,
             dtype=np.float64,
         )
+        tracker_min_singular_per = np.full(params.n_anchors, np.nan, dtype=np.float64)
         on_axis_null_per_wavelength = np.empty(
             (params.n_anchors, wavelengths_m.size),
             dtype=np.float64,
@@ -541,10 +561,11 @@ class CharacterizationDetectionCurve(BaseStage):
                 ),
                 tracker_field=(
                     _tracker_field(base_amplitudes, arms, design_index)
-                    if tracker_active
+                    if legacy_tracker
                     else None
                 ),
-                tracker_wavelength_m=wl_design_m if tracker_active else None,
+                tracker_wavelength_m=wl_design_m if legacy_tracker else None,
+                tracker_source=tracker_source,
                 tracker_observability_weight=params.tracker_observability_weight,
                 tracker_observability_min_singular_per_nm=(
                     params.tracker_observability_min_singular_per_nm
@@ -869,6 +890,10 @@ class CharacterizationDetectionCurve(BaseStage):
             full_band_constraint_margin_per[index] = band_constraint_margin
             if result.tracker_crlb_rms_nm is not None:
                 tracker_crlb_rms_nm_per[index] = float(result.tracker_crlb_rms_nm)
+            if result.tracker_singular_values_per_nm is not None:
+                tracker_min_singular_per[index] = float(
+                    np.min(result.tracker_singular_values_per_nm)
+                )
             if result.optimization_success and np.all(np.isfinite(result.params)):
                 anchor_initial_params = (np.asarray(result.params, dtype=np.float64),)
             on_axis_null_per_wavelength[index] = np.asarray(
@@ -1043,6 +1068,14 @@ class CharacterizationDetectionCurve(BaseStage):
             "tracker_crlb_rms_nm_per_anchor": tracker_crlb_rms_nm_per.astype(
                 np.float64,
                 copy=True,
+            ),
+            "tracker_min_singular_per_nm_per_anchor": tracker_min_singular_per,
+            "observability_source": params.observability_source,
+            "tracker_observability_n_spectral_channels": int(
+                params.tracker_observability_n_spectral_channels
+            ),
+            "tracker_observability_grouped_channels": bool(
+                params.tracker_observability_grouped_channels
             ),
             "tracker_observability_crlb_constraint_nm": (
                 None

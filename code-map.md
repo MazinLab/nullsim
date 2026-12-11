@@ -390,6 +390,29 @@ Contract notes (subtleties that are easy to get wrong):
   rows to the on-axis total power, and then applies the per-group cap to the
   disk's counts and Jacobian rows. Neither path floors row variances at one
   count as the audit stage does.
+- Tracker term of the characterization retune. Both characterization stages
+  take `observability_source`, `tracker_observability_n_spectral_channels`
+  (default 1), and `tracker_observability_grouped_channels` with the torch
+  chip optimizer's names. The defaults keep the legacy term: the design bin,
+  the stage's own on-axis field (`_tracker_field`, power-normalized arms,
+  not the optimizer's units), delay states averaged. Any other value builds a
+  `physics.characterization.TrackerSource` (`spectro._tracker_source`) from
+  the star fields `chip_optimization.torch` publishes
+  (`optimization_star_input_fields`, `(S, M, W, P)` on the detector grid,
+  with `optimization_star_input_wavelengths_um`), because the chip stage has
+  already replaced `state.field` with its outputs. Under `"disk"` those
+  fields become disk-coherence rows on the optimizer's published
+  `optimization_disk_coherence_grid`. Grouped channels split every detector
+  bin into `n` contiguous groups; ungrouped, `n` representative bins, or
+  the design bin for `n = 1` (the detection optimizer takes its optimizer
+  grid's middle bin there). `optimize_torch` then evaluates the detection
+  optimizer's own helpers (`_tracker_worst_state_losses_torch`,
+  `_tracker_per_state_singular_values_torch`) on the chromatic chip at each
+  source wavelength: worst state for hinge, CRLB, and the published values,
+  CRLB the largest over states, so a floor in nm^-1 means the same in both
+  optimizers. `characterization_torch.tracker_singular_values_per_state`
+  gives those values for any deployed stack. The scipy backend and
+  `pointing = "planet"` refuse the options.
 - `kernel_basis = "disk_coherence"` (both chip optimizers): the stellar rows
   are an exact factor of the scene star's disk coherence matrix at every
   optimizer wavelength and arm (`physics.characterization.disk_coherence_rows`,
@@ -483,7 +506,7 @@ pinning rationale live in `tests/physics/notes/*.md`.
 | `hdc.py` | High dispersion coronagraphy matched-filter CCF budget: channelization, template weights, self-subtraction (global and per island), the RV scan (`ccf_rv_scan`) with its grid-wide localization verdict under a modeled residual leak, and the inverse solve `ccf_contrast_at_target_snr` (faintest contrast reaching a target SNR). |
 | `pdi.py` | Polarimetric differential imaging SNR primitives. |
 | `characterization.py` | Known-position chip optimization for spectro mode (`optimize_characterization`, whose results carry `candidate_valid`, everything but the null margin). Piston-averaged port power (`piston_averaged_port_power`, `mode_piston_opd_covariance_m2`). Stellar disk: `spectro_disk_leak` integrates the cached disk coherence matrix, `disk_coherence_rows` factors it into at most `n_modes` optimizer rows per wavelength, and the quadrature checks are `disk_quadrature_excess` (one refinement per axis), `disk_quadrature_for_tolerance` (refine until it passes), and `disk_pa_aliasing_bound` (fringe-only angle bound, blind to sector coupling harmonics). |
-| `characterization_torch.py` | Torch backend for characterization optimization: one memoized forward per SLSQP point serves objective, constraint, and their gradients. Independent starts in a persistent spawn pool (`n_workers`), discarded on any start failure. |
+| `characterization_torch.py` | Torch backend for characterization optimization: one memoized forward per SLSQP point serves objective, constraint, and their gradients. Independent starts in a persistent spawn pool (`n_workers`), discarded on any start failure. With a `TrackerSource` the tracker terms are the detection optimizer's (`tracker_singular_values_per_state`). |
 | `matched_filter.py` | Whitened multi-port spectral matched filter and nuisance-projected SNR (thin SVD). Diagnostics only: no published SNR uses them. |
 | `imaging.py` | Aperture-synthesis image reconstruction: beam patterns, photon-count observations, SNR maps, NNLS. |
 | `fringe_observability.py` | Piston/amplitude observability primitives: response matrices, SVD/CRLB, Monte Carlo estimation, Gauss-Newton capture range, acquisition scans, cophasing handoff. `partially_coherent_channel_count_response`: channel counts and piston and fractional-intensity Jacobians of a source given as incoherent field rows (a resolved star's disk-coherence rows); derivation in `notes/partially_coherent_tracking.md`. |

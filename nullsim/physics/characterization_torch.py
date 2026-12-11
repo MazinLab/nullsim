@@ -19,17 +19,23 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import minimize
 
+from nullsim.physics.characterization import TrackerSource
 from nullsim.physics.clements import PhysicalMZIChromaticity, decompose_clements
 from nullsim.stages.chip_optimization import _canonicalize_clements_params
 from nullsim.stages.chip_optimization.torch import (
+    _CHANNEL_AXIS_KWARGS,
     _clements_unitary_ri,
     _clements_unitary_ri_batched,
     _tracker_crlb_rms_nm_from_singular_values,
     _tracker_observability_crlb_loss_torch,
     _tracker_observability_loss_torch,
+    _tracker_observability_losses_torch,
     _tracker_observability_singular_values_torch,
+    _tracker_per_state_singular_values_torch,
+    _tracker_worst_state_losses_torch,
     _lazy_import_torch,
     _torch_compile_enabled,
+    _worst_state_singular_summary,
 )
 
 _TWO_PI = 2.0 * np.pi
@@ -100,6 +106,127 @@ class _Candidate(NamedTuple):
     science_score: float
     feasible: bool
     key: tuple[int, float, float, float, float]
+
+
+class _TrackerSourceTensors(NamedTuple):
+    """A ``TrackerSource`` in the detection optimizer's channel layout:
+    wavelength-major with delay states innermost, ``(W * S, M, P[, K])``."""
+
+    field_r: Any
+    field_i: Any
+    wavelengths_m: Any
+    channel_groups: tuple[Any, ...] | None
+    n_states: int
+
+
+def _tracker_source_tensors(
+    source: TrackerSource, n_modes: int, torch_mod: Any
+) -> _TrackerSourceTensors:
+    fields = np.asarray(source.fields, dtype=np.complex128)
+    wavelengths = np.asarray(source.wavelengths_m, dtype=np.float64)
+    if (
+        fields.ndim not in (4, 5)
+        or wavelengths.ndim != 1
+        or fields.shape[1] != wavelengths.size
+        or fields.shape[2] != n_modes
+    ):
+        raise ValueError(
+            "tracker_source.fields must be (n_states, n_wavelengths, "
+            f"{n_modes}, n_arms[, n_rows]) on tracker_source.wavelengths_m; got "
+            f"{fields.shape} on {wavelengths.shape}."
+        )
+    n_states = int(fields.shape[0])
+    rows = np.swapaxes(fields, 0, 1).reshape(-1, *fields.shape[2:])
+
+    def t(x: NDArray[Any]) -> Any:
+        return torch_mod.from_numpy(np.ascontiguousarray(x))
+
+    return _TrackerSourceTensors(
+        field_r=t(rows.real),
+        field_i=t(rows.imag),
+        wavelengths_m=t(np.repeat(wavelengths, n_states)),
+        channel_groups=(
+            None
+            if source.channel_groups is None
+            else tuple(t(np.asarray(g, dtype=np.int64)) for g in source.channel_groups)
+        ),
+        n_states=n_states,
+    )
+
+
+def _tracker_source_kwargs(
+    u_r: Any,
+    u_i: Any,
+    source: _TrackerSourceTensors,
+    *,
+    piston_basis: Any,
+    bright_indices: Any,
+    eps: float,
+    torch_mod: Any,
+) -> dict[str, Any]:
+    """Arguments of the detection optimizer's per-state tracker helpers for a
+    chip stack ``(W, M, M)`` on the source wavelengths.
+
+    The same arguments give ``_tracker_observability_matrix_torch`` per state
+    (``_per_delay_state_torch``): the whitened bright-output piston response
+    on the source, which a later objective term can reuse.
+    """
+
+    n_states = source.n_states
+    return {
+        "n_states": n_states,
+        "u_r": u_r.repeat_interleave(n_states, dim=0),
+        "u_i": u_i.repeat_interleave(n_states, dim=0),
+        "field_r_by_wl": source.field_r,
+        "field_i_by_wl": source.field_i,
+        "wavelengths_m": source.wavelengths_m,
+        "bright_indices": bright_indices,
+        "piston_basis": piston_basis,
+        "eps": float(eps),
+        "channel_groups": source.channel_groups,
+        "torch_mod": torch_mod,
+    }
+
+
+def tracker_singular_values_per_state(
+    u_stack: NDArray[np.complex128],
+    source: TrackerSource,
+    *,
+    piston_basis: NDArray[np.float64],
+    bright_indices: NDArray[np.integer] | Sequence[int],
+    eps: float = 1.0e-12,
+) -> NDArray[np.float64]:
+    """Tracker singular values per nm of every source state, ``(S, n_dof)``,
+    for a deployed chip ``u_stack`` ``(M, M, W)`` on the source wavelengths:
+    the values ``optimize_torch`` publishes, and the detection optimizer's
+    for the same chip and source."""
+
+    torch = _lazy_import_torch()
+    u = np.moveaxis(np.asarray(u_stack, dtype=np.complex128), 2, 0)
+    if u.shape[0] != np.asarray(source.wavelengths_m).size:
+        # torch.einsum would broadcast a one-wavelength source over the stack.
+        raise ValueError(
+            f"u_stack has {u.shape[0]} wavelengths; the tracker source has "
+            f"{np.asarray(source.wavelengths_m).size}."
+        )
+    tensors = _tracker_source_tensors(source, int(u.shape[1]), torch)
+    with torch.no_grad():
+        values = _tracker_per_state_singular_values_torch(
+            **_tracker_source_kwargs(
+                torch.from_numpy(np.ascontiguousarray(u.real)),
+                torch.from_numpy(np.ascontiguousarray(u.imag)),
+                tensors,
+                piston_basis=torch.from_numpy(
+                    np.ascontiguousarray(piston_basis, dtype=np.float64)
+                ),
+                bright_indices=torch.from_numpy(
+                    np.asarray(bright_indices, dtype=np.int64)
+                ),
+                eps=eps,
+                torch_mod=torch,
+            )
+        )
+    return values.numpy().astype(np.float64, copy=False)
 
 
 _START_POOL: tuple[int, ProcessPoolExecutor] | None = None
@@ -214,6 +341,7 @@ def optimize_torch(
     tracker_observability_crlb_target_nm: float = 100.0,
     tracker_observability_crlb_constraint_nm: float | None = None,
     tracker_observability_eps: float = 1.0e-12,
+    tracker_source: TrackerSource | None = None,
     enforce_null_constraint: bool = True,
     n_workers: int = 1,
     compile_objective: bool = False,
@@ -238,6 +366,13 @@ def optimize_torch(
     this call with ``_single_start`` set and returns that start's deployed
     candidate, and the parent selects among them exactly as the serial loop
     does.
+
+    With ``tracker_source`` the tracker terms are the detection optimizer's
+    (``chip_optimization.torch``): its per-state hinge and CRLB penalties on
+    the source's fields or disk rows and spectral channels, with the chip's
+    chromatic unitary at every source wavelength, acting on the worst state.
+    Without it they are the legacy design-wavelength terms on
+    ``tracker_field``, averaged over its states.
     """
     call_kwargs = dict(locals())
     if n_workers < 1:
@@ -461,7 +596,30 @@ def optimize_torch(
         or tracker_observability_crlb_weight > 0.0
         or tracker_observability_crlb_constraint_nm is not None
     )
-    if tracker_active:
+    source_mode = tracker_active and tracker_source is not None
+    if source_mode:
+        if tracker_piston_basis is None or wl_design_m is None:
+            raise ValueError(
+                "tracker_piston_basis and wl_design_m are required with "
+                "tracker_source."
+            )
+        tracker_src = _tracker_source_tensors(tracker_source, n_modes, torch)
+        src_scales_np, src_kappas_np = _chromatic_factors_np(
+            np.asarray(tracker_source.wavelengths_m, dtype=np.float64),
+            float(wl_design_m),
+            chromaticity,
+        )
+        src_scales_t = torch.from_numpy(src_scales_np.astype(np.float64))
+        src_kappas_t = _optional_tensor(src_kappas_np, torch)
+        src_basis_t = torch.from_numpy(
+            np.ascontiguousarray(tracker_piston_basis, dtype=np.float64)
+        )
+        if src_basis_t.ndim != 2 or src_basis_t.shape[0] != n_modes:
+            raise ValueError(
+                "tracker_piston_basis must have shape "
+                f"({n_modes}, n_differential_modes)."
+            )
+    if tracker_active and not source_mode:
         if tracker_piston_basis is None or tracker_wavelength_m is None:
             raise ValueError(
                 "tracker_piston_basis and tracker_wavelength_m are required "
@@ -525,6 +683,33 @@ def optimize_torch(
         tracker_field_i_by_az = []
         tracker_basis_t = None
         tracker_wavelengths_m_t = None
+    n_tracker_states = (
+        tracker_src.n_states if source_mode else len(tracker_field_r_by_az)
+    )
+
+    def _source_kwargs(params_t):
+        # The chip at every source wavelength, as deployed (optimal_u_stack).
+        u_r, u_i = _native_clements_unitary_stack_ri(
+            params_t, n_modes, src_scales_t, torch_mod=torch, kappa_t=src_kappas_t
+        )
+        return _tracker_source_kwargs(
+            u_r,
+            u_i,
+            tracker_src,
+            piston_basis=src_basis_t,
+            bright_indices=bright_t,
+            eps=tracker_observability_eps,
+            torch_mod=torch,
+        )
+
+    def _source_losses_t(params_t):
+        """Worst-state tracker hinge and CRLB penalties on the source."""
+        return _tracker_worst_state_losses_torch(
+            **_source_kwargs(params_t),
+            min_singular_per_nm=float(tracker_observability_min_singular_per_nm),
+            target_rms_nm=float(tracker_observability_crlb_target_nm),
+            compute_crlb=tracker_observability_crlb_weight > 0.0,
+        )
 
     def _t_throughput(U_r, U_i, F_r, F_i, idx, total):
         # output = F @ U.T (rows of F dot rows of U); complex split:
@@ -589,7 +774,9 @@ def optimize_torch(
             )
         tracker_loss = torch.zeros((), dtype=torch.float64)
         tracker_crlb_loss = torch.zeros((), dtype=torch.float64)
-        if tracker_active:
+        if source_mode:
+            tracker_loss, tracker_crlb_loss = _source_losses_t(params_t)
+        elif tracker_active:
             u_r_design, u_i_design = _clements_unitary_ri(
                 params_t,
                 n_modes,
@@ -659,7 +846,9 @@ def optimize_torch(
         )
         tracker_loss = torch.zeros((), dtype=torch.float64)
         tracker_crlb_loss = torch.zeros((), dtype=torch.float64)
-        if tracker_active:
+        if source_mode:
+            tracker_loss, tracker_crlb_loss = _source_losses_t(params_t)
+        elif tracker_active:
             u_r_tracker = U_r.unsqueeze(0).expand(n_tracker_arms, -1, -1)
             u_i_tracker = U_i.unsqueeze(0).expand(n_tracker_arms, -1, -1)
             n_az_tracker = float(len(tracker_field_r_by_az))
@@ -714,6 +903,19 @@ def optimize_torch(
                 "tracker_observability_crlb_constraint_nm requires tracker "
                 "observability inputs."
             )
+        if source_mode:
+            kwargs = _source_kwargs(params_t)
+            n_states = kwargs.pop("n_states")
+            _, crlb_loss = _tracker_observability_losses_torch(
+                **{
+                    key: value[az_idx::n_states] if key in _CHANNEL_AXIS_KWARGS else value
+                    for key, value in kwargs.items()
+                },
+                min_singular_per_nm=float(tracker_observability_min_singular_per_nm),
+                target_rms_nm=float(tracker_observability_crlb_constraint_nm),
+                compute_crlb=True,
+            )
+            return 1.0 - crlb_loss
         u_r, u_i = _clements_unitary_ri(
             params_t,
             n_modes,
@@ -775,7 +977,7 @@ def optimize_torch(
     def _tracker_cons_np(x: NDArray[np.float64]) -> float:
         if tracker_observability_crlb_constraint_nm is None:
             return 1.0
-        _, worst_crlb_nm, _, _ = _tracker_metrics_np(x)
+        _, worst_crlb_nm, _, _, _ = _tracker_metrics_np(x)
         if worst_crlb_nm is None or not np.isfinite(worst_crlb_nm):
             return -float("inf")
         bound = float(tracker_observability_crlb_constraint_nm)
@@ -783,9 +985,54 @@ def optimize_torch(
 
     def _tracker_metrics_np(
         p_np: NDArray[np.float64],
-    ) -> tuple[NDArray[np.float64] | None, float | None, float, float]:
+    ) -> tuple[
+        NDArray[np.float64] | None,
+        float | None,
+        float,
+        float,
+        NDArray[np.float64] | None,
+    ]:
         if not tracker_active:
-            return None, None, 0.0, 0.0
+            return None, None, 0.0, 0.0, None
+        if source_mode:
+            # The detection optimizer's published values: per-state singular
+            # values of the deployed chip, the worst state's (weakest mode),
+            # and the largest CRLB over states.
+            per_state = tracker_singular_values_per_state(
+                _native_u_stack_numpy(
+                    p_np,
+                    n_modes,
+                    np.asarray(tracker_source.wavelengths_m, dtype=np.float64),
+                    wl_design_m=wl_design_m,
+                    torch_mod=torch,
+                    chromaticity=chromaticity,
+                ),
+                tracker_source,
+                piston_basis=tracker_piston_basis,
+                bright_indices=bright_idx,
+                eps=tracker_observability_eps,
+            )
+            worst = _worst_state_singular_summary(
+                per_state,
+                float(tracker_observability_min_singular_per_nm),
+                int(per_state.shape[1]),
+            )
+            with torch.no_grad():
+                hinge_t, crlb_loss_t = _source_losses_t(
+                    torch.from_numpy(np.asarray(p_np, dtype=np.float64))
+                )
+            return (
+                np.asarray(worst["singular_values"], dtype=np.float64),
+                max(
+                    _tracker_crlb_rms_nm_from_singular_values(
+                        values, eps=float(tracker_observability_eps)
+                    )
+                    for values in per_state
+                ),
+                float(hinge_t),
+                float(crlb_loss_t),
+                per_state,
+            )
         with torch.no_grad():
             p_t = torch.from_numpy(np.asarray(p_np, dtype=np.float64)).to(torch.float64)
             u_r, u_i = _clements_unitary_ri(
@@ -862,6 +1109,7 @@ def optimize_torch(
             float(worst_crlb),
             float(np.mean(losses)),
             float(np.mean(crlb_losses)),
+            None,
         )
 
     def _science_metrics_np(p_np: NDArray[np.float64]) -> tuple[float, float]:
@@ -1020,7 +1268,7 @@ def optimize_torch(
             {"type": "ineq", "fun": _cons_np, "jac": full_eval.constraint_grad}
         )
     if tracker_observability_crlb_constraint_nm is not None:
-        for az_idx in range(len(tracker_field_r_by_az)):
+        for az_idx in range(n_tracker_states):
             _t_fun, _t_jac = _make_tracker_state_constraint_pair(az_idx)
             constraints_list.append(
                 {"type": "ineq", "fun": _t_fun, "jac": _t_jac}
@@ -1035,7 +1283,7 @@ def optimize_torch(
             }
         )
     if tracker_observability_crlb_constraint_nm is not None:
-        for az_idx in range(len(tracker_field_r_by_az)):
+        for az_idx in range(n_tracker_states):
             _t_fun, _t_jac = _make_tracker_state_constraint_pair(az_idx)
             design_constraints_list.append(
                 {"type": "ineq", "fun": _t_fun, "jac": _t_jac}
@@ -1195,6 +1443,7 @@ def optimize_torch(
         tracker_crlb_rms_nm,
         tracker_loss,
         tracker_crlb_loss,
+        tracker_per_state,
     ) = _tracker_metrics_np(best_params)
     if tracker_active:
         final_objective += (
@@ -1253,6 +1502,7 @@ def optimize_torch(
         optimal_u_stack=optimal_u_stack,
         optimal_u_stack_wavelengths_m=stack_wavelengths,
         optimizer_objective_value=float(best.objective),
+        tracker_singular_values_per_nm_per_state=tracker_per_state,
     )
 
 

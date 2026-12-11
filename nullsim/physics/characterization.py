@@ -11,7 +11,7 @@ import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -40,6 +40,7 @@ from nullsim.physics.ruilier_cassaing import angular_coupling_amplitude
 
 __all__ = [
     "CharacterizationResult",
+    "TrackerSource",
     "build_unitary_from_params",
     "build_unitary_stack_from_params",
     "disk_coherence_rows",
@@ -101,6 +102,31 @@ class CharacterizationResult:
     # candidate, and the tracker constraint met when configured. Last, so
     # positional construction of the fields above is unchanged.
     candidate_valid: bool = True
+    # Tracker singular values of every source state, (n_states, n_dof), when
+    # the tracker term reads a TrackerSource; tracker_singular_values_per_nm
+    # is then its worst state's.
+    tracker_singular_values_per_nm_per_state: NDArray[np.float64] | None = None
+
+
+class TrackerSource(NamedTuple):
+    """The star as the bright-output tracker terms see it, in the detection
+    chip optimizer's layout (``chip_optimization.torch``).
+
+    ``fields`` is ``(S, W, M, P)``, one coherent field per delay state,
+    wavelength, mode, and polarization arm, or ``(S, W, M, P, K)``, ``K``
+    incoherent rows per arm (a resolved star's disk-coherence rows, zero
+    padded), whose powers and derivatives add before whitening. Delay states
+    are separate pointings: each gets its own response matrix and the terms
+    act on the worst. ``channel_groups`` lists the contiguous wavelength
+    indices summed into each spectral channel before whitening, or ``None``
+    for one channel per wavelength. Field units set the scale of the
+    singular values, so a floor means the same in both optimizers only on
+    the detection optimizer's own fields.
+    """
+
+    fields: NDArray[np.complex128]
+    wavelengths_m: NDArray[np.float64]
+    channel_groups: tuple[NDArray[np.int64], ...] | None = None
 
 
 def build_unitary_from_params(
@@ -937,6 +963,7 @@ def optimize_characterization(
     tracker_observability_crlb_target_nm: float = 100.0,
     tracker_observability_crlb_constraint_nm: float | None = None,
     tracker_observability_eps: float = 1.0e-12,
+    tracker_source: TrackerSource | None = None,
     preserve_bright_rows: bool = False,
     enforce_null_constraint: bool = True,
     n_workers: int = 1,
@@ -963,7 +990,12 @@ def optimize_characterization(
 
     Broadband optimization uses photon-weighted mean leakage/throughput when
     ``*_weights_per_wl`` are provided. Tracker observability is evaluated as a
-    design-wavelength regularizer or constraint.
+    design-wavelength regularizer or constraint on ``tracker_field``, or, when
+    ``tracker_source`` is given (torch only), exactly as the detection chip
+    optimizer evaluates it: on that source's fields or disk rows, in its
+    spectral channels, with the chip's chromatic unitary at each wavelength,
+    and on the worst delay state. ``tracker_field`` and
+    ``tracker_wavelength_m`` are then unused.
 
     When ``preserve_bright_rows`` is true with the torch backend, the physical
     fixed-phase optimizer relies on the tracker-observability terms to keep the
@@ -1016,6 +1048,7 @@ def optimize_characterization(
                 "tracker_piston_basis is required when characterization tracker "
                 "observability regularization is enabled."
             )
+    if tracker_active and tracker_source is None:
         if tracker_wavelength_m is None:
             raise ValueError(
                 "tracker_wavelength_m is required when characterization tracker "
@@ -1056,6 +1089,14 @@ def optimize_characterization(
             use_torch = True
         except ImportError:
             use_torch = False
+
+    if tracker_active and tracker_source is not None and not use_torch:
+        raise ValueError(
+            "The tracker observability term on a resolved star or in several "
+            "spectral channels (tracker_source) is implemented for the torch "
+            "backend only; set backend = 'torch' or keep the on-axis, one "
+            "channel term."
+        )
 
     if preserve_bright_rows and not use_torch:
         if not initial_params:
@@ -1150,6 +1191,7 @@ def optimize_characterization(
                 tracker_observability_crlb_constraint_nm
             ),
             tracker_observability_eps=tracker_observability_eps,
+            tracker_source=tracker_source if tracker_active else None,
             enforce_null_constraint=enforce_null_constraint,
             n_workers=n_workers,
             compile_objective=compile_objective,

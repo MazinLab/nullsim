@@ -1160,3 +1160,125 @@ def test_tracker_crlb_hard_metric_does_not_floor_weak_singular_values() -> None:
     got = _tracker_crlb_rms_nm_from_singular_values(sv, eps=1.0e-2)
     assert got == pytest.approx(expected, rel=1.0e-12)
     assert got > 7.0e5
+
+
+def _tracker_source_problem() -> dict:
+    """A four-mode, two-arm broadband retune with every tracker term on."""
+
+    from nullsim.physics.clements import PhysicalMZIChromaticity
+
+    rng = np.random.default_rng(21)
+    star = rng.uniform(0.5, 1.0, 4).astype(np.complex128)
+    planet = star * np.exp(1j * rng.uniform(0.0, 2.0 * np.pi, 4))
+    wavelengths_m = np.array([1.20e-6, 1.25e-6, 1.30e-6])
+    return dict(
+        stellar_field=star,
+        planet_field=planet,
+        n_modes=4,
+        dark_port_indices=np.array([2]),
+        spectro_port_indices=np.array([3]),
+        bright_port_indices=np.array([0, 1]),
+        null_floor=1.0e-4,
+        n_restarts=1,
+        seed=5,
+        max_iter=40,
+        backend="torch",
+        wl_design_m=1.25e-6,
+        wavelengths_m=wavelengths_m,
+        stellar_fields_per_wl=(star,) * 3,
+        planet_fields_per_wl=(planet,) * 3,
+        chromaticity=PhysicalMZIChromaticity(coupler_kappa_slope_rad_per_frac=0.3),
+        tracker_piston_basis=differential_piston_basis(4),
+        tracker_observability_weight=1.0e-2,
+        tracker_observability_min_singular_per_nm=1.0e-2,
+        tracker_observability_crlb_weight=1.0e-3,
+        tracker_observability_crlb_constraint_nm=1.0e4,
+    )
+
+
+def test_tracker_source_at_the_design_bin_is_the_legacy_tracker_term(monkeypatch) -> None:
+    """One delay state, one channel at the design wavelength, the same field:
+    the detection-optimizer term is the legacy design-bin term. SLSQP is held
+    at its start (it amplifies roundoff from the two terms' row order into
+    endpoint differences near 1e-8), so both runs deploy the same chip, and
+    the objective, gradient, and constraints it would see are compared at
+    random points."""
+
+    pytest.importorskip("torch")
+    import nullsim.physics.characterization_torch as backend
+    from scipy.optimize import OptimizeResult
+
+    from nullsim.physics.characterization import TrackerSource
+
+    real_minimize = backend.minimize
+
+    def run(**tracker: object) -> tuple:
+        calls = []
+
+        def held(fun, x0, *, jac=None, method=None, constraints=(), options=None):
+            if method != "SLSQP":
+                return real_minimize(fun, x0, jac=jac, method=method, options=options)
+            calls.append((fun, jac, constraints))
+            return OptimizeResult(x=np.asarray(x0, dtype=np.float64).copy())
+
+        monkeypatch.setattr(backend, "minimize", held)
+        return optimize_characterization(**_tracker_source_problem(), **tracker), calls
+
+    arms = np.array([[1.0, 0.6], [0.8, 1.0], [0.7, 0.9], [1.0, 0.5]]) * np.exp(
+        1j * np.array([[0.0, 0.3], [0.2, -0.1], [-0.4, 0.5], [0.1, 0.0]])
+    )  # (M, P)
+    legacy, legacy_calls = run(tracker_field=arms.T[np.newaxis], tracker_wavelength_m=1.25e-6)
+    source, source_calls = run(
+        tracker_source=TrackerSource(arms[np.newaxis, np.newaxis], np.array([1.25e-6]))
+    )
+
+    np.testing.assert_array_equal(source.params, legacy.params)
+    np.testing.assert_allclose(
+        source.tracker_singular_values_per_nm,
+        legacy.tracker_singular_values_per_nm,
+        rtol=1e-12,
+    )
+    np.testing.assert_array_equal(
+        source.tracker_singular_values_per_nm_per_state[0],
+        source.tracker_singular_values_per_nm,
+    )
+    for key in ("tracker_crlb_rms_nm", "tracker_loss", "tracker_crlb_loss", "constraint_margin"):
+        assert getattr(source, key) == pytest.approx(getattr(legacy, key), rel=1e-12)
+
+    rng = np.random.default_rng(3)
+    assert len(source_calls) == len(legacy_calls) == 4
+    for (f_a, g_a, c_a), (f_b, g_b, c_b) in zip(legacy_calls, source_calls, strict=True):
+        assert len(c_a) == len(c_b) == 2  # the null floor and the tracker CRLB
+        for x in rng.uniform(0.0, 2.0 * np.pi, (3, 16)):
+            assert f_b(x) == pytest.approx(f_a(x), rel=1e-11)
+            np.testing.assert_allclose(g_b(x), g_a(x), rtol=0.0, atol=1e-11 * np.abs(g_a(x)).max())
+            for a, b in zip(c_a, c_b, strict=True):
+                assert b["fun"](x) == pytest.approx(a["fun"](x), rel=1e-11)
+                np.testing.assert_allclose(b["jac"](x), a["jac"](x), rtol=1e-9, atol=1e-14)
+
+
+def test_tracker_source_needs_the_torch_backend() -> None:
+    from nullsim.physics.characterization import TrackerSource
+
+    problem = _tracker_source_problem() | {"backend": "scipy"}
+    with pytest.raises(ValueError, match="torch backend only"):
+        optimize_characterization(
+            **problem,
+            tracker_source=TrackerSource(np.ones((1, 1, 4, 1)), np.array([1.25e-6])),
+        )
+
+
+def test_tracker_singular_values_refuse_a_stack_on_other_wavelengths() -> None:
+    """torch.einsum broadcasts a one-wavelength source over a longer stack
+    without complaint; the helper must not."""
+
+    pytest.importorskip("torch")
+    from nullsim.physics.characterization import TrackerSource
+    from nullsim.physics.characterization_torch import tracker_singular_values_per_state
+
+    source = TrackerSource(np.ones((1, 1, 4, 1), dtype=np.complex128), np.array([1.25e-6]))
+    stack = np.repeat(np.eye(4, dtype=np.complex128)[:, :, np.newaxis], 3, axis=2)
+    with pytest.raises(ValueError, match="3 wavelengths"):
+        tracker_singular_values_per_state(
+            stack, source, piston_basis=differential_piston_basis(4), bright_indices=[0, 1]
+        )

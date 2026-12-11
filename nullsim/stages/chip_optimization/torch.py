@@ -3373,6 +3373,15 @@ class ChipOptimizationTorch(BaseStage):
                 ),
                 **objective_component_metadata,
                 **physical_null_metadata,
+                # The on-axis star's chip-input fields on the detector grid,
+                # one per delay state, (S, M, W, P): the source of every
+                # observability term above (its disk rows under
+                # observability_source = "disk"). The characterization
+                # stages build their tracker term from them.
+                "optimization_star_input_fields": np.array(
+                    full_source_fields, dtype=np.complex128
+                ),
+                "optimization_star_input_wavelengths_um": full_wavelength_grid_um,
             },
         )
 
