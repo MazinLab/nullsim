@@ -406,12 +406,425 @@ def test_options_refuse_planet_pointing_and_the_chromatic_piston(_upstream) -> N
     _, char, _, _ = _upstream
     for options in (
         {"pointing": "planet", "tracking_mesh": "characterization"},
-        {"chromatic_piston": True, "spectro_setpoint_trim": True},
+        {"chromatic_piston": True, "tracking_mesh": "characterization"},
     ):
         with pytest.raises(ValidationError, match="star-centered"):
             SpectroCharacterization.Params.model_validate({**char, **options})
+    # spectro_setpoint_trim is supported under planet pointing and chromatic_piston.
+    for options in (
+        {"pointing": "planet", "spectro_setpoint_trim": True, "spectro_n_trim_modes": 2},
+        {"chromatic_piston": True, "spectro_setpoint_trim": True, "spectro_n_trim_modes": 2},
+        {
+            "pointing": "planet",
+            "chromatic_piston": True,
+            "spectro_setpoint_trim": True,
+            "spectro_n_trim_modes": 2,
+        },
+    ):
+        validated = SpectroCharacterization.Params.model_validate({**char, **options})
+        assert validated.spectro_setpoint_trim is True
     with pytest.raises(ValidationError, match="spectro_setpoint_trim"):
         SpectroCharacterization.Params.model_validate({**char, "spectro_n_trim_modes": 1})
+
+
+def _analytic_trim_leakage(
+    *,
+    sensed_rate_hz: float,
+    base_floor_null: float,
+    bg_rate_hz: float,
+    n_trim_modes: int,
+    loop_bandwidth_hz: float,
+) -> float:
+    """Closed-form fixed point of L = n sqrt(2 f (N + B/S + L) / S)."""
+
+    n_floor = base_floor_null + bg_rate_hz / sensed_rate_hz
+    if n_floor <= 0.0:
+        return 0.0
+    a = 2.0 * loop_bandwidth_hz * float(n_trim_modes**2) / sensed_rate_hz
+    return 0.5 * (a + math.sqrt(a * a + 4.0 * a * n_floor))
+
+
+def test_spectro_trim_scale_invariance_and_zero_coupled_star(_upstream) -> None:
+    state, _, _, _ = _upstream
+    sensitivity = state.results.components["sensitivity.detection_curve"]
+    stellar_hz = 1.0e8
+    throughput = 0.25
+    floor = 3.0e-6
+    sky_hz = 50.0
+    dark_hz = 10.0
+    n_modes = 2
+    f_hz = 1.0
+
+    star_centered = spectro_trim(
+        sensitivity=sensitivity,
+        stellar_rate_hz=stellar_hz,
+        arm_weights=(0.5, 0.5),
+        floor_per_arm=(floor, floor),
+        detection_share=0.0,
+        sky_rate_hz_per_spectro_arm=(sky_hz, sky_hz),
+        dark_rate_hz_per_spectro_arm=dark_hz,
+        n_spectro_ports=1,
+        throughput=throughput,
+        n_trim_modes=n_modes,
+        loop_bandwidth_hz=f_hz,
+        stage_name="test",
+        coupled_star_fraction=1.0,
+    )
+    # Independent closed-form fixed point in coupled-star units: S -> r*S,
+    # floor -> floor/r, bg -> bg, then multiply the coupled-star leak by r.
+    r_star = 5.0e-3
+    sensed_coupled = 0.5 * stellar_hz * throughput * r_star
+    expected = (
+        _analytic_trim_leakage(
+            sensed_rate_hz=sensed_coupled,
+            base_floor_null=floor / r_star,
+            bg_rate_hz=throughput * sky_hz + dark_hz,
+            n_trim_modes=n_modes,
+            loop_bandwidth_hz=f_hz,
+        )
+        * r_star
+    )
+    planet_pointed = spectro_trim(
+        sensitivity=sensitivity,
+        stellar_rate_hz=stellar_hz,
+        arm_weights=(0.5, 0.5),
+        floor_per_arm=(floor, floor),
+        detection_share=0.0,
+        sky_rate_hz_per_spectro_arm=(sky_hz, sky_hz),
+        dark_rate_hz_per_spectro_arm=dark_hz,
+        n_spectro_ports=1,
+        throughput=throughput,
+        n_trim_modes=n_modes,
+        loop_bandwidth_hz=f_hz,
+        stage_name="test",
+        coupled_star_fraction=r_star,
+    )
+    assert planet_pointed.leakage_per_arm == pytest.approx(star_centered.leakage_per_arm, rel=1e-12)
+    assert planet_pointed.leakage_per_arm[0] == pytest.approx(expected, rel=2.0e-3)
+
+    zero_star = spectro_trim(
+        sensitivity=sensitivity,
+        stellar_rate_hz=stellar_hz,
+        arm_weights=(0.5, 0.5),
+        floor_per_arm=(floor, floor),
+        detection_share=1.0e-6,
+        sky_rate_hz_per_spectro_arm=(sky_hz, sky_hz),
+        dark_rate_hz_per_spectro_arm=dark_hz,
+        n_spectro_ports=1,
+        throughput=throughput,
+        n_trim_modes=n_modes,
+        loop_bandwidth_hz=f_hz,
+        stage_name="test",
+        coupled_star_fraction=0.0,
+    )
+    assert zero_star.leakage_per_arm == (0.0, 0.0)
+
+    # Reject trims where the analytic fixed point exceeds 1 rad dither even
+    # when trim leakage stays below coupled_star_fraction (and even where the
+    # finite-iteration solver stops just under 1 rad: 0.9998 vs 1.0006 rad).
+    exact_boundary = _analytic_trim_leakage(
+        sensed_rate_hz=1.0e5,
+        base_floor_null=1.0e-5,
+        bg_rate_hz=0.0,
+        n_trim_modes=2,
+        loop_bandwidth_hz=1.0,
+    )
+    r_boundary = 3.555e-4
+    assert exact_boundary < r_boundary
+    assert math.sqrt(4.0 * exact_boundary / r_boundary) > 1.0
+    with pytest.raises(ValueError, match="infeasible"):
+        spectro_trim(
+            sensitivity=sensitivity,
+            stellar_rate_hz=1.0e5,
+            arm_weights=(1.0,),
+            floor_per_arm=(1.0e-5,),
+            detection_share=0.0,
+            sky_rate_hz_per_spectro_arm=(0.0,),
+            dark_rate_hz_per_spectro_arm=0.0,
+            n_spectro_ports=1,
+            throughput=1.0,
+            n_trim_modes=2,
+            loop_bandwidth_hz=1.0,
+            stage_name="test",
+            coupled_star_fraction=r_boundary,
+        )
+
+
+def test_spectro_trim_mkid_uses_unit_throughput_unless_broadband_through_awg(_upstream) -> None:
+    state, char, _, tmp = _upstream
+    mkid_det = {
+        **state.results.components["detector.mkid"],
+        "resolving_power_ref": 30.0,
+        "lambda_ref_um": 1.0,
+    }
+    mkid_state = _with_component(state, "detector.mkid", mkid_det)
+    mkid_off = _spectro(
+        mkid_state,
+        char,
+        tmp,
+        spectrograph="mkid",
+        awg_throughput=0.7,
+        broadband_through_awg=False,
+        spectro_setpoint_trim=True,
+        spectro_n_trim_modes=2,
+    )
+    mkid_on = _spectro(
+        mkid_state,
+        char,
+        tmp,
+        spectrograph="mkid",
+        awg_throughput=0.7,
+        broadband_through_awg=True,
+        spectro_setpoint_trim=True,
+        spectro_n_trim_modes=2,
+    )
+    assert mkid_off["spectro_trim_throughput"] == pytest.approx(1.0, rel=1e-12)
+    assert mkid_on["spectro_trim_throughput"] == pytest.approx(0.7, rel=1e-12)
+    assert mkid_on["spectro_trim_leakage"] > mkid_off["spectro_trim_leakage"]
+
+
+def test_spectro_trim_splits_calibration_noise_by_arm_rate_share(_upstream, monkeypatch) -> None:
+    state, char, _, tmp = _upstream
+    seen: list[dict[str, Any]] = []
+    solve = spectro_module.spectro_trim
+
+    def recording(**kwargs: Any) -> Any:
+        seen.append(kwargs)
+        return solve(**kwargs)
+
+    monkeypatch.setattr(spectro_module, "spectro_trim", recording)
+    # Build unequal 60/40 arm rates on the detector payload.
+    detector = dict(state.results.components["detector.mkid"])
+    rates = np.asarray(detector["uncapped_port_rates"], dtype=np.float64).reshape(-1, 2).copy()
+    arm_totals = rates.sum(axis=0)
+    total = float(arm_totals.sum())
+    rates[:, 0] *= (0.6 * total) / arm_totals[0]
+    rates[:, 1] *= (0.4 * total) / arm_totals[1]
+    detector["uncapped_port_rates"] = rates.reshape(-1)
+    unequal_state = _with_component(state, "detector.mkid", detector)
+    sens = unequal_state.results.components["sensitivity.detection_curve"]
+    cal = 1.0e-5
+    spectro_module._spectro_trim(
+        state=unequal_state,
+        sensitivity=sens,
+        metrics={"realized_floor_details": [{"floor": 2.0e-5}, {"floor": 2.0e-5}]},
+        arm_static_leak={0: 1.0e-6, 1: 1.0e-6},
+        detector=detector,
+        u_stack=unequal_state.results.components["chip.kernel_mzi_mesh"]["u_stack"],
+        spectro_idx=np.array([3], dtype=np.intp),
+        params=SpectroCharacterization.Params.model_validate(
+            {**char, "spectro_setpoint_trim": True, "spectro_n_trim_modes": 2}
+        ),
+        throughput=0.7,
+        dark_rate_hz_per_arm_port=0.0,
+        stage_name="test",
+        calibration_noise_leak=cal,
+        coupled_star_fraction=1.0,
+    )
+    floors = seen[-1]["floor_per_arm"]
+    assert floors[0] == pytest.approx(1.0e-6 + 2.0e-5 + cal / (2.0 * 0.6), rel=1e-12)
+    assert floors[1] == pytest.approx(1.0e-6 + 2.0e-5 + cal / (2.0 * 0.4), rel=1e-12)
+
+
+def test_spectro_trim_planet_pointing_and_chromatic_piston(tmp_path: Path, monkeypatch) -> None:
+    from nullsim.config import load_config
+    from nullsim.config.hashes import canonical_toml_dumps
+    from nullsim.pipeline import run
+
+    base = tomllib.loads((_EXAMPLES / "hdc_ccf_smoke.toml").read_text())
+    stages = base["pipeline"]["stages"]
+    cut = [stage["id"] for stage in stages].index("characterization")
+    patched: list[dict[str, Any]] = []
+    for stage in stages[:cut]:
+        if stage["id"] == "ao":
+            stage = {**stage, "static_wfe_nm_rms": 30.0}
+        elif stage["id"] == "sensitivity":
+            stage = {
+                **stage,
+                "auto_setpoint_trim": True,
+                "trim_loop_bandwidth_hz": 1.0,
+                "n_azimuths": 1,
+                "n_realizations_per_azimuth": 16,
+                "n_mc_realizations": 16,
+            }
+        patched.append(stage)
+    patched.append({
+        "id": "fringe_observability",
+        "type": "diagnostics.fringe_observability",
+        "simultaneous_science_band_specs": [
+            {"center_um": 1.25, "width_um": 0.15, "zero_point_band": "J", "transmission": 0.5},
+            {"center_um": 1.63, "width_um": 0.16, "zero_point_band": "H", "transmission": 0.5},
+        ],
+    })
+    cfg = {key: base[key] for key in ("run", "grid", "scene", "observation")}
+    cfg["cache"] = {"enabled": False}
+    cfg["output"] = {"dir": str(tmp_path / "{timestamp}"), "plots": [], "tables": []}
+    cfg["pipeline"] = {"stages": patched}
+    cfg_path = tmp_path / "planet_trim.toml"
+    cfg_path.write_text(canonical_toml_dumps(cfg))
+    state = run(load_config(str(cfg_path))).state
+    char = {k: v for k, v in stages[cut].items() if k not in ("id", "type")}
+    common = {
+        "pointing": "planet",
+        "chromatic_piston": True,
+        "static_speckle_drift_fraction": 0.1,
+        "awg_throughput": 0.7,
+    }
+    captured_details: list[list[dict[str, Any]]] = []
+    combine = spectro_module._arm_combined_with_index
+
+    def recording(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        out = combine(*args, **kwargs)
+        captured_details.append(out["realized_floor_details"])
+        return out
+
+    monkeypatch.setattr(spectro_module, "_arm_combined_with_index", recording)
+    untrimmed = _spectro(state, char, tmp_path, **common)
+    untrimmed_mc = captured_details[-1][0]["mc_result"]
+    trimmed2 = _spectro(
+        state, char, tmp_path, **common, spectro_setpoint_trim=True, spectro_n_trim_modes=2
+    )
+    trimmed1 = _spectro(
+        state, char, tmp_path, **common, spectro_setpoint_trim=True, spectro_n_trim_modes=1
+    )
+
+    assert trimmed2["spectro_leak_fraction_without_trim"] == pytest.approx(
+        untrimmed["spectro_leak_fraction"], rel=1e-12
+    )
+    share = trimmed2["spectro_detection_trim_share"]
+    assert share > 0.0
+    assert trimmed2["realized_spectro_floor"] - trimmed2["realized_spectro_floor_without_trim"] == pytest.approx(
+        trimmed2["spectro_trim_leakage"] - share, rel=1e-9
+    )
+    assert trimmed2["spectro_trim_leakage"] > trimmed1["spectro_trim_leakage"] > 0.0
+    # Verify the lock-in floor included calibration noise, static speckle drift, and chromatic slope
+    # on top of the retuned MC floor (and removed the detection trim share).
+    det = state.results.components["detector.mkid"]
+    sens = state.results.components["sensitivity.detection_curve"]
+    total_star_hz = float(np.sum(det["uncapped_port_rates"]))
+    pre_trim_leak = untrimmed["spectro_leak_fraction"] - share
+    r_star = float(untrimmed["star_coupling_ratio"])
+    assert r_star > 0.0
+    expected = (
+        _analytic_trim_leakage(
+            sensed_rate_hz=total_star_hz * trimmed2["spectro_trim_throughput"] * r_star,
+            base_floor_null=pre_trim_leak / r_star,
+            bg_rate_hz=trimmed2["spectro_trim_throughput"] * float(untrimmed["sky_rate_hz_per_spectro_arm"]),
+            n_trim_modes=2,
+            loop_bandwidth_hz=float(sens["trim_loop_bandwidth_hz"]),
+        )
+        * r_star
+    )
+    assert trimmed2["spectro_trim_leakage"] == pytest.approx(expected, rel=2.0e-3)
+
+    # Windowed AWG weights static, MC dynamic, speckle drift, chromatic slope,
+    # and coupled star fraction strictly over the bins inside awg_window_um
+    # while leaving full-band science weights and pre-trim leakage unchanged.
+    grid = np.asarray(state.field.wavelength_grid_um, dtype=np.float64)
+    dw = float(grid[1] - grid[0])
+    mid = grid.size // 2
+    win = (float(grid[mid] - 0.5 * dw), float(grid[mid] + 0.5 * dw))
+    overlaps = spectro_module._awg_window_bin_overlaps(
+        SpectroCharacterization.Params.model_validate({**char, **common, "awg_window_um": win}),
+        grid * 1.0e-6,
+    )
+    assert overlaps[mid] == pytest.approx(1.0, abs=1e-12)
+    assert float(np.sum(overlaps)) == pytest.approx(1.0, abs=1e-12)
+    windowed = _spectro(
+        state,
+        char,
+        tmp_path,
+        **common,
+        awg_window_um=win,
+        spectro_setpoint_trim=True,
+        spectro_n_trim_modes=2,
+    )
+    assert windowed["spectro_trim_throughput"] == pytest.approx(0.7 / grid.size, rel=1e-9)
+    assert windowed["spectro_leak_fraction_without_trim"] == pytest.approx(
+        untrimmed["spectro_leak_fraction"], rel=1e-12
+    )
+    samples = untrimmed_mc.samples_by_wavelength.reshape(
+        grid.size, untrimmed_mc.n_azimuths, untrimmed_mc.n_realizations_per_azimuth
+    )
+    mid_static = float(untrimmed["spectro_nulled_static_leak_fraction_per_wavelength"][mid])
+    mid_mc_dyn = max(
+        float(np.mean(samples[mid])) - float(untrimmed["spectro_on_axis_null_depth_per_wavelength"][mid]),
+        0.0,
+    )
+    mid_drift = 0.1 * float(untrimmed["spectro_static_speckle_leak_fraction_unnulled_per_wavelength"][mid])
+    mid_slope = float(untrimmed["spectro_chromatic_piston_slope_leak_fraction_per_wavelength"][mid])
+    mid_cal = float(untrimmed["spectro_calibration_noise_leak_fraction"])
+    mid_floor = mid_static + mid_mc_dyn + mid_drift + mid_slope + mid_cal
+    mid_r_star = float(untrimmed["star_coupling_ratio_per_wavelength"][mid])
+    win_expected = (
+        _analytic_trim_leakage(
+            sensed_rate_hz=total_star_hz * windowed["spectro_trim_throughput"] * mid_r_star,
+            base_floor_null=mid_floor / mid_r_star,
+            bg_rate_hz=windowed["spectro_trim_throughput"] * float(untrimmed["sky_rate_hz_per_spectro_arm"]),
+            n_trim_modes=2,
+            loop_bandwidth_hz=float(sens["trim_loop_bandwidth_hz"]),
+        )
+        * mid_r_star
+    )
+    assert windowed["spectro_trim_leakage"] == pytest.approx(win_expected, rel=2.0e-3)
+    # The central bin at the design wavelength has a much deeper static null than
+    # the band edges, so consistent window weighting lowers the trim leakage here.
+    assert windowed["spectro_trim_leakage"] < trimmed2["spectro_trim_leakage"]
+
+
+def test_spectro_trim_rejects_windowed_coupling_zero(tmp_path: Path) -> None:
+    from nullsim.config import load_config
+    from nullsim.config.hashes import canonical_toml_dumps
+    from nullsim.pipeline import run
+
+    base = tomllib.loads((_EXAMPLES / "hdc_ccf_smoke.toml").read_text())
+    stages = base["pipeline"]["stages"]
+    cut = [stage["id"] for stage in stages].index("characterization")
+    patched: list[dict[str, Any]] = []
+    for stage in stages[:cut]:
+        if stage["id"] == "ao":
+            stage = {**stage, "static_wfe_nm_rms": 0.0}
+        elif stage["id"] == "sensitivity":
+            stage = {
+                **stage,
+                "auto_setpoint_trim": True,
+                "trim_loop_bandwidth_hz": 1.0,
+                "n_azimuths": 1,
+                "n_realizations_per_azimuth": 16,
+                "n_mc_realizations": 16,
+            }
+        patched.append(stage)
+    patched.append({
+        "id": "fringe_observability",
+        "type": "diagnostics.fringe_observability",
+        "simultaneous_science_band_specs": [
+            {"center_um": 1.25, "width_um": 0.15, "zero_point_band": "J", "transmission": 0.5},
+            {"center_um": 1.63, "width_um": 0.16, "zero_point_band": "H", "transmission": 0.5},
+        ],
+    })
+    cfg = {key: base[key] for key in ("run", "grid", "scene", "observation")}
+    cfg["scene"] = {**cfg["scene"], "planet": {**cfg["scene"]["planet"], "separation_mas": 93.0}}
+    cfg["cache"] = {"enabled": False}
+    cfg["output"] = {"dir": str(tmp_path / "{timestamp}"), "plots": [], "tables": []}
+    cfg["pipeline"] = {"stages": patched}
+    cfg_path = tmp_path / "window_zero.toml"
+    cfg_path.write_text(canonical_toml_dumps(cfg))
+    state = run(load_config(str(cfg_path))).state
+    char = {k: v for k, v in stages[cut].items() if k not in ("id", "type")}
+    common = {
+        "pointing": "planet",
+        "chromatic_piston": True,
+        "awg_throughput": 0.7,
+        "spectro_setpoint_trim": True,
+        "spectro_n_trim_modes": 2,
+    }
+    # Full-band coupling ratio (~8.7e-5) stays inside the small-phase regime,
+    # whereas the 1.235-1.265 um window straddles the coupling zero (~5.9e-8)
+    # and must be rejected as infeasible.
+    full = _spectro(state, char, tmp_path, **common)
+    assert full["spectro_trim_leakage"] > 0.0
+    with pytest.raises(ValueError, match="infeasible"):
+        _spectro(state, char, tmp_path, **common, awg_window_um=(1.235, 1.265))
 
 
 def test_options_refuse_a_run_without_the_realized_null_mc(_upstream) -> None:

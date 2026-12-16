@@ -110,6 +110,7 @@ id = "characterization"
 spectrograph = "awg"
 awg_resolving_power = 30000.0
 resolving_power_cap = 30000.0
+broadband_through_awg = true
 
 [[pipeline.stages]]
 id = "characterization_curve"

@@ -391,12 +391,12 @@ class SpectroCharacterization(BaseStage):
                     "is not defined for pointing = 'planet'."
                 )
             if (self.pointing == "planet" or self.chromatic_piston) and (
-                self.tracking_mesh != "detection" or self.spectro_setpoint_trim
+                self.tracking_mesh != "detection"
             ):
                 raise ValueError(
                     "characterization.spectro: tracking_mesh = 'characterization' "
-                    "and spectro_setpoint_trim are star-centered and leave out the "
-                    "chromatic piston; use pointing = 'star' without chromatic_piston."
+                    "is star-centered and leaves out the chromatic piston; "
+                    "use pointing = 'star' without chromatic_piston."
                 )
             return self
 
@@ -825,6 +825,27 @@ class SpectroCharacterization(BaseStage):
         arm_disk_stacks: dict[int, list[NDArray[np.complex128]]] = {}
         arm_opt_stacks: dict[int, list[NDArray[np.complex128]]] = {}
         arm_static_leak: dict[int, float] = {}
+        arm_lockin_realized_floor: dict[int, float] = {}
+        arm_extra_lockin_leak: dict[int, float] = {}
+        arm_coupled_star_fraction: dict[int, float] = {}
+        lockin_window_overlaps = _awg_window_bin_overlaps(params, wavelengths_m)
+        calibration_noise_leak = (
+            _calibration_noise_leak(
+                u_stack,
+                base_amplitudes,
+                spectro_idx,
+                _optional_index_array(
+                    sensitivity.get("realized_null_mode_group_indices"),
+                    n_modes=params.n_modes,
+                ),
+                n_arms=len(arms.weights) if arms is not None else 1,
+                stellar_rate_hz=detected_stellar_rate_hz,
+                calibration_time_s=params.calibration_time_s,
+                n_coefficients=params.calibration_n_spectral_coefficients,
+            )
+            if pointing_terms is not None
+            else 0.0
+        )
 
         # The point star's input field over base_amplitudes (coherent star
         # plus static speckle) folds into the stacks that evaluate a point
@@ -1059,7 +1080,73 @@ class SpectroCharacterization(BaseStage):
                 n_arms=len(arms.weights) if arms is not None else 1,
                 stellar_field_factors=mc_stellar_factors,
             )
-            arm_static_leak[arm_index] = float(combined_az["band_metrics"]["static_leak_fraction"])
+            if params.spectro_setpoint_trim and SPECTRO_TRIM_KEY not in sensitivity:
+                # Weight all wavelength-resolved lock-in terms (static, MC dynamic,
+                # pointing/chromatic terms, and coupled star fraction) over the
+                # bins that actually reach the spectrograph detector (awg_window_um),
+                # while leaving full-band science weights unchanged.
+                window_rates = arm_cond_rate_wl_char[arm_index] * lockin_window_overlaps
+                arm_wl_sum = float(np.sum(window_rates))
+                if arm_wl_sum > 0.0:
+                    arm_wl_w = window_rates / arm_wl_sum
+                else:
+                    ov_sum = float(np.sum(lockin_window_overlaps))
+                    arm_wl_w = (
+                        lockin_window_overlaps / ov_sum
+                        if ov_sum > 0.0
+                        else np.full(wavelengths_m.size, 1.0 / wavelengths_m.size)
+                    )
+                arm_static_leak[arm_index] = float(
+                    arm_wl_w @ combined_az["band_metrics"]["static_leak_fraction_per_wavelength"]
+                )
+                detail = combined_az["realized_floor_detail"]
+                dynamic_per_wl = detail.get("dynamic_per_wavelength")
+                if dynamic_per_wl is not None:
+                    arm_lockin_realized_floor[arm_index] = (
+                        max(float(arm_wl_w @ dynamic_per_wl), 0.0)
+                        + float(detail["override_extra"])
+                    )
+                else:
+                    arm_lockin_realized_floor[arm_index] = float(detail["floor"])
+                if pointing_terms is None:
+                    arm_coupled_star_fraction[arm_index] = 1.0
+                else:
+                    # Use the arm's actual transported stellar field (including
+                    # static and per-arm transport factors) so unequal mode
+                    # transmission weights spatially varying static speckle
+                    # consistently with the science evaluation.
+                    b2 = base_amplitudes ** 2
+                    s2 = np.abs(star_factor_wl) ** 2
+                    if arms is not None and arms.arm_az_factors is not None:
+                        f2 = (
+                            np.abs(arms.arm_az_factors[arm_index]) ** 2
+                            * b2[np.newaxis, np.newaxis, :]
+                        )
+                        p0 = np.sum(f2, axis=-1)
+                        p_star = np.sum(f2 * s2[np.newaxis, :, :], axis=-1)
+                        arm_star_ratio_wl = np.mean(
+                            np.divide(p_star, p0, out=np.zeros_like(p_star), where=p0 > 0.0),
+                            axis=0,
+                        )
+                    elif arms is not None:
+                        f2 = np.abs(arms.factors[arm_index]) ** 2 * b2[np.newaxis, :]
+                        p0 = np.sum(f2, axis=-1)
+                        p_star = np.sum(f2 * s2, axis=-1)
+                        arm_star_ratio_wl = np.divide(
+                            p_star, p0, out=np.zeros_like(p_star), where=p0 > 0.0
+                        )
+                    else:
+                        arm_star_ratio_wl = pointing_terms.star_power_ratio
+                    arm_coupled_star_fraction[arm_index] = float(arm_wl_w @ arm_star_ratio_wl)
+                extra_lockin = 0.0
+                if pointing_terms is not None or chromatic is not None:
+                    if pointing_terms is not None and params.static_speckle_drift_fraction > 0.0:
+                        extra_lockin += float(
+                            arm_wl_w @ (params.static_speckle_drift_fraction * lines["static"])
+                        )
+                    if chromatic is not None:
+                        extra_lockin += float(arm_wl_w @ lines["chromatic_slope"])
+                arm_extra_lockin_leak[arm_index] = float(extra_lockin)
             return combined_az
 
         arms_for_combine = (
@@ -1096,6 +1183,13 @@ class SpectroCharacterization(BaseStage):
                 sensitivity=sensitivity,
                 metrics=metrics,
                 arm_static_leak=arm_static_leak,
+                arm_realized_floor=arm_lockin_realized_floor,
+                arm_extra_lockin_leak=arm_extra_lockin_leak,
+                calibration_noise_leak=calibration_noise_leak,
+                coupled_star_fraction=[
+                    arm_coupled_star_fraction[a]
+                    for a in range(len(metrics["realized_floor_details"]))
+                ],
                 detector=detector,
                 u_stack=u_stack,
                 spectro_idx=spectro_idx,
@@ -1211,19 +1305,7 @@ class SpectroCharacterization(BaseStage):
             extra_static["drift"] = params.static_speckle_drift_fraction * incoherent["static"]
             extra_static["calibration"] = np.full(
                 wavelengths_m.size,
-                _calibration_noise_leak(
-                    u_stack,
-                    base_amplitudes,
-                    spectro_idx,
-                    _optional_index_array(
-                        sensitivity.get("realized_null_mode_group_indices"),
-                        n_modes=params.n_modes,
-                    ),
-                    n_arms=len(arms.weights) if arms is not None else 1,
-                    stellar_rate_hz=detected_stellar_rate_hz,
-                    calibration_time_s=params.calibration_time_s,
-                    n_coefficients=params.calibration_n_spectral_coefficients,
-                ),
+                calibration_noise_leak,
             )
             for values in extra_static.values():
                 static_leak_per_wl = static_leak_per_wl + values
@@ -4604,13 +4686,35 @@ def _awg_window(
     return band_lambda_m, band_bandwidth_m, dispersed_fraction
 
 
+def _awg_window_bin_overlaps(
+    params: Any, wavelengths_m: NDArray[np.float64]
+) -> NDArray[np.float64]:
+    """Fraction of each detector bin inside ``awg_window_um`` (all 1s without a window)."""
+
+    if getattr(params, "spectrograph", "awg") != "awg" or params.awg_window_um is None:
+        return np.ones(wavelengths_m.size, dtype=np.float64)
+    lo_m, hi_m = (float(v) * 1.0e-6 for v in params.awg_window_um)
+    if wavelengths_m.size == 1:
+        return np.ones(1, dtype=np.float64)
+    widths_m = _bandwidth_per_bin_um(tuple(float(w) for w in wavelengths_m))
+    bin_lo = wavelengths_m - 0.5 * widths_m
+    bin_hi = wavelengths_m + 0.5 * widths_m
+    overlap = np.maximum(0.0, np.minimum(bin_hi, hi_m) - np.maximum(bin_lo, lo_m))
+    return np.divide(overlap, widths_m, out=np.zeros_like(overlap), where=widths_m > 0.0)
+
+
 def _lockin_throughput(params: Any, dispersed_fraction: float = 1.0) -> float:
     """Share of the spectro port's photons the spectrograph trim's lock-in
-    counts: those at the spectrograph's detector, behind its throughput and
-    its dispersed fraction (``broadband_through_awg`` only prices the
-    broadband SNR)."""
+    counts: those at the spectrograph's detector, behind its optical
+    throughput and its dispersed fraction. An AWG always charges
+    ``awg_throughput``; an MKID readout charges it only when
+    ``broadband_through_awg`` places an AWG ahead of the MKID."""
 
-    return float(params.awg_throughput) * float(dispersed_fraction)
+    if hasattr(params, "spectrograph"):
+        optical = _per_bin_optical_throughput(params)
+    else:
+        optical = float(params.awg_throughput)
+    return optical * float(dispersed_fraction)
 
 
 def _awg_spectrograph_payload(
@@ -4950,7 +5054,7 @@ def _realized_spectro_floor_detail_for_stack(
         arm_index=arm_index,
     )
     if retuned is not None:
-        retuned_floor, var_mc, mc_result, band_samples = retuned
+        retuned_floor, var_mc, mc_result, band_samples, dynamic_per_wl = retuned
         bias_leakage = _spectro_bias_leakage(
             sensitivity=sensitivity,
             n_dark_ports=n_dark_ports,
@@ -4989,6 +5093,8 @@ def _realized_spectro_floor_detail_for_stack(
                 ).imag
         return {
             "floor": float(retuned_floor + override_extra),
+            "override_extra": float(override_extra),
+            "dynamic_per_wavelength": dynamic_per_wl,
             "model": (
                 "retuned spectro unitary realized-null MC using the upstream "
                 "piston/scintillation covariance, with detection-mode static "
@@ -5010,6 +5116,8 @@ def _realized_spectro_floor_detail_for_stack(
             n_dark_ports=n_dark_ports,
             n_spectro_ports=n_spectro_ports,
         ),
+        "override_extra": float(override_extra),
+        "dynamic_per_wavelength": None,
         "model": (
             "legacy upstream realized dynamic floor after removing detection-chip "
             "static terms, assigned to retuned spectro ports in proportion to "
@@ -5241,7 +5349,7 @@ def _retuned_spectro_dynamic_floor(
     include_fiber_phase_noise: bool = True,
     include_common_local_cross: bool = True,
     include_halo: bool = True,
-) -> tuple[float, float, Any, NDArray[np.float64] | None] | None:
+) -> tuple[float, float, Any, NDArray[np.float64] | None, NDArray[np.float64] | None] | None:
     """Return the retuned port's band leakage statistics.
 
     With a characterization pointing (``_with_pointing_terms``), the AO halo the
@@ -5249,12 +5357,14 @@ def _retuned_spectro_dynamic_floor(
     leak is referred to the star-centered coupled star (the MC's
     ``reference_power``), not to the much weaker offset star.
 
-    Returns ``(floor, var_mc, mc, band_samples)``. Both use per-realization
-    band leakage ``L_r = sum_k w_k N_kr`` with ``w`` the normalized detected
-    stellar rate per bin: the floor is ``E[L] - L_static`` and ``var_mc`` the
-    within-azimuth variance of ``L_r``. ``mc`` is the MC result with its
-    dark fields, which sets the bias cross term (``None`` when the MC is
-    disabled). Shared atmospheric/AO disturbances use sensitivity's resolved
+    Returns ``(floor, var_mc, mc, band_samples, dynamic_per_wl)``. The band
+    quantities use per-realization band leakage ``L_r = sum_k w_k N_kr`` with
+    ``w`` the normalized detected stellar rate per bin: the floor is
+    ``E[L] - L_static``, ``var_mc`` is the within-azimuth variance of ``L_r``,
+    and ``dynamic_per_wl`` is ``E[N_k] - L_static,k`` per wavelength bin so
+    windowed lock-in trims can reweight the MC floor over ``awg_window_um``.
+    ``mc`` is the MC result with its dark fields, which sets the bias cross
+    term (``None`` when the MC is disabled). Shared atmospheric/AO disturbances use sensitivity's resolved
     seed. Arm-local fiber disturbances use one stream per physical fiber set,
     as ``sensitivity.detection_curve`` draws them: a per-arm stream (and the
     joint per-arm covariances) for ``per_pol_arm`` chips, one common stream
@@ -5442,7 +5552,7 @@ def _retuned_spectro_dynamic_floor(
 
     mc = run_mc(scintillation)
     if mc.samples_by_wavelength is None:  # MC disabled: no dynamic term
-        return 0.0, 0.0, None, None
+        return 0.0, 0.0, None, None, None
     weights = np.asarray(stellar_rate_weights, dtype=np.float64)
     weights = weights / np.sum(weights)
     if stellar_field_mc.ndim == 3:
@@ -5458,20 +5568,22 @@ def _retuned_spectro_dynamic_floor(
     else:
         out = np.einsum("pmk,m->kp", u_stack, stellar_field_mc)
         power = np.abs(out) ** 2
-        ideal_band = float(
-            weights @ (np.sum(power[:, spectro_idx], axis=1) / np.sum(power, axis=1))
-        )
+        ideal_per_wl = np.sum(power[:, spectro_idx], axis=1) / np.sum(power, axis=1)
+        ideal_band = float(weights @ ideal_per_wl)
 
-    def band_stats(result: Any) -> tuple[float, float, NDArray[np.float64]]:
+    def band_stats(
+        result: Any,
+    ) -> tuple[float, float, NDArray[np.float64], NDArray[np.float64]]:
         samples = result.samples_by_wavelength.reshape(
             wavelengths_m.size, result.n_azimuths, result.n_realizations_per_azimuth,
         )
         band_leak = np.einsum("k,kar->ar", weights, samples)
+        dynamic_per_wl = np.mean(samples, axis=(1, 2)) - ideal_per_wl
         dynamic = max(float(np.mean(band_leak)) - ideal_band, 0.0)
-        return dynamic, float(np.mean(np.var(band_leak, axis=1))), band_leak
+        return dynamic, float(np.mean(np.var(band_leak, axis=1))), band_leak, dynamic_per_wl
 
-    floor, var_mc, band_samples = band_stats(mc)
-    return floor, var_mc, mc, band_samples
+    floor, var_mc, band_samples, dynamic_per_wl = band_stats(mc)
+    return floor, var_mc, mc, band_samples, dynamic_per_wl
 
 
 def _spectro_override_extra(
@@ -5537,26 +5649,49 @@ def _spectro_trim(
     throughput: float,
     dark_rate_hz_per_arm_port: float,
     stage_name: str,
+    arm_realized_floor: Mapping[int, float] | None = None,
+    arm_extra_lockin_leak: Mapping[int, float] | None = None,
+    calibration_noise_leak: float = 0.0,
+    coupled_star_fraction: float | Sequence[float] = 1.0,
 ) -> SpectroTrim:
     """The spectro port's own trim, solved on one evaluation's per-arm leak
-    (static plus realized floor, the detection trim's share still in it), on
-    the stellar counts of the stage's own detector (its total and each arm's
-    share), each arm's sky through the retuned rows, and the readout's dark
-    counts."""
+    (static plus realized floor plus any pointing/chromatic terms outside the
+    MC, weighted over the sensed AWG window when set, with the detection
+    trim's share still in it), on the stellar counts of the stage's own
+    detector (its total and each arm's share), each arm's sky through the
+    retuned rows, and the readout's dark counts."""
 
     details = metrics["realized_floor_details"]
-    arm_rates_hz = _detector_arm_stellar_rates_hz(detector, len(details), stage_name)
+    n_arms = len(details)
+    arm_rates_hz = _detector_arm_stellar_rates_hz(detector, n_arms, stage_name)
     stellar_rate_hz = float(np.sum(arm_rates_hz))
+    arm_weights = [
+        float(r) / stellar_rate_hz if stellar_rate_hz > 0.0 else 0.0
+        for r in arm_rates_hz
+    ]
+    extra = {} if arm_extra_lockin_leak is None else arm_extra_lockin_leak
+    # _calibration_noise_leak is n_arms * K * G / (R_total * T); an
+    # independently calibrated arm carrying share w_a has K * G / (w_a R_total T).
+    cal_per_arm = [
+        float(calibration_noise_leak) / (float(n_arms) * w) if w > 0.0 else 0.0
+        for w in arm_weights
+    ]
     return spectro_trim(
         sensitivity=sensitivity,
         stellar_rate_hz=stellar_rate_hz,
-        arm_weights=[float(r) / stellar_rate_hz if stellar_rate_hz > 0.0 else 0.0 for r in arm_rates_hz],
-        floor_per_arm=[arm_static_leak[a] + float(d["floor"]) for a, d in enumerate(details)],
+        arm_weights=arm_weights,
+        floor_per_arm=[
+            arm_static_leak[a]
+            + float(extra.get(a, 0.0))
+            + cal_per_arm[a]
+            + (float(d["floor"]) if arm_realized_floor is None else float(arm_realized_floor[a]))
+            for a, d in enumerate(details)
+        ],
         detection_share=_detection_trim_spectro_share(
             sensitivity, params.n_dark_ports, params.n_spectro_ports
         ),
         sky_rate_hz_per_spectro_arm=_spectro_sky_rate_hz_by_arm(
-            state, params.n_sky_background_hz, len(details),
+            state, params.n_sky_background_hz, n_arms,
             u_stack=u_stack, spectro_idx=spectro_idx,
         ),
         dark_rate_hz_per_spectro_arm=float(dark_rate_hz_per_arm_port),
@@ -5565,6 +5700,7 @@ def _spectro_trim(
         n_trim_modes=params.spectro_n_trim_modes,
         loop_bandwidth_hz=params.spectro_trim_loop_bandwidth_hz,
         stage_name=stage_name,
+        coupled_star_fraction=coupled_star_fraction,
     )
 
 

@@ -28,6 +28,7 @@ noise in the lock-in budget.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal, Self
@@ -83,9 +84,9 @@ class MeshTrackingParams(BaseModel):
     (each anchor's own on the curve stage). It replays the field the
     characterization stage sees as the chip's outputs, so it assumes
     no stage after the chip, up to this characterization stage, changes the field port by port; the pipeline cannot check that. It needs the realized-null MC, a square chip, and the same
-    port partition as the detection chip. ``spectro_setpoint_trim`` gives the
-    spectrograph port its own trim (star-centered pointing without the
-    chromatic piston, per-arm trims, the realized-null MC);
+    port partition as the detection chip. ``spectro_setpoint_trim``
+    gives the spectrograph port its own trim (star-centered or planet-pointed,
+    with or without the chromatic piston; per-arm trims, the realized-null MC);
     ``spectro_n_trim_modes`` and ``spectro_trim_loop_bandwidth_hz`` default to
     sensitivity's ``n_trim_modes`` and ``trim_loop_bandwidth_hz``.
     """
@@ -352,6 +353,7 @@ def spectro_trim(
     n_trim_modes: int | None,
     loop_bandwidth_hz: float | None,
     stage_name: str,
+    coupled_star_fraction: float | Sequence[float] = 1.0,
 ) -> SpectroTrim:
     """The spectrograph port's trim and dither leak per arm.
 
@@ -359,13 +361,23 @@ def spectro_trim(
     spectrograph's, times its dispersed fraction) scales the port's stellar
     and sky photons, and the dark counts of the pixels the readout reads for
     one port and arm (``dark_rate_hz_per_spectro_arm``) add to the background
-    unscaled. ``stellar_rate_hz`` is the detected stellar total,
+    unscaled. ``stellar_rate_hz`` is the detected star-centered stellar total,
     ``arm_weights`` each arm's share of it. ``floor_per_arm`` is each
-    arm's static plus dynamic spectro leak with the detection trim's share
-    (``detection_share``) still in it; the lock-in sees the leak without any
-    trim and the fixed point adds its own. Each arm is solved on its own
-    stellar share and sky, as sensitivity solves independent arm trims.
-    ``n_trim_modes`` and ``loop_bandwidth_hz`` default to sensitivity's.
+    arm's total pre-trim spectro leak (static, dynamic, and any pointing or
+    chromatic-slope terms, weighted over the sensed AWG window when set) with
+    the detection trim's share (``detection_share``) still in it, referred to
+    the star-centered star; the lock-in sees the leak without any trim and the
+    fixed point adds its own. Under planet pointing, the coherent star plus
+    static speckle enter the sensed window at ``coupled_star_fraction`` (a
+    scalar or one value per arm) of the star-centered star; in
+    ``photon_limited_setpoint_trim`` that factor cancels identically between
+    the scaled stellar rate, the scaled floor/background, and converting the
+    trim leakage back to the star-centered reference, so any positive value
+    solves directly on the star-centered quantities without dividing by it,
+    while zero coupled starlight leaves zero coherent star to trim. Each arm
+    is solved on its own stellar share and sky, as sensitivity solves
+    independent arm trims. ``n_trim_modes`` and ``loop_bandwidth_hz`` default
+    to sensitivity's.
     """
 
     if len(arm_weights) > 1 and bool(sensitivity.get("trim_shared_arms", False)):
@@ -374,6 +386,17 @@ def spectro_trim(
             "sensitivity pools the arms' trim photons (trim_shared_arms), which "
             "the spectrograph trim does not model."
         )
+    if isinstance(coupled_star_fraction, Sequence) and not isinstance(
+        coupled_star_fraction, (str, bytes)
+    ):
+        coupled_per_arm = [float(r) for r in coupled_star_fraction]
+        if len(coupled_per_arm) != len(arm_weights):
+            raise ValueError(
+                f"{stage_name}: coupled_star_fraction length ({len(coupled_per_arm)}) "
+                f"must match arm_weights ({len(arm_weights)})."
+            )
+    else:
+        coupled_per_arm = [float(coupled_star_fraction)] * len(arm_weights)
     n = n_trim_modes if n_trim_modes is not None else sensitivity.get("n_trim_modes")
     if n is None:
         raise ValueError(
@@ -383,7 +406,9 @@ def spectro_trim(
     f_hz = float(loop_bandwidth_hz if loop_bandwidth_hz is not None else sensitivity["trim_loop_bandwidth_hz"])
     wavelengths_m = np.asarray(sensitivity["wavelengths_m"], dtype=np.float64)
     leakage = []
-    for weight, floor, sky_hz in zip(arm_weights, floor_per_arm, sky_rate_hz_per_spectro_arm, strict=True):
+    for weight, floor, sky_hz, r_star in zip(
+        arm_weights, floor_per_arm, sky_rate_hz_per_spectro_arm, coupled_per_arm, strict=True
+    ):
         sensed_hz = float(stellar_rate_hz) * throughput * float(weight)
         if not sensed_hz > 0.0:
             raise ValueError(
@@ -391,18 +416,47 @@ def spectro_trim(
                 f"(stellar rate {stellar_rate_hz:.3g} Hz, spectrograph throughput "
                 f"{throughput:.3g}, arm share {float(weight):.3g})."
             )
+        if r_star <= 0.0:
+            leakage.append(0.0)
+            continue
+        base_floor = max(float(floor) - detection_share, 0.0)
+        bg_trim_hz = (
+            (throughput * float(sky_hz) + dark_rate_hz_per_spectro_arm)
+            * n_spectro_ports
+            / int(n)
+        )
+        # Check feasibility at the exact analytic fixed point of
+        # L = n sqrt(2 f (N + L) / S) rather than the finite-iteration solver:
+        # in coupled-star units A_opt = sqrt(4 L / r_star) for G = 1/4.
+        n_floor = base_floor + bg_trim_hz * int(n) / sensed_hz
+        if n_floor > 0.0:
+            a_quad = 2.0 * f_hz * float(int(n) ** 2) / sensed_hz
+            exact_trim = 0.5 * (
+                a_quad + math.sqrt(a_quad * a_quad + 4.0 * a_quad * n_floor)
+            )
+            exact_dither_rad = math.sqrt(4.0 * exact_trim / r_star)
+        else:
+            exact_trim = 0.0
+            exact_dither_rad = 0.0
+        if exact_trim > r_star or exact_dither_rad >= 1.0:
+            raise ValueError(
+                f"{stage_name}: spectro_setpoint_trim is infeasible "
+                f"(small-angle dither amplitude {exact_dither_rad:.2f} rad, "
+                f"trim leakage {exact_trim:.3g} vs coupled star fraction "
+                f"{r_star:.3g}); the lock-in leaves the "
+                "small-phase regime."
+            )
         budget = _solve_trim_fixed_point(
             stellar_rate_hz=sensed_hz,
-            base_floor_null=float(floor) - detection_share,
-            bg_trim_hz=(throughput * float(sky_hz) + dark_rate_hz_per_spectro_arm)
-            * n_spectro_ports
-            / int(n),
+            base_floor_null=base_floor,
+            bg_trim_hz=bg_trim_hz,
             n_trim_modes=int(n),
             trim_loop_bandwidth_hz=f_hz,
             # Sensitivity's; it sets only the nm conversion, not the leak.
             wavelength_center_m=float(wavelengths_m[wavelengths_m.size // 2]),
         )
-        leakage.append(float(budget.bias_leakage) + float(budget.dither_leakage))
+        arm_trim = float(budget.bias_leakage) + float(budget.dither_leakage)
+        leakage.append(arm_trim)
     return SpectroTrim(
         leakage_per_arm=tuple(leakage),
         arm_weights=tuple(float(w) for w in arm_weights),

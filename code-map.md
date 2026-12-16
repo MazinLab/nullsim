@@ -303,18 +303,31 @@ Contract notes (subtleties that are easy to get wrong):
   `spectro_setpoint_trim` replaces both with the port's own trim per arm
   (`SPECTRO_TRIM_KEY` on the stage-local sensitivity copy), solved by
   `_solve_trim_fixed_point` on a first evaluation's static plus dynamic leak
-  less that share, each arm's sky through the retuned rows (one averaged
-  scalar per arm under `background.space_zodi`, an approximation) plus the
-  readout's dark counts (`_readout_dark_rate_hz_per_arm_port`: every read
-  pixel in every AWG bin, or the MKID `n_spectro_pixels`; one rate per arm
-  and port on the curve), and the stage detector's stellar counts per arm
+  (plus any planet-pointing calibration noise, static-speckle drift, and
+  chromatic-piston slope outside the MC) less that share, each arm's sky
+  through the retuned rows (one averaged scalar per arm under
+  `background.space_zodi`, an approximation) plus the readout's dark counts
+  (`_readout_dark_rate_hz_per_arm_port`: every read pixel in every AWG bin, or
+  the MKID `n_spectro_pixels`; one rate per arm and port on the curve), and
+  the stage detector's stellar counts per arm
   (`_detector_arm_stellar_rates_hz`) times the lock-in throughput
-  (`_lockin_throughput`: `awg_throughput` times, on spectro, the AWG's
-  dispersed fraction; whatever `broadband_through_awg`). The curve has no
-  window settings, so the two stages agree for a full-band AWG and the
-  upgraded KILO configuration, not behind a windowed AWG. The stage then
-  evaluates again. Per-arm trims only, and the realized-null MC is
-  required.
+  (`_lockin_throughput`: `awg_throughput` for an AWG—or an MKID with
+  `broadband_through_awg`—times, on spectro, the AWG's dispersed fraction,
+  else `1` for native MKID readout). Any planet-pointing calibration noise is
+  allocated per arm as `calibration_noise_leak / (n_arms * w_a)`. When
+  `awg_window_um` is set, every wavelength-resolved lock-in quantity—static
+  leak, retuned MC dynamic floor, static-speckle drift, chromatic-piston
+  slope, and each arm's transported off-axis coupled star fraction—is weighted
+  over the detector bins inside the window, while science metrics retain
+  full-band weights. Under `pointing = "planet"` the off-axis star coupling
+  ratio cancels identically in `photon_limited_setpoint_trim` for any positive
+  coupled starlight, zero coupled starlight returns zero trim leak, and
+  solutions whose analytic fixed-point small-angle dither amplitude reaches
+  1 rad or whose trim leak exceeds the sensed window's transported coupled
+  star fraction are rejected as infeasible. The curve has no window settings, so the two stages agree for a
+  full-band AWG and the upgraded KILO configuration, not behind a windowed
+  AWG. The stage then evaluates again. Per-arm trims only, and the
+  realized-null MC is required.
 - Every stage or output that rebuilds input fields carries the product of
   the upstream `static_field_factor` components (`stages/_static_field.py`).
   The chip optimizers' `_require_field` multiplies them in relative to the

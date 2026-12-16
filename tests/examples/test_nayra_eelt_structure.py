@@ -239,6 +239,12 @@ def test_nayra_proxima_configs_are_one_cell_with_catalog_magnitudes(
     assert star.jmag == pytest.approx(star.magnitudes["J"])
     assert not star.derive_band_magnitudes
     assert stages["characterization"]["spectrograph"] == "awg"
+    assert stages["characterization"]["spectro_setpoint_trim"] is True
+    assert stages["characterization"]["spectro_n_trim_modes"] == 2
+    assert stages["characterization_curve"]["spectro_setpoint_trim"] is True
+    assert stages["characterization_curve"]["spectro_n_trim_modes"] == 2
+    expected_bb_awg = config_name != "nayra_eelt_o2_proxima.toml"
+    assert stages["characterization"].get("broadband_through_awg", False) is expected_bb_awg
     assert stages["hdc"]["type"] == "characterization.hdc_ccf"
     # The dark ports feed R ~ 30 MKIDs: no dark-port cross correlation, and
     # the unused characterization curve is skipped for this star.

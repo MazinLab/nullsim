@@ -592,10 +592,14 @@ in the sections above are not repeated.
   wavelength dependence of the halo and the chromatic slope is flattened,
   so a slope that vanishes at the design bin is charged there at its band
   average.
-- **Retuned chip setpoint.** The planet-pointed chip inherits the
-  star-centered detection chip's setpoint bias and dither budget. Neither
-  the retuned actuator response nor the changed bright-port rate enters
-  that budget.
+- **Retuned chip setpoint.** When `spectro_setpoint_trim = false`, the
+  planet-pointed chip inherits the star-centered detection chip's setpoint
+  bias and dither share (`1/n_dark`), without the retuned actuator response
+  or changed bright-port rate. When `spectro_setpoint_trim = true` (the
+  shipped NAYRA baseline, with `spectro_n_trim_modes = 2`), the stage
+  replaces that share with the spectrograph port's own 1f setpoint trim
+  solved behind the spectrograph (with window-weighted lock-in floor and
+  per-arm transported coupled star fraction).
 - **Grating stop at `x = 1`.** The open Gaussian law at `x = 1` and the
   stopped overlap just below it do not join. At the 1 dB point the powers
   are 0.79433 and 0.79171, and at mismatch 1 they are 0.36788 and 0.34757.

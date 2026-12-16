@@ -129,6 +129,7 @@ awg_window_um = [0.7590, 0.7716]
 id = "characterization_curve"
 wl_design_um = 0.765125
 band = "I"
+awg_throughput = 0.7
 separation_max_mas = 33.1
 tracker_observability_min_singular_per_nm = 1.65e-3
 tracker_observability_crlb_target_nm = 60.5
